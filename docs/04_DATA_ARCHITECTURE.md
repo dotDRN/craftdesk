@@ -1,0 +1,575 @@
+# Data Architecture
+
+> This document defines how information is organized, owned, stored, and managed throughout the Local AI Writing Studio.
+
+Unlike the Architecture document, which explains how the application is structured, this document explains **what data exists**, **where it lives**, and **how it flows** between different storage systems.
+
+This project uses multiple persistence systems because different kinds of data have different requirements.
+
+---
+
+# Purpose
+
+The writing assistant manages much more than text.
+
+It stores stories, chapters, rewrite history, analysis results, AI metadata, prompt versions, semantic embeddings, and user preferences.
+
+No single database is suitable for every type of data.
+
+Instead, each persistence system has a clearly defined responsibility.
+
+---
+
+# Data Philosophy
+
+The project follows several principles.
+
+## Source of Truth
+
+Every important piece of information has exactly one authoritative owner.
+
+Derived data should never replace the original data.
+
+---
+
+## Structured vs Semantic Data
+
+Structured information belongs in PostgreSQL.
+
+Semantic information belongs in Qdrant.
+
+Never confuse these responsibilities.
+
+---
+
+## Rebuildable Data
+
+Embeddings are derived data.
+
+If necessary, they should always be regenerated from the original documents.
+
+The application should never depend solely on vector storage.
+
+---
+
+## Separation of Concerns
+
+Each storage system exists for one purpose.
+
+Business logic should never need to know how information is physically stored.
+
+---
+
+# Persistence Overview
+
+The application uses three persistence systems.
+
+```text
+                    Application Data
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+   PostgreSQL          Qdrant          File Storage
+        │                  │                  │
+ Structured Data     Semantic Data     Raw Files
+```
+
+Each system complements the others.
+
+---
+
+# PostgreSQL
+
+## Purpose
+
+PostgreSQL stores structured application data.
+
+This database is the **source of truth** for the project.
+
+Everything important ultimately exists here first.
+
+---
+
+## Stores
+
+Stories
+
+Chapters
+
+Characters
+
+Locations
+
+Prompt Metadata
+
+Rewrite History
+
+Analysis Results
+
+User Preferences
+
+Settings
+
+Projects
+
+---
+
+## Why PostgreSQL?
+
+Structured data requires:
+
+- relationships
+- transactions
+- constraints
+- indexing
+- reliable persistence
+
+These are strengths of relational databases.
+
+---
+
+# Qdrant
+
+## Purpose
+
+Qdrant stores semantic representations of documents.
+
+It is **not** the source of truth.
+
+Instead, it stores vector embeddings generated from application data.
+
+---
+
+## Stores
+
+Story Chunks
+
+Character Notes
+
+World Building Documents
+
+Reference Material
+
+Writing Style Examples
+
+Scene Summaries
+
+Research Notes
+
+Imported Documents
+
+---
+
+## Why Qdrant?
+
+Semantic search answers questions like:
+
+- "Find scenes similar to this."
+- "Where was this location mentioned?"
+- "Find dialogue involving this character."
+- "Retrieve paragraphs matching this writing style."
+
+These are not traditional SQL queries.
+
+---
+
+# File Storage
+
+Some resources should remain as files.
+
+Examples include:
+
+Imported documents
+
+Markdown files
+
+DOCX files
+
+PDF references
+
+Exported manuscripts
+
+Images
+
+Prompt templates
+
+Backups
+
+The database stores metadata.
+
+The files store content.
+
+---
+
+# Core Domain Entities
+
+The application is built around several primary entities.
+
+---
+
+## Project
+
+Represents a complete writing workspace.
+
+Owns:
+
+- Stories
+- Settings
+- Documents
+
+---
+
+## Story
+
+Represents one complete story.
+
+Owns:
+
+- Chapters
+- Characters
+- Locations
+- Timeline
+
+---
+
+## Chapter
+
+Represents one chapter within a story.
+
+Owns:
+
+- Paragraphs
+- Rewrite History
+- Analysis Results
+
+---
+
+## Paragraph
+
+Represents the smallest editable writing unit.
+
+Owns:
+
+- AI History
+- Analysis
+- Suggestions
+
+Paragraphs are the primary input to AI operations.
+
+---
+
+## Character
+
+Represents an important person within a story.
+
+Stores:
+
+- Name
+- Description
+- Personality
+- Speech Style
+- Relationships
+
+Future versions may also include memories and dialogue statistics.
+
+---
+
+## Prompt
+
+Represents an AI prompt template.
+
+Stores:
+
+- Name
+- Version
+- Variables
+- Description
+
+Prompt templates are versioned independently from application code.
+
+---
+
+## Rewrite
+
+Represents one AI generation.
+
+Stores:
+
+- Original Text
+- Generated Text
+- Prompt Version
+- Model
+- Timestamp
+- User Decision
+
+This enables history and comparison.
+
+---
+
+## Analysis
+
+Represents deterministic writing analysis.
+
+Examples:
+
+Readability
+
+Passive Voice
+
+Sentence Statistics
+
+Word Repetition
+
+Writing Score
+
+Unlike rewrites, analyses are generated by algorithms rather than language models whenever possible.
+
+---
+
+# Entity Relationships
+
+```text
+Project
+│
+├── Stories
+│
+├── Settings
+│
+└── Documents
+
+Story
+│
+├── Chapters
+├── Characters
+├── Timeline
+└── World
+
+Chapter
+│
+├── Paragraphs
+├── Analysis
+└── Rewrite History
+
+Paragraph
+│
+├── Suggestions
+├── AI History
+└── Analysis
+```
+
+Ownership always flows downward.
+
+---
+
+# Embedding Pipeline
+
+Semantic search follows a separate pipeline.
+
+```text
+Story
+
+↓
+
+Chapter
+
+↓
+
+Paragraph
+
+↓
+
+Chunking
+
+↓
+
+Embeddings
+
+↓
+
+Qdrant
+```
+
+Only processed text enters the vector database.
+
+The original writing always remains in PostgreSQL.
+
+---
+
+# Data Flow
+
+A typical AI request follows this path.
+
+```text
+User
+
+↓
+
+Paragraph
+
+↓
+
+PostgreSQL
+
+↓
+
+Context Retrieval
+
+↓
+
+Qdrant Search (Optional)
+
+↓
+
+Prompt Builder
+
+↓
+
+AI
+
+↓
+
+Rewrite
+
+↓
+
+PostgreSQL
+```
+
+This architecture ensures that structured data and semantic search remain independent.
+
+---
+
+# Data Ownership
+
+Every entity has one owner.
+
+Project
+
+owns
+
+Stories
+
+Story
+
+owns
+
+Chapters
+
+Chapter
+
+owns
+
+Paragraphs
+
+Paragraph
+
+owns
+
+Rewrite History
+
+Character
+
+owns
+
+Character Profile
+
+Prompt
+
+owns
+
+Prompt Versions
+
+Ownership prevents duplicated data and unclear responsibilities.
+
+---
+
+# Persistence Rules
+
+Rule 1
+
+PostgreSQL is always the source of truth.
+
+---
+
+Rule 2
+
+Qdrant stores derived semantic data only.
+
+---
+
+Rule 3
+
+Embeddings must always reference their source document.
+
+---
+
+Rule 4
+
+Deleting a story removes associated vectors.
+
+---
+
+Rule 5
+
+Prompt templates remain versioned independently.
+
+---
+
+Rule 6
+
+Rewrite history is immutable.
+
+Never modify historical generations.
+
+---
+
+Rule 7
+
+Analysis results may be regenerated at any time.
+
+---
+
+Rule 8
+
+Embeddings can always be rebuilt from PostgreSQL.
+
+---
+
+# Future Expansion
+
+The current data model intentionally leaves room for future additions.
+
+Possible future entities include:
+
+Relationship Graph
+
+Story Timeline
+
+Knowledge Graph
+
+Writing Goals
+
+Writing Sessions
+
+Bookmarks
+
+Collections
+
+Research Database
+
+Plugin Data
+
+These additions should integrate without changing existing ownership rules.
+
+---
+
+# Summary
+
+The application's persistence layer is intentionally divided into specialized systems.
+
+- PostgreSQL stores structured application data.
+- Qdrant stores semantic knowledge for retrieval.
+- File storage manages external resources.
+
+By clearly separating these responsibilities, the application remains modular, maintainable, and capable of supporting advanced AI features without compromising data integrity.
