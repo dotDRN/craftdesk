@@ -7,6 +7,7 @@ from repositories.provider_repository import ProviderRepository
 from services.project_service import ProjectService
 from services.document_service import DocumentService
 from services.provider_service import ProviderService
+from services.ai_service import AIService
 from fastapi import Depends
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -29,3 +30,7 @@ def get_document_service(db: AsyncSession = Depends(get_db)) -> DocumentService:
 def get_provider_service(db: AsyncSession = Depends(get_db)) -> ProviderService:
     repo = ProviderRepository(db)
     return ProviderService(repo)
+
+def get_ai_service(db: AsyncSession = Depends(get_db)) -> AIService:
+    repo = ProviderRepository(db)
+    return AIService(repo)

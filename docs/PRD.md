@@ -28,7 +28,7 @@ Writers need an AI assistant that respects their creative intent, maintains thei
 - AI Editor Experience (Side-by-side comparison, highlight changes, accept/reject)
 - AI Workspace (Basic chat interface for brainstorming)
 - Prompt Management (Versioned prompt templates stored as files)
-- Core Data Persistence (Projects, documents, settings via SQLite)
+- Core Data Persistence (Filesystem workspace, settings via SQLite)
 
 ### Post-MVP (P1)
 - Advanced Editing (Dialogue improvement, Expand/Condense text, Continue writing)
@@ -96,7 +96,7 @@ The application is a desktop-first IDE-like environment optimized for writing.
 - **Context Isolation:** MVP conversations are isolated (no automatic project-wide context injection).
 
 ### Projects & Documents
-- **Workspace Management:** User can create projects, which contain multiple documents (chapters/notes).
+- **Workspace Management:** User selects a local filesystem folder as a workspace, which contains markdown files (chapters/notes).
 
 ### Settings
 - **AI Provider Configuration:** User can configure the local AI provider (e.g., Ollama URL, active model).
@@ -108,8 +108,8 @@ The application is a desktop-first IDE-like environment optimized for writing.
 - **Deterministic Bounds:** AI is used for generative tasks. Deterministic tasks (like future readability scores) must use standard NLP algorithms, not LLMs.
 
 ## 12. Data Requirements
-- **Source of Truth:** All structured data (Projects, Documents, Settings) is stored in a relational database.
-- **Entity Relationships:** Project -> owns -> Documents -> owns -> Paragraphs.
+- **Source of Truth:** The user's filesystem is the authoritative source for writing content. SQLite stores application settings and AI configuration.
+- **Entity Relationships:** Workspace Directory -> owns -> Markdown/Text Files.
 - **No Vector DB in MVP:** Semantic search (embeddings) is excluded from the MVP. Qdrant or similar will be introduced only when Story Intelligence is built.
 
 ## 13. Technical Architecture
@@ -148,7 +148,7 @@ The application follows a strict Client-Server architecture running locally.
 - **Backend:** API endpoints and Services must have unit tests. AI Layer must be mockable for testing.
 
 ## 20. Acceptance Criteria (MVP)
-- A user can create a project and a document.
+- A user can open a local folder as a workspace and create a markdown file.
 - A user can type text into the editor.
 - A user can select a paragraph and click "Rewrite".
 - The rewritten text streams into a side-by-side diff view.
@@ -158,7 +158,7 @@ The application follows a strict Client-Server architecture running locally.
 
 ## 21. MVP Definition of Done
 - Both Frontend and Backend run locally via standard start scripts.
-- SQLite database initializes automatically.
+- SQLite database initializes automatically for configuration.
 - All MVP Acceptance Criteria are met.
 - No unresolved architectural contradictions exist in the codebase.
 
@@ -217,3 +217,4 @@ The application follows a strict Client-Server architecture running locally.
 - `/docs/08_ROADMAP.md`: **Superseded** (Replaced by PRD Section 22)
 - `/docs/frontend/*`: **Supporting / Merged** (UI layout documents are supporting implementation details, but feature sets are superseded by the PRD).
 - `/docs/10_FUTURE_PLAN.md`: **Future Reference**
+

@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from database.database import init_db
-from api.routes import projects, documents, providers
+from api.routes import providers
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -27,8 +27,6 @@ app.add_middleware(
 )
 
 # Include API routes
-app.include_router(projects.router, prefix="/api")
-app.include_router(documents.router, prefix="/api")
 app.include_router(providers.router, prefix="/api")
 
 @app.get("/api/hello")

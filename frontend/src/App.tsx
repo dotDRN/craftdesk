@@ -1,24 +1,36 @@
-import { useState, useEffect } from 'react'
-import './App.css'
+import { useState } from 'react';
+import { Header } from './components/Header';
+import { Sidebar } from './components/Sidebar';
+import { EditorWorkspace } from './components/EditorWorkspace';
+import { ProviderSettings } from './components/ProviderSettings';
+import { StatusBar } from './components/StatusBar';
+import { RightPanel } from './components/RightPanel';
+import './index.css';
 
 function App() {
-  const [message, setMessage] = useState<string>("Loading...")
-
-  useEffect(() => {
-    fetch('http://localhost:8000/api/hello')
-      .then(res => res.json())
-      .then(data => setMessage(data.message))
-      .catch(err => setMessage("Error connecting to backend: " + err.message))
-  }, [])
+  const [currentView, setCurrentView] = useState<'editor' | 'settings'>('editor');
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50 text-gray-900 font-sans">
-      <div className="p-8 max-w-md w-full bg-white shadow rounded-xl">
-        <h1 className="text-2xl font-bold mb-4">Local AI Writing Studio</h1>
-        <p className="text-lg">Backend Status: <span className="font-semibold text-blue-600">{message}</span></p>
-      </div>
+    <div className="h-screen w-screen flex flex-col bg-gray-50 text-gray-900 font-sans overflow-hidden">
+      <Header currentView={currentView} onViewChange={setCurrentView} />
+      
+      <main className="flex-1 flex overflow-hidden">
+        {currentView === 'editor' ? (
+          <>
+            <Sidebar />
+            <EditorWorkspace />
+            <RightPanel />
+          </>
+        ) : (
+          <div className="flex-1 overflow-y-auto p-8 bg-gray-50">
+            <ProviderSettings />
+          </div>
+        )}
+      </main>
+
+      <StatusBar />
     </div>
-  )
+  );
 }
 
-export default App
+export default App;
