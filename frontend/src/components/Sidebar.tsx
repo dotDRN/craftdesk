@@ -1,117 +1,304 @@
-import { useEffect, useState } from 'react';
-import { useProjectStore } from '../store/useProjectStore';
-import { Folder, FileText, Plus, ChevronRight, ChevronDown } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import type { WorkspaceFile, WorkspaceFolder } from '../store/useWorkspaceStore';
+import { Folder, FileText, ChevronRight, ChevronDown, FolderOpen, FilePlus, FolderPlus, RefreshCw, Trash2, Pencil } from 'lucide-react';
+import { formatRegistry } from '../features/formats/FormatRegistry';
 
 export const Sidebar = () => {
-    const { projects, activeProject, fetchProjects, selectProject, createProject, createDocument, openDocument } = useProjectStore();
-    const [newProjectName, setNewProjectName] = useState('');
-    const [isCreatingProject, setIsCreatingProject] = useState(false);
-    
-    const [newDocTitle, setNewDocTitle] = useState('');
-    const [isCreatingDoc, setIsCreatingDoc] = useState(false);
+    const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
+
+    const [contextMenu, setContextMenu] = useState<{
+        type: 'file' | 'folder' | 'workspace',
+        target: any,
+        x: number,
+        y: number
+    } | null>(null);
+
+    const [dialog, setDialog] = useState<{
+        type: 'newFile' | 'newFolder' | 'renameFile' | 'renameFolder' | 'deleteFile' | 'deleteFolder',
+        target: any
+    } | null>(null);
+
+    const [dialogInput, setDialogInput] = useState('');
+    const [dialogError, setDialogError] = useState('');
 
     useEffect(() => {
-        fetchProjects();
-    }, [fetchProjects]);
+        initWorkspace();
+    }, [initWorkspace]);
 
-    const handleCreateProject = async (e: React.FormEvent) => {
+    useEffect(() => {
+        const handleClick = () => setContextMenu(null);
+        document.addEventListener('click', handleClick);
+        return () => document.removeEventListener('click', handleClick);
+    }, []);
+
+    const handleContextMenu = (e: React.MouseEvent, type: 'file' | 'folder' | 'workspace', target: any) => {
         e.preventDefault();
-        if (newProjectName.trim()) {
-            await createProject(newProjectName);
-            setNewProjectName('');
-            setIsCreatingProject(false);
+        e.stopPropagation();
+        setContextMenu({
+            type,
+            target,
+            x: e.clientX,
+            y: e.clientY
+        });
+    };
+
+            const hasUnsavedChanges = (target: any): boolean => {
+        const { openTabs } = useWorkspaceStore.getState();
+        if (target.children) {
+            // It's a folder. Check if any open tab is inside this folder and is dirty
+            const prefix = target.path + '/';
+            return openTabs.some(t => t.path.startsWith(prefix) && t.isDirty);
+        } else {
+            // It's a file. Check if it is dirty in openTabs
+            const tab = openTabs.find(t => t.path === target.path);
+            return tab ? tab.isDirty : false;
         }
     };
 
-    const handleCreateDoc = async (e: React.FormEvent) => {
+    const handleDialogSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (newDocTitle.trim()) {
-            await createDocument(newDocTitle);
-            setNewDocTitle('');
-            setIsCreatingDoc(false);
+        if (!dialog) return;
+        
+        setDialogError('');
+        const val = dialogInput.trim();
+        
+        try {
+            if (dialog.type === 'newFile') {
+                if (!val) throw new Error("File name cannot be empty.");
+                let finalVal = val;
+                if (!val.includes('.')) finalVal += '.md';
+                await createFile(dialog.target, finalVal);
+            } else if (dialog.type === 'newFolder') {
+                if (!val) throw new Error("Folder name cannot be empty.");
+                await createFolder(dialog.target, val);
+            } else if (dialog.type === 'renameFile') {
+                if (!val) throw new Error("File name cannot be empty.");
+                if (val === dialog.target.name) { setDialog(null); return; }
+                let finalVal = val;
+                if (!val.includes('.')) {
+                    const oldExt = dialog.target.name.split('.').pop();
+                    if (oldExt) finalVal += '.' + oldExt;
+                }
+                await renameFile(dialog.target, finalVal);
+            } else if (dialog.type === 'renameFolder') {
+                if (!val) throw new Error("Folder name cannot be empty.");
+                if (val === dialog.target.name) { setDialog(null); return; }
+                await renameFolder(dialog.target, val);
+            } else if (dialog.type === 'deleteFile') {
+                await deleteFile(dialog.target);
+            } else if (dialog.type === 'deleteFolder') {
+                await deleteFolder(dialog.target);
+            }
+            setDialog(null);
+        } catch (err: any) {
+            setDialogError(err.message);
         }
     };
+
+    if (!rootFolder) {
+        return (
+            <div className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col p-4 items-center justify-center text-center">
+                <FolderOpen size={48} className="text-gray-300 mb-4" />
+                <p className="text-gray-500 mb-4 text-sm">No workspace opened.</p>
+                <button 
+                    onClick={openWorkspace}
+                    disabled={loading}
+                    className="px-4 py-2 bg-blue-600 text-white rounded text-sm hover:bg-blue-700 disabled:opacity-50"
+                >
+                    {loading ? 'Opening...' : 'Open Folder'}
+                </button>
+                {error && <p className="text-red-500 text-xs mt-4">{error}</p>}
+                {rootHandle && error?.includes('Permission') && (
+                    <button onClick={requestPermission} className="px-4 py-2 mt-2 bg-yellow-500 text-white rounded text-sm hover:bg-yellow-600">
+                        Grant Permission
+                    </button>
+                )}
+            </div>
+        );
+    }
 
     return (
-        <div className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col">
-            <div className="p-4 border-b border-gray-200 flex justify-between items-center bg-white">
-                <h2 className="font-semibold text-gray-700">Explorer</h2>
-                <button onClick={() => setIsCreatingProject(!isCreatingProject)} className="text-gray-500 hover:text-blue-600">
-                    <Plus size={18} />
-                </button>
+        <div 
+            className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col relative"
+            onContextMenu={(e) => {
+                if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('flex-1')) {
+                    handleContextMenu(e, 'workspace', rootFolder);
+                }
+            }}
+        >
+            <div className="p-2 border-b border-gray-200 flex justify-between items-center bg-white shrink-0">
+                <h2 className="font-semibold text-gray-700 text-xs uppercase tracking-wider truncate flex-1" title={rootFolder.name}>
+                    {rootFolder.name}
+                </h2>
+                <div className="flex gap-1">
+                    <button onClick={() => { setDialog({ type: 'newFile', target: rootFolder }); setDialogInput(''); }} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="New File">
+                        <FilePlus size={14} />
+                    </button>
+                    <button onClick={() => { setDialog({ type: 'newFolder', target: rootFolder }); setDialogInput(''); }} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="New Folder">
+                        <FolderPlus size={14} />
+                    </button>
+                    <button onClick={refreshWorkspace} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="Refresh">
+                        <RefreshCw size={14} />
+                    </button>
+                </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-2">
-                {isCreatingProject && (
-                    <form onSubmit={handleCreateProject} className="mb-2 px-2">
-                        <input
-                            autoFocus
-                            type="text"
-                            placeholder="Project Name..."
-                            className="w-full text-sm p-1 border rounded"
-                            value={newProjectName}
-                            onChange={(e) => setNewProjectName(e.target.value)}
-                            onBlur={() => setIsCreatingProject(false)}
-                        />
-                    </form>
-                )}
-
-                {projects.length === 0 && !isCreatingProject && (
-                    <div className="p-4 text-center text-sm text-gray-500 italic">
-                        No projects found.
-                    </div>
-                )}
-
-                {projects.map((project) => (
-                    <div key={project.id} className="mb-1">
-                        <div 
-                            className={`flex items-center gap-2 p-2 rounded cursor-pointer ${activeProject?.id === project.id ? 'bg-blue-50 text-blue-700' : 'hover:bg-gray-100 text-gray-700'}`}
-                            onClick={() => selectProject(project.id)}
-                        >
-                            {activeProject?.id === project.id ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-                            <Folder size={16} className={activeProject?.id === project.id ? 'text-blue-500' : 'text-gray-400'} />
-                            <span className="text-sm font-medium truncate">{project.name}</span>
-                        </div>
-
-                        {activeProject?.id === project.id && (
-                            <div className="ml-6 mt-1 space-y-1">
-                                {activeProject.documents?.map((doc) => (
-                                    <div 
-                                        key={doc.id} 
-                                        className="flex items-center gap-2 p-1.5 rounded cursor-pointer hover:bg-gray-200 text-gray-600"
-                                        onClick={() => openDocument(doc)}
-                                    >
-                                        <FileText size={14} className="text-gray-400" />
-                                        <span className="text-sm truncate">{doc.title}</span>
-                                    </div>
-                                ))}
-                                
-                                {isCreatingDoc ? (
-                                    <form onSubmit={handleCreateDoc} className="px-1 py-1">
-                                        <input
-                                            autoFocus
-                                            type="text"
-                                            placeholder="Doc Title..."
-                                            className="w-full text-sm p-1 border rounded"
-                                            value={newDocTitle}
-                                            onChange={(e) => setNewDocTitle(e.target.value)}
-                                            onBlur={() => setIsCreatingDoc(false)}
-                                        />
-                                    </form>
-                                ) : (
-                                    <div 
-                                        className="flex items-center gap-2 p-1.5 rounded cursor-pointer hover:bg-gray-200 text-gray-500"
-                                        onClick={() => setIsCreatingDoc(true)}
-                                    >
-                                        <Plus size={14} />
-                                        <span className="text-xs italic">New Document</span>
-                                    </div>
-                                )}
-                            </div>
-                        )}
-                    </div>
-                ))}
+                <FolderNode 
+                    folder={rootFolder} 
+                    isRoot={true} 
+                    onContextMenu={handleContextMenu}
+                />
             </div>
+
+            {/* Context Menu Overlay */}
+            {contextMenu && (
+                <div 
+                    className="fixed bg-white border border-gray-200 shadow-lg rounded py-1 z-50 text-sm min-w-[150px]"
+                    style={{ top: contextMenu.y, left: contextMenu.x }}
+                >
+                    {(contextMenu.type === 'folder' || contextMenu.type === 'workspace') && (
+                        <>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: 'newFile', target: contextMenu.target }); setDialogInput(''); }}>
+                                <FilePlus size={14} /> New File
+                            </button>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: 'newFolder', target: contextMenu.target }); setDialogInput(''); }}>
+                                <FolderPlus size={14} /> New Folder
+                            </button>
+                            <div className="h-px bg-gray-200 my-1"></div>
+                        </>
+                    )}
+                    
+                    {contextMenu.type !== 'workspace' && (
+                        <>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'renameFile' : 'renameFolder', target: contextMenu.target }); setDialogInput(contextMenu.target.name); }}>
+                                <Pencil size={14} /> Rename
+                            </button>
+                            <button className="w-full text-left px-4 py-1.5 text-red-600 hover:bg-red-50 flex items-center gap-2" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'deleteFile' : 'deleteFolder', target: contextMenu.target }); }}>
+                                <Trash2 size={14} /> Delete
+                            </button>
+                        </>
+                    )}
+
+                    {contextMenu.type === 'workspace' && (
+                        <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={refreshWorkspace}>
+                            <RefreshCw size={14} /> Refresh
+                        </button>
+                    )}
+                </div>
+            )}
+
+            {/* Dialog Overlay */}
+            {dialog && (
+                <div className="fixed inset-0 bg-black/30 z-50 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-lg shadow-xl w-full max-w-sm p-4">
+                        <h3 className="font-semibold text-lg mb-4">
+                            {dialog.type === 'newFile' && 'Create New File'}
+                            {dialog.type === 'newFolder' && 'Create New Folder'}
+                            {dialog.type === 'renameFile' && 'Rename File'}
+                            {dialog.type === 'renameFolder' && 'Rename Folder'}
+                            {dialog.type === 'deleteFile' && 'Delete File?'}
+                            {dialog.type === 'deleteFolder' && 'Delete Folder?'}
+                        </h3>
+                        
+                        <form onSubmit={handleDialogSubmit}>
+                            {dialog.type.startsWith('delete') ? (
+                                <p className="text-gray-600 text-sm mb-4">
+                                    Are you sure you want to delete <span className="font-semibold">"{dialog.target.name}"</span>?
+                                    {dialog.type === 'deleteFolder' && ' This will permanently delete all contents.'}
+                                    {hasUnsavedChanges(dialog.target) && ' WARNING: There are unsaved changes!'}
+                                    <br/><br/>This action cannot be undone.
+                                </p>
+                            ) : (
+                                <div className="mb-4">
+                                    <input 
+                                        autoFocus
+                                        type="text" 
+                                        className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-blue-500"
+                                        value={dialogInput}
+                                        onChange={(e) => setDialogInput(e.target.value)}
+                                        placeholder="Name..."
+                                    />
+                                    {dialogError && <p className="text-red-500 text-xs mt-2">{dialogError}</p>}
+                                </div>
+                            )}
+
+                            <div className="flex justify-end gap-2">
+                                <button type="button" onClick={() => setDialog(null)} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded text-sm font-medium">
+                                    Cancel
+                                </button>
+                                <button type="submit" className={`px-4 py-2 text-white rounded text-sm font-medium ${dialog.type.startsWith('delete') ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
+                                    {dialog.type.startsWith('delete') ? 'Delete' : 'Save'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };
+
+const FolderNode = ({ folder, isRoot = false, onContextMenu }: { folder: WorkspaceFolder, isRoot?: boolean, onContextMenu: (e: React.MouseEvent, type: any, target: any) => void }) => {
+    const [isOpen, setIsOpen] = useState(isRoot);
+    
+    return (
+        <div className="mb-0.5">
+            {!isRoot && (
+                <div 
+                    className="flex items-center gap-1.5 p-1 rounded cursor-pointer hover:bg-gray-200 text-gray-700"
+                    onClick={() => setIsOpen(!isOpen)}
+                    onContextMenu={(e) => onContextMenu(e, 'folder', folder)}
+                >
+                    {isOpen ? <ChevronDown size={14} className="text-gray-500 shrink-0" /> : <ChevronRight size={14} className="text-gray-500 shrink-0" />}
+                    <Folder size={14} className="text-blue-500 shrink-0" />
+                    <span className="text-sm truncate">{folder.name}</span>
+                </div>
+            )}
+            
+            {(isOpen || isRoot) && (
+                <div className={isRoot ? "" : "ml-4 border-l border-gray-200 pl-1"}>
+                    {folder.children.map((child) => 
+                        'children' in child ? (
+                            <FolderNode key={child.path} folder={child as WorkspaceFolder} onContextMenu={onContextMenu} />
+                        ) : (
+                            <FileNode key={child.path} file={child as WorkspaceFile} onContextMenu={onContextMenu} />
+                        )
+                    )}
+                </div>
+            )}
+        </div>
+    );
+};
+
+const FileNode = ({ file, onContextMenu }: { file: WorkspaceFile, onContextMenu: (e: React.MouseEvent, type: any, target: any) => void }) => {
+    const { openTab, activeTabPath } = useWorkspaceStore();
+    const isActive = activeTabPath === file.path;
+    const adapter = formatRegistry.getAdapterForExtension(file.name);
+    
+    const handleOpen = () => {
+        if (!adapter) {
+            alert(`Unsupported file format: ${file.name}`);
+            return;
+        }
+        openTab(file);
+    };
+    
+    return (
+        <div 
+            className={`flex items-center gap-1.5 p-1 rounded cursor-pointer ${isActive ? 'bg-blue-100 text-blue-800' : 'hover:bg-gray-200 text-gray-600'}`}
+            onClick={handleOpen}
+            onContextMenu={(e) => onContextMenu(e, 'file', file)}
+            title={file.path}
+        >
+            <FileText size={14} className={adapter ? "text-gray-500 shrink-0" : "text-gray-300 shrink-0"} />
+            <span className={`text-sm truncate ${adapter ? '' : 'italic opacity-70'}`}>{file.name}</span>
+        </div>
+    );
+};
+
+
+
+
+

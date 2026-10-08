@@ -1,3 +1,4 @@
+import React from 'react';
 import { LexicalComposer } from '@lexical/react/LexicalComposer';
 import { RichTextPlugin } from '@lexical/react/LexicalRichTextPlugin';
 import { ContentEditable } from '@lexical/react/LexicalContentEditable';
@@ -39,6 +40,16 @@ const theme = {
         code: 'bg-gray-100 px-1 py-0.5 rounded font-mono text-sm'
     },
     code: 'bg-gray-100 p-4 rounded font-mono text-sm mb-4 block'
+};
+
+const CanonicalInitPlugin = ({ canonical }: { canonical?: CanonicalDocument }) => {
+    const [editor] = useLexicalComposerContext();
+    React.useEffect(() => {
+        if (canonical) {
+            canonicalToLexical(editor, canonical);
+        }
+    }, [editor, canonical]);
+    return null;
 };
 
 const ToolbarPlugin = () => {
@@ -107,16 +118,20 @@ const ToolbarPlugin = () => {
     );
 };
 
+import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
+import { canonicalToLexical } from '../features/editor/CanonicalLexicalConverter';
+import type { LexicalEditor } from 'lexical';
+
 interface LexicalEditorProps {
-    initialContent: string;
-    onChange: (content: string, wordCount: number, charCount: number) => void;
+    canonicalContent?: CanonicalDocument;
+    onChange: (editor: LexicalEditor, wordCount: number, charCount: number) => void;
 }
 
-export const LexicalEditorComponent = ({ initialContent, onChange }: LexicalEditorProps) => {
+export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEditorProps) => {
     const initialConfig = {
         namespace: 'WritingStudioEditor',
         theme,
-        editorState: initialContent ? initialContent : undefined,
+        editorState: undefined,
         nodes: [
             HeadingNode,
             ListNode,
@@ -144,14 +159,14 @@ export const LexicalEditorComponent = ({ initialContent, onChange }: LexicalEdit
                             ErrorBoundary={LexicalErrorBoundary}
                         />
                         <HistoryPlugin />
-                        <OnChangePlugin 
-                            onChange={(editorState: EditorState) => {
-                                const jsonString = JSON.stringify(editorState.toJSON());
+                        <CanonicalInitPlugin canonical={canonicalContent} />
+                                                <OnChangePlugin 
+                            onChange={(editorState: EditorState, editor: LexicalEditor) => {
                                 editorState.read(() => {
                                     const textContent = $getRoot().getTextContent();
                                     const charCount = textContent.length;
                                     const wordCount = textContent.trim().split(/\s+/).filter(word => word.length > 0).length;
-                                    onChange(jsonString, wordCount, charCount);
+                                    onChange(editor, wordCount, charCount);
                                 });
                             }} 
                         />
@@ -161,3 +176,4 @@ export const LexicalEditorComponent = ({ initialContent, onChange }: LexicalEdit
         </LexicalComposer>
     );
 };
+
