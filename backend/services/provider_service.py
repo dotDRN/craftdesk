@@ -3,6 +3,7 @@ from repositories.provider_repository import ProviderRepository
 from schemas.provider import ProviderCreate
 from database.database import AIProvider
 
+
 class ProviderService:
     def __init__(self, repository: ProviderRepository):
         self.repository = repository
@@ -19,7 +20,7 @@ class ProviderService:
             provider_type=data.provider_type,
             default_model=data.default_model,
             base_url=data.base_url,
-            api_key=data.api_key
+            api_key=data.api_key,
         )
 
     async def set_active_provider(self, provider_id: str) -> bool:

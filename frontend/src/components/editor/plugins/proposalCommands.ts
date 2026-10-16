@@ -1,0 +1,128 @@
+import {
+  createCommand,
+  $getSelection,
+  $isRangeSelection,
+  $createRangeSelection,
+  $setSelection,
+  $getNodeByKey,
+  $isTextNode,
+  $getRoot,
+} from 'lexical';
+import type { LexicalCommand, TextNode } from 'lexical';
+import type { SelectionSnapshot } from '../../../types/selection';
+
+export interface ApplyProposalPayload {
+  snapshot: SelectionSnapshot;
+  proposedText: string;
+}
+
+export const APPLY_PROPOSAL_COMMAND: LexicalCommand<ApplyProposalPayload> =
+  createCommand('APPLY_PROPOSAL_COMMAND');
+
+/**
+ * Attempts to restore Lexical selection over the snapshot's originalText range.
+ * Checks current selection, nodeKeys/offsets, and falls back to text search.
+ */
+export function restoreSnapshotSelection(snapshot: SelectionSnapshot): boolean {
+  // 1. Current selection already targets the original text
+  const currentSel = $getSelection();
+  if (
+    $isRangeSelection(currentSel) &&
+    currentSel.getTextContent() === snapshot.originalText
+  ) {
+    return true;
+  }
+
+  // 2. Exact anchor/focus key lookup
+  if (snapshot.anchorKey && snapshot.focusKey) {
+    const anchorNode = $getNodeByKey(snapshot.anchorKey);
+    const focusNode = $getNodeByKey(snapshot.focusKey);
+    if (anchorNode && focusNode && $isTextNode(anchorNode) && $isTextNode(focusNode)) {
+      const range = $createRangeSelection();
+      range.setTextNodeRange(
+        anchorNode,
+        snapshot.anchorOffset ?? 0,
+        focusNode,
+        snapshot.focusOffset ?? focusNode.getTextContentSize(),
+      );
+      if (range.getTextContent() === snapshot.originalText) {
+        $setSelection(range);
+        return true;
+      }
+    }
+  }
+
+  // 3. Single node key lookup
+  if (snapshot.nodeKeys && snapshot.nodeKeys.length === 1) {
+    const node = $getNodeByKey(snapshot.nodeKeys[0]);
+    if (node && $isTextNode(node)) {
+      const content = node.getTextContent();
+      const idx = content.indexOf(snapshot.originalText);
+      if (idx !== -1) {
+        const range = $createRangeSelection();
+        range.setTextNodeRange(node, idx, node, idx + snapshot.originalText.length);
+        $setSelection(range);
+        return true;
+      }
+    }
+  }
+
+  // 4. Multi-node key lookup
+  if (snapshot.nodeKeys && snapshot.nodeKeys.length > 1) {
+    const firstNode = $getNodeByKey(snapshot.nodeKeys[0]);
+    const lastNode = $getNodeByKey(snapshot.nodeKeys[snapshot.nodeKeys.length - 1]);
+    if (firstNode && lastNode && $isTextNode(firstNode) && $isTextNode(lastNode)) {
+      const range = $createRangeSelection();
+      range.setTextNodeRange(firstNode, 0, lastNode, lastNode.getTextContentSize());
+      if (range.getTextContent().includes(snapshot.originalText)) {
+        $setSelection(range);
+        return true;
+      }
+    }
+  }
+
+  // 5. Fallback: search across all text nodes in the root
+  const root = $getRoot();
+  const textNodes = root.getAllTextNodes();
+
+  for (const node of textNodes) {
+    const content = node.getTextContent();
+    const idx = content.indexOf(snapshot.originalText);
+    if (idx !== -1) {
+      const range = $createRangeSelection();
+      range.setTextNodeRange(node, idx, node, idx + snapshot.originalText.length);
+      $setSelection(range);
+      return true;
+    }
+  }
+
+  // Multi-node spanning search
+  let cumulative = '';
+  const nodeEntries: { node: TextNode; start: number; end: number }[] = [];
+  for (const node of textNodes) {
+    const start = cumulative.length;
+    cumulative += node.getTextContent();
+    nodeEntries.push({ node, start, end: cumulative.length });
+  }
+
+  const matchIdx = cumulative.indexOf(snapshot.originalText);
+  if (matchIdx !== -1) {
+    const endIdx = matchIdx + snapshot.originalText.length;
+    const startEntry = nodeEntries.find(
+      (e) => matchIdx >= e.start && matchIdx < e.end,
+    );
+    const endEntry = nodeEntries.find(
+      (e) => endIdx > e.start && endIdx <= e.end,
+    );
+    if (startEntry && endEntry) {
+      const startOffset = matchIdx - startEntry.start;
+      const endOffset = endIdx - endEntry.start;
+      const range = $createRangeSelection();
+      range.setTextNodeRange(startEntry.node, startOffset, endEntry.node, endOffset);
+      $setSelection(range);
+      return true;
+    }
+  }
+
+  return false;
+}

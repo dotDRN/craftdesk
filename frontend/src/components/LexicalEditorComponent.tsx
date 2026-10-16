@@ -16,6 +16,8 @@ import { INSERT_ORDERED_LIST_COMMAND, INSERT_UNORDERED_LIST_COMMAND } from '@lex
 import { $createHeadingNode, $createQuoteNode } from '@lexical/rich-text';
 import { $createCodeNode } from '@lexical/code';
 import type { EditorState } from 'lexical';
+import { SelectionMenuPlugin } from './editor/plugins/SelectionMenuPlugin';
+import { ProposalPlugin } from './editor/plugins/ProposalPlugin';
 
 const theme = {
     ltr: 'text-left',
@@ -160,7 +162,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                         />
                         <HistoryPlugin />
                         <CanonicalInitPlugin canonical={canonicalContent} />
-                                                <OnChangePlugin 
+                        <OnChangePlugin 
                             onChange={(editorState: EditorState, editor: LexicalEditor) => {
                                 editorState.read(() => {
                                     const textContent = $getRoot().getTextContent();
@@ -170,6 +172,8 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                                 });
                             }} 
                         />
+                        <SelectionMenuPlugin />
+                        <ProposalPlugin />
                     </div>
                 </div>
             </div>

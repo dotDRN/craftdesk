@@ -2,111 +2,270 @@ import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapab
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { X, CheckCircle, Save, AlertTriangle } from 'lucide-react';
 import { LexicalEditorComponent } from './LexicalEditorComponent';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import debounce from 'lodash.debounce';
 import type { LexicalEditor } from 'lexical';
 import { lexicalToCanonical } from '../features/editor/CanonicalLexicalConverter';
-import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
+import { DraftRecoveryDialog } from './dialogs/DraftRecoveryDialog';
+import { ConflictResolutionDialog } from './dialogs/ConflictResolutionDialog';
+import { draftManager } from '../core/recovery/DraftManager';
+import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
+import { FileConflictError } from '../core/filesystem/FileConflictError';
 
 export const EditorWorkspace = () => {
-    const { openTabs, activeTabPath, setActiveTab, closeTab } = useWorkspaceStore();
+    const { 
+        openTabs, 
+        activeTabPath, 
+        setActiveTab, 
+        closeTab, 
+        pendingDraftRecovery, 
+        resolveDraftRecovery,
+        pendingConflict,
+        resolveConflictSaveAsCopy,
+        resolveConflictReloadDisk,
+        resolveConflictOverwrite,
+    } = useWorkspaceStore();
     const activeTab = openTabs.find(t => t.path === activeTabPath);
-    
-    if (openTabs.length === 0) {
-        return (
-            <div className="flex-1 flex items-center justify-center bg-gray-50 h-full">
-                <div className="text-center text-gray-500">
-                    <p>No files open</p>
-                    <p className="text-sm mt-2">Select a file from the explorer to begin writing.</p>
-                </div>
-            </div>
-        );
-    }
 
     return (
         <div className="flex-1 flex flex-col h-full bg-white relative">
-            {/* Tabs */}
-            <div className="flex bg-gray-100 border-b border-gray-200 overflow-x-auto shrink-0">
-                {openTabs.map(tab => (
-                    <div 
-                        key={tab.path}
-                        onClick={() => setActiveTab(tab.path)}
-                        className={`group flex items-center gap-2 px-4 py-2 border-r border-gray-200 cursor-pointer min-w-[120px] max-w-[200px] ${
-                            activeTabPath === tab.path ? 'bg-white border-t-2 border-t-blue-500 text-gray-900' : 'text-gray-600 hover:bg-gray-50'
-                        }`}
-                    >
-                        <span className="text-sm truncate flex-1 select-none" title={tab.path}>{tab.name}</span>
-                        {tab.isDirty && <div className="w-2 h-2 rounded-full bg-yellow-500 shrink-0"></div>}
-                        <button 
-                            onClick={(e) => { e.stopPropagation(); closeTab(tab.path); }}
-                            className={`p-0.5 rounded-sm hover:bg-gray-200 ${activeTabPath === tab.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-                        >
-                            <X size={14} />
-                        </button>
-                    </div>
-                ))}
-            </div>
+            {pendingDraftRecovery && (
+                <DraftRecoveryDialog
+                    isOpen={true}
+                    fileName={pendingDraftRecovery.file.name}
+                    draft={pendingDraftRecovery.draft}
+                    onRestore={() => resolveDraftRecovery(true)}
+                    onDiscard={() => resolveDraftRecovery(false)}
+                />
+            )}
 
-            {/* Editor Area */}
-            <div className="flex-1 overflow-hidden relative">
-                {activeTab && (
-                    <EditorContainer 
-                        key={activeTab.id || activeTab.path} 
-                        tabPath={activeTab.path} 
-                    />
-                )}
-            </div>
+            {pendingConflict && (
+                <ConflictResolutionDialog
+                    isOpen={true}
+                    fileName={pendingConflict.file.name}
+                    diskModified={pendingConflict.diskModified}
+                    expectedModified={pendingConflict.expectedModified}
+                    onSaveAsCopy={resolveConflictSaveAsCopy}
+                    onReloadDisk={resolveConflictReloadDisk}
+                    onOverwrite={resolveConflictOverwrite}
+                />
+            )}
+
+            {openTabs.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center bg-gray-50 h-full">
+                    <div className="text-center text-gray-500">
+                        <p>No files open</p>
+                        <p className="text-sm mt-2">Select a file from the explorer to begin writing.</p>
+                    </div>
+                </div>
+            ) : (
+                <>
+                    {/* Tabs */}
+                    <div className="flex bg-gray-100 border-b border-gray-200 overflow-x-auto shrink-0">
+                        {openTabs.map(tab => (
+                            <div 
+                                key={tab.path}
+                                onClick={() => setActiveTab(tab.path)}
+                                className={`group flex items-center gap-2 px-4 py-2 border-r border-gray-200 cursor-pointer min-w-[120px] max-w-[200px] ${
+                                    activeTabPath === tab.path ? 'bg-white border-t-2 border-t-blue-500 text-gray-900' : 'text-gray-600 hover:bg-gray-50'
+                                }`}
+                            >
+                                <span className="text-sm truncate flex-1 select-none" title={tab.path}>{tab.name}</span>
+                                {tab.isDirty && <div className="w-2 h-2 rounded-full bg-yellow-500 shrink-0"></div>}
+                                <button 
+                                    onClick={(e) => { e.stopPropagation(); closeTab(tab.path); }}
+                                    className={`p-0.5 rounded-sm hover:bg-gray-200 ${activeTabPath === tab.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
+                                >
+                                    <X size={14} />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+
+                    {/* Editor Area */}
+                    <div className="flex-1 overflow-hidden relative">
+                        {activeTab && (
+                            <EditorContainer 
+                                key={activeTab.id || activeTab.path} 
+                                tabPath={activeTab.path} 
+                            />
+                        )}
+                    </div>
+                </>
+            )}
         </div>
     );
 };
 
 const EditorContainer = ({ tabPath }: { tabPath: string }) => {
-    const { openTabs, updateTabContent, markDirty } = useWorkspaceStore();
+    const { 
+        openTabs, 
+        updateTabContent, 
+        markDirty, 
+        updateCleanSnapshot, 
+        setPendingConflict 
+    } = useWorkspaceStore();
     const tab = openTabs.find(t => t.path === tabPath);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     const adapter = tab ? formatRegistry.getAdapterForExtension(tab.name) : undefined;
 
+    // Debounced emergency draft persistence in IndexedDB (500ms)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    const debouncedSave = useCallback(
-        debounce(async (tabId: string, canonicalContent: CanonicalDocument) => {
+    const debouncedDraftSave = useCallback(
+        debounce(async (filePath: string, content: string, baselineTimestamp: number) => {
+            await draftManager.saveDraft(filePath, content, baselineTimestamp);
+        }, 500),
+        []
+    );
+
+    // Debounced disk autosave (1000ms) with conflict checking
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const debouncedDiskSave = useCallback(
+        debounce(async (path: string) => {
             const storeState = useWorkspaceStore.getState();
-            const currentTab = storeState.openTabs.find(t => t.id === tabId);
-            if (!currentTab) return;
-            if (!adapter) return;
+            if (storeState.pendingConflict) return;
+
+            const currentTab = storeState.openTabs.find(t => t.path === path);
+            if (!currentTab || !currentTab.isDirty) return;
+            const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
+            if (!currentAdapter || !currentTab.canonicalContent) return;
+
+            let exportedString = '';
             try {
                 setSaving(true);
                 setError(null);
-                
-                // Export Canonical Document to target format string
-                const exportedString = await adapter.export(canonicalContent);
-                
-                // Write to real file system using File System Access API
-                const writable = await currentTab.handle.createWritable();
-                await writable.write(exportedString);
-                await writable.close();
-                
-                markDirty(currentTab.path, false);
+
+                const exported = await currentAdapter.export(currentTab.canonicalContent);
+                exportedString = typeof exported === 'string' ? exported : await (exported as Blob).text();
+                const normalizedExport = exportedString.replace(/\r\n/g, '\n');
+
+                // If content matches clean snapshot, skip disk write
+                if (normalizedExport === (currentTab.cleanSnapshot ?? '')) {
+                    markDirty(currentTab.path, false);
+                    await draftManager.clearDraft(currentTab.path);
+                    return;
+                }
+
+                const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp;
+                const writeResult = await browserFileSystemAdapter.writeFile(
+                    currentTab.handle,
+                    exportedString,
+                    { expectedLastModified: expected },
+                    currentTab.path
+                );
+
+                updateCleanSnapshot(currentTab.path, normalizedExport, writeResult.newLastModified);
+                await draftManager.clearDraft(currentTab.path);
             } catch (err: any) {
-                console.error("Save failed", err);
-                setError(err.message);
+                if (err instanceof FileConflictError || err.name === 'FileConflictError') {
+                    console.warn("File conflict detected on disk:", err);
+                    setPendingConflict({
+                        file: currentTab,
+                        currentContent: exportedString,
+                        diskModified: err.diskModified,
+                        expectedModified: err.expectedModified,
+                    });
+                } else {
+                    console.error("Save failed", err);
+                    setError(err.message);
+                }
             } finally {
                 setSaving(false);
             }
         }, 1000),
-        [markDirty, adapter]
+        [updateCleanSnapshot, markDirty, setPendingConflict]
     );
 
-    const handleContentChange = (editor: LexicalEditor, _wordCount: number, _charCount: number) => {
-        if (tab) {
-            markDirty(tab.path, true);
-            const canonical = lexicalToCanonical(editor);
-            updateTabContent(tab.path, canonical);
-            if (tab.id) debouncedSave(tab.id, canonical);
+    // Flush on unmount to prevent unsaved loss
+    useEffect(() => {
+        return () => {
+            debouncedDraftSave.flush();
+            debouncedDiskSave.flush();
+        };
+    }, [debouncedDraftSave, debouncedDiskSave]);
+
+    // Ctrl+S / Cmd+S shortcut to immediately save
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+                e.preventDefault();
+                debouncedDiskSave.flush();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [debouncedDiskSave]);
+
+    // Window focus check: detect external modifications while buffer is dirty
+    useEffect(() => {
+        const handleWindowFocus = async () => {
+            const store = useWorkspaceStore.getState();
+            const currentTab = store.openTabs.find(t => t.path === tabPath);
+            if (!currentTab || !currentTab.isDirty || !currentTab.handle) return;
+            if (store.pendingConflict) return;
+
+            try {
+                if (typeof currentTab.handle.getFile === 'function') {
+                    const freshFile = await currentTab.handle.getFile();
+                    const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp || 0;
+                    if (freshFile.lastModified > expected) {
+                        const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
+                        let currentContent = '';
+                        if (currentTab.canonicalContent && currentAdapter) {
+                            const exported = await currentAdapter.export(currentTab.canonicalContent);
+                            currentContent = typeof exported === 'string' ? exported : await (exported as Blob).text();
+                        }
+                        store.setPendingConflict({
+                            file: currentTab,
+                            currentContent,
+                            diskModified: freshFile.lastModified,
+                            expectedModified: expected,
+                        });
+                    }
+                }
+            } catch (err) {
+                console.warn("Focus conflict check encountered an error", err);
+            }
+        };
+
+        window.addEventListener('focus', handleWindowFocus);
+        return () => window.removeEventListener('focus', handleWindowFocus);
+    }, [tabPath]);
+
+    const handleContentChange = useCallback(async (editor: LexicalEditor, _wordCount: number, _charCount: number) => {
+        const storeState = useWorkspaceStore.getState();
+        const currentTab = storeState.openTabs.find(t => t.path === tabPath);
+        if (!currentTab) return;
+        const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
+        if (!currentAdapter) return;
+
+        const canonical = lexicalToCanonical(editor);
+        updateTabContent(currentTab.path, canonical);
+
+        const exported = await currentAdapter.export(canonical);
+        const exportedString = typeof exported === 'string' ? exported : await (exported as Blob).text();
+        const normalizedExport = exportedString.replace(/\r\n/g, '\n');
+        const baseline = (currentTab.cleanSnapshot ?? '').replace(/\r\n/g, '\n');
+        const isDirty = normalizedExport !== baseline;
+
+        markDirty(currentTab.path, isDirty);
+
+        if (isDirty) {
+            debouncedDraftSave(
+                currentTab.path,
+                normalizedExport,
+                currentTab.diskBaselineTimestamp || Date.now()
+            );
+            debouncedDiskSave(currentTab.path);
+        } else {
+            debouncedDraftSave.cancel();
+            debouncedDiskSave.cancel();
+            await draftManager.clearDraft(currentTab.path);
         }
-    };
+    }, [tabPath, updateTabContent, markDirty, debouncedDraftSave, debouncedDiskSave]);
 
     if (!tab) return null;
 
@@ -133,7 +292,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                         <Save size={12} className="animate-pulse" /> Saving...
                     </span>
                 )}
-                                {!saving && !error && !tab.isDirty && (
+                {!saving && !error && !tab.isDirty && (
                     <span className="text-green-500 flex items-center gap-1">
                         <CheckCircle size={12} /> Saved
                     </span>
@@ -141,7 +300,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 <button 
                     onClick={async () => {
                         if (!tab.canonicalContent) return;
-                                                const caps = getFileSystemCapabilities();
+                        const caps = getFileSystemCapabilities();
                         if (!caps.supported) {
                             alert(caps.reason);
                             return;
@@ -186,9 +345,3 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
         </div>
     );
 };
-
-
-
-
-
-

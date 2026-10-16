@@ -2,6 +2,8 @@ import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapab
 import { get as idbGet, set as idbSet } from 'idb-keyval';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
+import { draftManager, type DraftRecord } from '../core/recovery/DraftManager';
+import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 import { create } from 'zustand';
 
 export interface WorkspaceFile {
@@ -12,6 +14,9 @@ export interface WorkspaceFile {
     handle: any; // FileSystemFileHandle
     canonicalContent?: CanonicalDocument;
     isDirty: boolean;
+    cleanSnapshot?: string | null;
+    diskBaselineTimestamp?: number;
+    loadedLastModified?: number;
 }
 
 export interface WorkspaceFolder {
@@ -22,6 +27,20 @@ export interface WorkspaceFolder {
     children: (WorkspaceFile | WorkspaceFolder)[];
 }
 
+export interface DraftRecoveryState {
+    file: WorkspaceFile;
+    draft: DraftRecord;
+    diskContent: string;
+    diskTimestamp: number;
+}
+
+export interface FileConflictState {
+    file: WorkspaceFile;
+    currentContent: string;
+    diskModified: number;
+    expectedModified: number;
+}
+
 interface WorkspaceStore {
     rootHandle: any | null;
     rootFolder: WorkspaceFolder | null;
@@ -29,15 +48,23 @@ interface WorkspaceStore {
     activeTabPath: string | null;
     loading: boolean;
     error: string | null;
+    pendingDraftRecovery: DraftRecoveryState | null;
+    pendingConflict: FileConflictState | null;
 
     initWorkspace: () => Promise<void>;
     openWorkspace: () => Promise<void>;
     requestPermission: () => Promise<void>;
     refreshWorkspace: () => Promise<void>;
     openTab: (file: WorkspaceFile) => Promise<void>;
+    resolveDraftRecovery: (restore: boolean) => Promise<void>;
+    setPendingConflict: (conflict: FileConflictState | null) => void;
+    resolveConflictSaveAsCopy: () => Promise<void>;
+    resolveConflictReloadDisk: () => Promise<void>;
+    resolveConflictOverwrite: () => Promise<void>;
     closeTab: (path: string) => void;
     setActiveTab: (path: string) => void;
     markDirty: (path: string, isDirty: boolean) => void;
+    updateCleanSnapshot: (path: string, cleanSnapshot: string, diskBaselineTimestamp?: number) => void;
     updateTabContent: (path: string, canonical: CanonicalDocument) => void;
     createFile: (parentFolder: WorkspaceFolder, name: string) => Promise<void>;
     createFolder: (parentFolder: WorkspaceFolder, name: string) => Promise<void>;
@@ -94,6 +121,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     activeTabPath: null,
     loading: false,
     error: null,
+    pendingDraftRecovery: null,
+    pendingConflict: null,
 
     initWorkspace: async () => {
         set({ loading: true, error: null });
@@ -137,7 +166,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 rootFolder,
                 loading: false,
                 openTabs: [],
-                activeTabPath: null
+                activeTabPath: null,
+                pendingDraftRecovery: null,
+                pendingConflict: null,
             });
         } catch (err: any) {
             if (err.name === 'AbortError') {
@@ -178,22 +209,222 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
 
     openTab: async (file: WorkspaceFile) => {
         const state = get();
-        if (!state.openTabs.find(t => t.path === file.path)) {
-            const diskFile = await file.handle.getFile();
-            const contentString = await diskFile.text();
-            const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const existingTab = state.openTabs.find(t => t.path === file.path);
+        if (existingTab) {
+            set({ activeTabPath: file.path });
+            return;
+        }
+
+        let diskContent = '';
+        let diskTimestamp = Date.now();
+        if (file.handle && typeof file.handle.getFile === 'function') {
+            try {
+                const readResult = await browserFileSystemAdapter.readFile(file.handle);
+                diskContent = readResult.content;
+                diskTimestamp = readResult.lastModified;
+            } catch (err) {
+                console.warn('Failed to read file from disk handle', err);
+            }
+        }
+
+        const normalizedDiskContent = diskContent.replace(/\r\n/g, '\n');
+        const draft = await draftManager.getDraft(file.path);
+        if (draft && draft.content.replace(/\r\n/g, '\n') !== normalizedDiskContent) {
+            set({
+                pendingDraftRecovery: {
+                    file,
+                    draft,
+                    diskContent: normalizedDiskContent,
+                    diskTimestamp,
+                }
+            });
+            return;
+        }
+
+        if (draft) {
+            await draftManager.clearDraft(file.path);
+        }
+
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+        let canonicalContent;
+        if (adapter) {
+            canonicalContent = await adapter.import(normalizedDiskContent);
+        }
+        
+        set({
+            openTabs: [
+                ...state.openTabs,
+                {
+                    ...file,
+                    id: file.id || crypto.randomUUID(),
+                    canonicalContent,
+                    isDirty: false,
+                    cleanSnapshot: normalizedDiskContent,
+                    diskBaselineTimestamp: diskTimestamp,
+                    loadedLastModified: diskTimestamp,
+                }
+            ],
+            activeTabPath: file.path
+        });
+    },
+
+    resolveDraftRecovery: async (restore: boolean) => {
+        const { pendingDraftRecovery, openTabs } = get();
+        if (!pendingDraftRecovery) return;
+
+        const { file, draft, diskContent, diskTimestamp } = pendingDraftRecovery;
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+
+        if (restore) {
+            const contentToLoad = draft.content.replace(/\r\n/g, '\n');
             let canonicalContent;
             if (adapter) {
-                canonicalContent = await adapter.import(contentString);
+                canonicalContent = await adapter.import(contentToLoad);
             }
-            
             set({
-                openTabs: [...state.openTabs, { ...file, id: crypto.randomUUID(), canonicalContent }],
-                activeTabPath: file.path
+                openTabs: [
+                    ...openTabs.filter(t => t.path !== file.path),
+                    {
+                        ...file,
+                        id: file.id || crypto.randomUUID(),
+                        canonicalContent,
+                        isDirty: true,
+                        cleanSnapshot: diskContent,
+                        diskBaselineTimestamp: diskTimestamp,
+                        loadedLastModified: diskTimestamp,
+                    }
+                ],
+                activeTabPath: file.path,
+                pendingDraftRecovery: null,
             });
         } else {
-            set({ activeTabPath: file.path });
+            await draftManager.clearDraft(file.path);
+            let canonicalContent;
+            if (adapter) {
+                canonicalContent = await adapter.import(diskContent);
+            }
+            set({
+                openTabs: [
+                    ...openTabs.filter(t => t.path !== file.path),
+                    {
+                        ...file,
+                        id: file.id || crypto.randomUUID(),
+                        canonicalContent,
+                        isDirty: false,
+                        cleanSnapshot: diskContent,
+                        diskBaselineTimestamp: diskTimestamp,
+                        loadedLastModified: diskTimestamp,
+                    }
+                ],
+                activeTabPath: file.path,
+                pendingDraftRecovery: null,
+            });
         }
+    },
+
+    setPendingConflict: (conflict: FileConflictState | null) => {
+        set({ pendingConflict: conflict });
+    },
+
+    resolveConflictSaveAsCopy: async () => {
+        const { pendingConflict } = get();
+        if (!pendingConflict) return;
+
+        const { file, currentContent } = pendingConflict;
+        if (!file.parentHandle) throw new Error("Cannot save copy without parent handle.");
+
+        const dotIndex = file.name.lastIndexOf('.');
+        const baseName = dotIndex !== -1 ? file.name.substring(0, dotIndex) : file.name;
+        const ext = dotIndex !== -1 ? file.name.substring(dotIndex) : '';
+        const copyName = `${baseName}.conflict-${Date.now()}${ext}`;
+
+        const newFileHandle = await file.parentHandle.getFileHandle(copyName, { create: true });
+        const writeResult = await browserFileSystemAdapter.writeFile(
+            newFileHandle,
+            currentContent,
+            { force: true },
+            copyName
+        );
+
+        await draftManager.clearDraft(file.path);
+        await get().refreshWorkspace();
+
+        const parts = file.path.split('/');
+        parts.pop();
+        parts.push(copyName);
+        const newPath = parts.join('/');
+
+        const adapter = formatRegistry.getAdapterForExtension(copyName);
+        const canonicalContent = adapter ? await adapter.import(currentContent) : undefined;
+
+        set(state => {
+            const remainingTabs = state.openTabs.filter(t => t.path !== file.path);
+            const newTab: WorkspaceFile = {
+                id: crypto.randomUUID(),
+                path: newPath,
+                name: copyName,
+                handle: newFileHandle,
+                parentHandle: file.parentHandle,
+                canonicalContent,
+                isDirty: false,
+                cleanSnapshot: currentContent,
+                diskBaselineTimestamp: writeResult.newLastModified,
+                loadedLastModified: writeResult.newLastModified,
+            };
+            return {
+                openTabs: [...remainingTabs, newTab],
+                activeTabPath: newPath,
+                pendingConflict: null,
+            };
+        });
+    },
+
+    resolveConflictReloadDisk: async () => {
+        const { pendingConflict, openTabs } = get();
+        if (!pendingConflict) return;
+
+        const { file } = pendingConflict;
+        const readResult = await browserFileSystemAdapter.readFile(file.handle);
+        const normalizedDiskContent = readResult.content.replace(/\r\n/g, '\n');
+
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const canonicalContent = adapter ? await adapter.import(normalizedDiskContent) : undefined;
+
+        set({
+            openTabs: openTabs.map(t =>
+                t.path === file.path
+                    ? {
+                        ...t,
+                        canonicalContent,
+                        isDirty: false,
+                        cleanSnapshot: normalizedDiskContent,
+                        diskBaselineTimestamp: readResult.lastModified,
+                        loadedLastModified: readResult.lastModified,
+                    }
+                    : t
+            ),
+            pendingConflict: null,
+        });
+
+        await draftManager.clearDraft(file.path);
+    },
+
+    resolveConflictOverwrite: async () => {
+        const { pendingConflict, updateCleanSnapshot } = get();
+        if (!pendingConflict) return;
+
+        const { file, currentContent } = pendingConflict;
+
+        const writeResult = await browserFileSystemAdapter.writeFile(
+            file.handle,
+            currentContent,
+            { force: true },
+            file.path
+        );
+
+        updateCleanSnapshot(file.path, currentContent, writeResult.newLastModified);
+        await draftManager.clearDraft(file.path);
+        set({ pendingConflict: null });
     },
 
     closeTab: (path: string) => {
@@ -203,7 +434,14 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             if (newActive === path) {
                 newActive = newTabs.length > 0 ? newTabs[newTabs.length - 1].path : null;
             }
-            return { openTabs: newTabs, activeTabPath: newActive };
+            const pendingDraft = state.pendingDraftRecovery?.file.path === path ? null : state.pendingDraftRecovery;
+            const pendingConflict = state.pendingConflict?.file.path === path ? null : state.pendingConflict;
+            return {
+                openTabs: newTabs,
+                activeTabPath: newActive,
+                pendingDraftRecovery: pendingDraft,
+                pendingConflict: pendingConflict,
+            };
         });
     },
 
@@ -214,6 +452,23 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     markDirty: (path: string, isDirty: boolean) => {
         set(state => ({
             openTabs: state.openTabs.map(t => t.path === path ? { ...t, isDirty } : t)
+        }));
+    },
+
+    updateCleanSnapshot: (path: string, cleanSnapshot: string, diskBaselineTimestamp?: number) => {
+        const normalized = cleanSnapshot.replace(/\r\n/g, '\n');
+        set(state => ({
+            openTabs: state.openTabs.map(t =>
+                t.path === path
+                    ? {
+                        ...t,
+                        cleanSnapshot: normalized,
+                        diskBaselineTimestamp: diskBaselineTimestamp ?? t.diskBaselineTimestamp,
+                        loadedLastModified: diskBaselineTimestamp ?? t.loadedLastModified,
+                        isDirty: false,
+                    }
+                    : t
+            )
         }));
     },
     
@@ -288,6 +543,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             parts.push(newName);
             const newPath = parts.join('/');
             
+            const oldDraft = await draftManager.getDraft(file.path);
+            if (oldDraft) {
+                await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp);
+                await draftManager.clearDraft(file.path);
+            }
+
             set(state => ({
                 openTabs: state.openTabs.map(t => 
                     t.path === file.path 
@@ -382,6 +643,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         if (!file.parentHandle) throw new Error("Cannot delete without parent handle.");
         try {
             await file.parentHandle.removeEntry(file.name);
+            await draftManager.clearDraft(file.path);
             get().closeTab(file.path);
             get().refreshWorkspace();
         } catch (e: any) {

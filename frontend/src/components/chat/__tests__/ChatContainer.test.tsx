@@ -1,0 +1,244 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { ChatContainer } from '../ChatContainer';
+import { useChatStore } from '../../../stores/useChatStore';
+import { useContextStore } from '../../../stores/useContextStore';
+import { useProposalStore } from '../../../stores/useProposalStore';
+import { aiClient } from '../../../api/aiClient';
+import type { StreamCallbacks } from '../../../api/aiClient';
+
+// @ts-expect-error React act environment configuration
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+function changeTextarea(textarea: HTMLTextAreaElement, value: string) {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  if (descriptor?.set) {
+    descriptor.set.call(textarea, value);
+  } else {
+    textarea.value = value;
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  textarea.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+describe('ChatContainer Component', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useChatStore.getState().clearMessages();
+    useContextStore.getState().clearContext();
+    useProposalStore.getState().reset();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // Mock scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('renders initial empty state with model badge, context indicator, and prompt templates', () => {
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const modelBadge = container.querySelector('[data-testid="chat-model-badge"]');
+    expect(modelBadge).not.toBeNull();
+
+    const contextIndicator = container.querySelector('[data-testid="context-indicator"]');
+    expect(contextIndicator).not.toBeNull();
+    expect(contextIndicator?.textContent).toContain('0 files');
+
+    expect(container.textContent).toContain('AI Workspace');
+    expect(container.textContent).toContain('Brainstorm 3 dramatic plot twists');
+  });
+
+  it('updates context indicator when files are attached in useContextStore', () => {
+    act(() => {
+      useContextStore.getState().attachFile('World.md', 'World.md', 'Map of the continent');
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const contextIndicator = container.querySelector('[data-testid="context-indicator"]');
+    expect(contextIndicator?.textContent).toContain('1 file');
+  });
+
+  it('pre-fills input when clicking an empty-state suggestion', () => {
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const suggestionBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Brainstorm 3 dramatic plot twists'),
+    );
+    expect(suggestionBtn).toBeDefined();
+
+    act(() => {
+      suggestionBtn?.click();
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('Brainstorm 3 dramatic plot twists for this scene');
+  });
+
+  it('sends user message and invokes aiClient.streamChat with compiled context', async () => {
+    let capturedPayload: any = null;
+    let capturedCallbacks: StreamCallbacks | null = null;
+    let resolveStream: () => void = () => {};
+
+    vi.spyOn(aiClient, 'streamChat').mockImplementation((payload, callbacks) => {
+      capturedPayload = payload;
+      capturedCallbacks = callbacks;
+      return new Promise<void>((resolve) => {
+        resolveStream = resolve;
+      });
+    });
+
+    act(() => {
+      useContextStore.getState().attachFile('Characters.md', 'Characters.md', 'Evelyn is secretive.');
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'How would Evelyn react?');
+    });
+
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    expect(sendBtn).not.toBeNull();
+
+    act(() => {
+      sendBtn.click();
+    });
+
+    // Check payload passed to streamChat
+    expect(capturedPayload).not.toBeNull();
+    expect(capturedPayload.messages).toEqual([
+      { role: 'user', content: 'How would Evelyn react?' },
+    ]);
+    expect(capturedPayload.context).toContain('=== FILE: Characters.md ===');
+    expect(capturedPayload.context).toContain('Evelyn is secretive.');
+
+    // Simulate streaming token
+    act(() => {
+      capturedCallbacks?.onToken?.('She pauses and ');
+    });
+
+    const streamingBubble = container.querySelector('[data-testid="streaming-bubble"]');
+    expect(streamingBubble).not.toBeNull();
+    expect(streamingBubble?.textContent).toContain('She pauses and');
+
+    // Simulate done
+    await act(async () => {
+      capturedCallbacks?.onDone?.('She pauses and lowers her gaze.');
+      resolveStream();
+    });
+
+    // Stream finished, assistant message now rendered in chat
+    const assistantMsg = container.querySelector('[data-testid="chat-message-assistant"]');
+    expect(assistantMsg).not.toBeNull();
+    expect(assistantMsg?.textContent).toContain('She pauses and');
+  });
+
+  it('allows halting generation with the stop button', async () => {
+    let capturedSignal: AbortSignal | undefined;
+
+    vi.spyOn(aiClient, 'streamChat').mockImplementation((_payload, _callbacks, signal) => {
+      capturedSignal = signal;
+      return new Promise<void>((resolve) => {
+        signal?.addEventListener('abort', () => resolve());
+      });
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Long question');
+    });
+
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    act(() => {
+      sendBtn.click();
+    });
+
+    expect(useChatStore.getState().isStreaming).toBe(true);
+
+    const stopBtn = container.querySelector('[data-testid="stop-streaming-btn"]') as HTMLButtonElement;
+    expect(stopBtn).not.toBeNull();
+
+    act(() => {
+      stopBtn.click();
+    });
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(useChatStore.getState().isStreaming).toBe(false);
+  });
+
+  it('clears messages when clicking the clear chat button', () => {
+    act(() => {
+      useChatStore.getState().addMessage({ role: 'user', content: 'Message 1' });
+      useChatStore.getState().addMessage({ role: 'assistant', content: 'Reply 1' });
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    expect(container.querySelectorAll('[data-testid^="chat-message-"]')).toHaveLength(2);
+
+    const clearBtn = container.querySelector('[data-testid="clear-chat-btn"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+
+    act(() => {
+      clearBtn.click();
+    });
+
+    expect(useChatStore.getState().messages).toHaveLength(0);
+    expect(container.querySelectorAll('[data-testid^="chat-message-"]')).toHaveLength(0);
+  });
+
+  it('bridges assistant message to proposal pipeline via Insert as Proposal', () => {
+    act(() => {
+      useChatStore.getState().addMessage({
+        role: 'assistant',
+        content: 'Proposed paragraph for the manuscript.',
+      });
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const insertBtn = container.querySelector('button[aria-label="Insert as Proposal"]') as HTMLButtonElement;
+    expect(insertBtn).not.toBeNull();
+
+    act(() => {
+      insertBtn.click();
+    });
+
+    const proposalState = useProposalStore.getState();
+    expect(proposalState.isPanelOpen).toBe(true);
+    expect(proposalState.proposedText).toBe('Proposed paragraph for the manuscript.');
+    expect(proposalState.activeSnapshot).toBeDefined();
+  });
+});

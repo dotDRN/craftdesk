@@ -3,6 +3,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from database.database import init_db
 from api.routes import providers
+from api.routes.ai import ai_router
+from config.settings import settings
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -10,6 +13,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     yield
     # Shutdown
+
 
 app = FastAPI(
     title="Local AI Writing Studio",
@@ -20,7 +24,7 @@ app = FastAPI(
 # Configure CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -28,6 +32,8 @@ app.add_middleware(
 
 # Include API routes
 app.include_router(providers.router, prefix="/api")
+app.include_router(ai_router)
+
 
 @app.get("/api/hello")
 async def hello():

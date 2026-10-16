@@ -1,0 +1,12 @@
+from dataclasses import dataclass, field
+from typing import Optional, List
+
+
+@dataclass
+class AIRequestOptions:
+    """Typed configuration options for AI generation requests."""
+
+    temperature: float = 0.7
+    top_p: float = 0.9
+    max_tokens: Optional[int] = None
+    stop_sequences: List[str] = field(default_factory=list)

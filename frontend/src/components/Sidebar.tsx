@@ -1,8 +1,22 @@
 import { useState, useEffect } from 'react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { WorkspaceFile, WorkspaceFolder } from '../store/useWorkspaceStore';
-import { Folder, FileText, ChevronRight, ChevronDown, FolderOpen, FilePlus, FolderPlus, RefreshCw, Trash2, Pencil } from 'lucide-react';
+import {
+    Folder,
+    FileText,
+    ChevronRight,
+    ChevronDown,
+    FolderOpen,
+    FilePlus,
+    FolderPlus,
+    RefreshCw,
+    Trash2,
+    Pencil,
+    Pin,
+} from 'lucide-react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
+import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
+import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 
 export const Sidebar = () => {
     const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
@@ -96,6 +110,33 @@ export const Sidebar = () => {
         }
     };
 
+    const handleTogglePin = async (file: WorkspaceFile) => {
+        if (!isContextSupportedFile(file.name)) {
+            alert(`Cannot attach binary or unsupported file: ${file.name}. Only text and markdown files are supported.`);
+            return;
+        }
+
+        const contextStore = useContextStore.getState();
+        if (contextStore.isAttached(file.path)) {
+            contextStore.detachFile(file.path);
+        } else {
+            try {
+                const openTab = useWorkspaceStore.getState().openTabs.find((t) => t.path === file.path);
+                let content = '';
+                if (openTab?.cleanSnapshot) {
+                    content = openTab.cleanSnapshot;
+                } else if (file.handle) {
+                    const result = await browserFileSystemAdapter.readFile(file.handle);
+                    content = result.content;
+                }
+                contextStore.attachFile(file.path, file.name, content);
+            } catch (err: any) {
+                console.error('Failed to attach file to context:', err);
+                contextStore.setError(`Failed to read "${file.name}": ${err.message}`);
+            }
+        }
+    };
+
     if (!rootFolder) {
         return (
             <div className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col p-4 items-center justify-center text-center">
@@ -149,6 +190,7 @@ export const Sidebar = () => {
                     folder={rootFolder} 
                     isRoot={true} 
                     onContextMenu={handleContextMenu}
+                    onTogglePin={handleTogglePin}
                 />
             </div>
 
@@ -158,6 +200,31 @@ export const Sidebar = () => {
                     className="fixed bg-white border border-gray-200 shadow-lg rounded py-1 z-50 text-sm min-w-[150px]"
                     style={{ top: contextMenu.y, left: contextMenu.x }}
                 >
+                    {contextMenu.type === 'file' && (
+                        <>
+                            <button
+                                className="w-full text-left px-4 py-1.5 hover:bg-purple-50 hover:text-purple-700 flex items-center gap-2"
+                                onClick={() => {
+                                    handleTogglePin(contextMenu.target);
+                                    setContextMenu(null);
+                                }}
+                            >
+                                <Pin
+                                    size={14}
+                                    className={
+                                        useContextStore.getState().isAttached(contextMenu.target.path)
+                                            ? 'fill-purple-600 text-purple-600'
+                                            : 'text-gray-500'
+                                    }
+                                />
+                                {useContextStore.getState().isAttached(contextMenu.target.path)
+                                    ? 'Unpin from AI Context'
+                                    : 'Pin to AI Context'}
+                            </button>
+                            <div className="h-px bg-gray-200 my-1"></div>
+                        </>
+                    )}
+
                     {(contextMenu.type === 'folder' || contextMenu.type === 'workspace') && (
                         <>
                             <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: 'newFile', target: contextMenu.target }); setDialogInput(''); }}>
@@ -240,7 +307,17 @@ export const Sidebar = () => {
     );
 };
 
-const FolderNode = ({ folder, isRoot = false, onContextMenu }: { folder: WorkspaceFolder, isRoot?: boolean, onContextMenu: (e: React.MouseEvent, type: any, target: any) => void }) => {
+const FolderNode = ({
+    folder,
+    isRoot = false,
+    onContextMenu,
+    onTogglePin,
+}: {
+    folder: WorkspaceFolder;
+    isRoot?: boolean;
+    onContextMenu: (e: React.MouseEvent, type: any, target: any) => void;
+    onTogglePin: (file: WorkspaceFile) => void;
+}) => {
     const [isOpen, setIsOpen] = useState(isRoot);
     
     return (
@@ -261,9 +338,19 @@ const FolderNode = ({ folder, isRoot = false, onContextMenu }: { folder: Workspa
                 <div className={isRoot ? "" : "ml-4 border-l border-gray-200 pl-1"}>
                     {folder.children.map((child) => 
                         'children' in child ? (
-                            <FolderNode key={child.path} folder={child as WorkspaceFolder} onContextMenu={onContextMenu} />
+                            <FolderNode
+                                key={child.path}
+                                folder={child as WorkspaceFolder}
+                                onContextMenu={onContextMenu}
+                                onTogglePin={onTogglePin}
+                            />
                         ) : (
-                            <FileNode key={child.path} file={child as WorkspaceFile} onContextMenu={onContextMenu} />
+                            <FileNode
+                                key={child.path}
+                                file={child as WorkspaceFile}
+                                onContextMenu={onContextMenu}
+                                onTogglePin={onTogglePin}
+                            />
                         )
                     )}
                 </div>
@@ -272,10 +359,20 @@ const FolderNode = ({ folder, isRoot = false, onContextMenu }: { folder: Workspa
     );
 };
 
-const FileNode = ({ file, onContextMenu }: { file: WorkspaceFile, onContextMenu: (e: React.MouseEvent, type: any, target: any) => void }) => {
+const FileNode = ({
+    file,
+    onContextMenu,
+    onTogglePin,
+}: {
+    file: WorkspaceFile;
+    onContextMenu: (e: React.MouseEvent, type: any, target: any) => void;
+    onTogglePin: (file: WorkspaceFile) => void;
+}) => {
     const { openTab, activeTabPath } = useWorkspaceStore();
+    const isPinned = useContextStore((s) => s.isAttached(file.path));
     const isActive = activeTabPath === file.path;
     const adapter = formatRegistry.getAdapterForExtension(file.name);
+    const isSupported = isContextSupportedFile(file.name);
     
     const handleOpen = () => {
         if (!adapter) {
@@ -287,13 +384,36 @@ const FileNode = ({ file, onContextMenu }: { file: WorkspaceFile, onContextMenu:
     
     return (
         <div 
-            className={`flex items-center gap-1.5 p-1 rounded cursor-pointer ${isActive ? 'bg-blue-100 text-blue-800' : 'hover:bg-gray-200 text-gray-600'}`}
+            className={`group flex items-center justify-between p-1 rounded cursor-pointer ${
+                isActive ? 'bg-blue-100 text-blue-800' : 'hover:bg-gray-200 text-gray-600'
+            }`}
             onClick={handleOpen}
             onContextMenu={(e) => onContextMenu(e, 'file', file)}
             title={file.path}
         >
-            <FileText size={14} className={adapter ? "text-gray-500 shrink-0" : "text-gray-300 shrink-0"} />
-            <span className={`text-sm truncate ${adapter ? '' : 'italic opacity-70'}`}>{file.name}</span>
+            <div className="flex items-center gap-1.5 overflow-hidden flex-1 min-w-0">
+                <FileText size={14} className={adapter ? "text-gray-500 shrink-0" : "text-gray-300 shrink-0"} />
+                <span className={`text-sm truncate ${adapter ? '' : 'italic opacity-70'}`}>{file.name}</span>
+            </div>
+
+            {isSupported && (
+                <button
+                    type="button"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePin(file);
+                    }}
+                    className={`p-0.5 rounded transition-colors shrink-0 cursor-pointer ${
+                        isPinned
+                            ? 'text-purple-600 hover:text-purple-700 bg-purple-100 hover:bg-purple-200 opacity-100'
+                            : 'text-gray-400 hover:text-gray-600 opacity-0 group-hover:opacity-100'
+                    }`}
+                    title={isPinned ? 'Pinned to AI context (Click to unpin)' : 'Pin to AI context'}
+                    aria-label={isPinned ? `Unpin ${file.name} from AI context` : `Pin ${file.name} to AI context`}
+                >
+                    <Pin size={12} className={isPinned ? 'fill-purple-600' : ''} />
+                </button>
+            )}
         </div>
     );
 };

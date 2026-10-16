@@ -1,14 +1,17 @@
 from pydantic import BaseModel, ConfigDict
 from typing import Optional
 
+
 class ProviderBase(BaseModel):
     name: str
-    provider_type: str # 'ollama' or 'openai_compatible'
+    provider_type: str  # 'ollama' or 'openai_compatible'
     base_url: Optional[str] = None
     default_model: str
 
+
 class ProviderCreate(ProviderBase):
     api_key: Optional[str] = None
+
 
 class ProviderResponse(ProviderBase):
     id: str

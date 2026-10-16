@@ -37,7 +37,7 @@ export class TextFormatAdapter implements DocumentFormatAdapter {
             type: 'document',
             children: paragraphs.map(p => ({
                 type: 'paragraph',
-                children: [{ type: 'text', text: p.replace(/\r?\n/g, ' ') }]
+                children: [{ type: 'text', text: p }]
             }))
         };
     }
