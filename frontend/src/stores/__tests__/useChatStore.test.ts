@@ -104,4 +104,49 @@ describe('useChatStore', () => {
     useChatStore.getState().setActiveRightTab('chat');
     expect(useChatStore.getState().activeRightTab).toBe('chat');
   });
+
+  it('creates, switches, auto-titles, and deletes multiple conversations', () => {
+    useChatStore.setState({ conversations: [], activeConversationId: null, messages: [] });
+
+    // Create first conversation and add message (auto-titles from user message)
+    const conv1Id = useChatStore.getState().createNewConversation();
+    expect(useChatStore.getState().activeConversationId).toBe(conv1Id);
+
+    useChatStore.getState().addMessage({
+      role: 'user',
+      content: 'Develop a cyberpunk detective protagonist',
+    });
+    expect(useChatStore.getState().conversations[0].title).toBe(
+      'Develop a cyberpunk detective protagonist',
+    );
+    expect(useChatStore.getState().messages).toHaveLength(1);
+
+    // Create second conversation
+    const conv2Id = useChatStore.getState().createNewConversation('Worldbuilding Notes');
+    expect(useChatStore.getState().activeConversationId).toBe(conv2Id);
+    expect(useChatStore.getState().messages).toHaveLength(0);
+
+    useChatStore.getState().addMessage({
+      role: 'user',
+      content: 'Describe the neon district architecture',
+    });
+    expect(useChatStore.getState().messages).toHaveLength(1);
+    expect(useChatStore.getState().conversations).toHaveLength(2);
+
+    // Switch back to first conversation
+    useChatStore.getState().selectConversation(conv1Id);
+    expect(useChatStore.getState().activeConversationId).toBe(conv1Id);
+    expect(useChatStore.getState().messages[0].content).toBe(
+      'Develop a cyberpunk detective protagonist',
+    );
+
+    // Delete first conversation -> automatically selects remaining conversation
+    useChatStore.getState().deleteConversation(conv1Id);
+    expect(useChatStore.getState().conversations).toHaveLength(1);
+    expect(useChatStore.getState().activeConversationId).toBe(conv2Id);
+    expect(useChatStore.getState().messages[0].content).toBe(
+      'Describe the neon district architecture',
+    );
+  });
 });
+

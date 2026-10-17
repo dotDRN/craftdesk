@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { ChatContainer } from '../ChatContainer';
+import { ChatSidebar } from '../ChatSidebar';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { useProposalStore } from '../../../stores/useProposalStore';
@@ -29,6 +30,12 @@ describe('ChatContainer Component', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    useChatStore.setState({
+      conversations: [],
+      activeConversationId: null,
+      messages: [],
+      isChatSidebarOpen: true,
+    });
     useChatStore.getState().clearMessages();
     useContextStore.getState().clearContext();
     useProposalStore.getState().reset();
@@ -241,4 +248,109 @@ describe('ChatContainer Component', () => {
     expect(proposalState.proposedText).toBe('Proposed paragraph for the manuscript.');
     expect(proposalState.activeSnapshot).toBeDefined();
   });
+
+  it('renders ChatSidebar with conversation history, switches threads, and deletes conversations', () => {
+    let conv1Id = '';
+    let conv2Id = '';
+
+    act(() => {
+      conv1Id = useChatStore.getState().createNewConversation('Chapter 1 Brainstorm');
+      useChatStore.getState().addMessage({ role: 'user', content: 'Plot outline for Chapter 1' });
+
+      conv2Id = useChatStore.getState().createNewConversation('Character Dialogue');
+      useChatStore.getState().addMessage({ role: 'user', content: 'Dialogue between Aria and Kael' });
+    });
+
+    act(() => {
+      root.render(
+        <div className="flex">
+          <ChatSidebar />
+          <ChatContainer />
+        </div>,
+      );
+    });
+
+    const sidebar = container.querySelector('[data-testid="chat-history-sidebar"]');
+    expect(sidebar).not.toBeNull();
+    expect(sidebar?.className).toContain('w-[260px]');
+
+    // Both conversations are listed in sidebar
+    const item1 = container.querySelector(`[data-testid="conversation-item-${conv1Id}"]`) as HTMLElement;
+    const item2 = container.querySelector(`[data-testid="conversation-item-${conv2Id}"]`) as HTMLElement;
+    expect(item1).not.toBeNull();
+    expect(item2).not.toBeNull();
+    expect(item1.textContent).toContain('Chapter 1 Brainstorm');
+    expect(item2.textContent).toContain('Character Dialogue');
+
+    // Currently active is conv2
+    expect(container.textContent).toContain('Dialogue between Aria and Kael');
+
+    // Click conv1 in sidebar -> switches message view to conv1
+    act(() => {
+      item1.click();
+    });
+    expect(useChatStore.getState().activeConversationId).toBe(conv1Id);
+    expect(container.textContent).toContain('Plot outline for Chapter 1');
+
+    // Click New Chat button in sidebar -> creates empty thread
+    const newChatBtn = container.querySelector('[data-testid="new-conversation-btn"]') as HTMLButtonElement;
+    act(() => {
+      newChatBtn.click();
+    });
+    expect(useChatStore.getState().conversations).toHaveLength(3);
+    expect(useChatStore.getState().messages).toHaveLength(0);
+
+    // Delete conv1
+    const deleteConv1Btn = container.querySelector(`[data-testid="delete-conversation-${conv1Id}"]`) as HTMLButtonElement;
+    act(() => {
+      deleteConv1Btn.click();
+    });
+    expect(useChatStore.getState().conversations).toHaveLength(2);
+    expect(container.querySelector(`[data-testid="conversation-item-${conv1Id}"]`)).toBeNull();
+
+    // Toggle sidebar collapse from ChatContainer header
+    const toggleSidebarBtn = container.querySelector('[data-testid="toggle-chat-sidebar-btn"]') as HTMLButtonElement;
+    act(() => {
+      toggleSidebarBtn.click();
+    });
+    expect(useChatStore.getState().isChatSidebarOpen).toBe(false);
+    expect(sidebar?.className).toContain('w-0');
+  });
+
+  it('renders removable context attachment badges in the composer and renders markdown tables and code blocks', () => {
+    act(() => {
+      useContextStore.getState().attachFile('Lore.md', 'Lore.md', 'Ancient kingdom history');
+      useChatStore.getState().addMessage({
+        role: 'assistant',
+        content:
+          '| Character | Role |\n| --- | --- |\n| Aria | Protagonist |\n\n```ts\nconst chapter = 1;\n```',
+      });
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    // Verify context badge in composer
+    const badgesContainer = container.querySelector('[data-testid="composer-context-badges"]');
+    expect(badgesContainer).not.toBeNull();
+    const loreBadge = container.querySelector('[data-testid="context-badge-Lore.md"]');
+    expect(loreBadge).not.toBeNull();
+    expect(loreBadge?.textContent).toContain('Lore.md');
+
+    // Verify markdown table and code block rendered in assistant message
+    const mdContent = container.querySelector('[data-testid="assistant-markdown-content"]');
+    expect(mdContent).not.toBeNull();
+    expect(mdContent?.querySelector('table')).not.toBeNull();
+    expect(mdContent?.querySelector('pre code')).not.toBeNull();
+
+    // Detach context file via badge remove button
+    const removeBtn = loreBadge?.querySelector('button') as HTMLButtonElement;
+    act(() => {
+      removeBtn.click();
+    });
+    expect(useContextStore.getState().attachedFiles).toHaveLength(0);
+    expect(container.querySelector('[data-testid="composer-context-badges"]')).toBeNull();
+  });
 });
+

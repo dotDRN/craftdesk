@@ -1,1 +1,88 @@
 @import "tailwindcss";
+
+:root, [data-theme="light"] {
+  --bg-app: #F8F9FA;
+  --bg-surface: #FFFFFF;
+  --bg-canvas: #F1F3F4;
+  --bg-page: #FFFFFF;
+  --text-primary: #202124;
+  --text-secondary: #5F6368;
+  --text-muted: #80868B;
+  --border-subtle: #DADCE0;
+  --border-focus: #1A73E8;
+  --accent-primary: #1A73E8;
+  --accent-hover: #1557B0;
+  --accent-subtle: #E8F0FE;
+  --accent-text: #1967D2;
+  --status-success: #1E8E3E;
+  --status-warning: #F9AB00;
+  --status-error: #D93025;
+  --shadow-page: 0 1px 3px rgba(60,64,67,0.15), 0 1px 2px rgba(60,64,67,0.06);
+}
+
+[data-theme="dark"] {
+  --bg-app: #121316;
+  --bg-surface: #1A1D21;
+  --bg-canvas: #16181C;
+  --bg-page: #1E2227;
+  --text-primary: #E8EAED;
+  --text-secondary: #9AA0A6;
+  --text-muted: #5F6368;
+  --border-subtle: #2D3139;
+  --border-focus: #8AB4F8;
+  --accent-primary: #8AB4F8;
+  --accent-hover: #AECBFA;
+  --accent-subtle: #1E2E4A;
+  --accent-text: #D2E3FC;
+  --status-success: #81C995;
+  --status-warning: #FDD663;
+  --status-error: #F28B82;
+  --shadow-page: 0 2px 6px rgba(0,0,0,0.4);
+}
+
+[data-theme="sepia"] {
+  --bg-app: #F2ECE4;
+  --bg-surface: #E8E0D5;
+  --bg-canvas: #EDE4D8;
+  --bg-page: #FAF7F2;
+  --text-primary: #2C241E;
+  --text-secondary: #6B5E55;
+  --text-muted: #94877D;
+  --border-subtle: #D9CEBF;
+  --border-focus: #A05A2C;
+  --accent-primary: #A05A2C;
+  --accent-hover: #7D441F;
+  --accent-subtle: #F5EBE1;
+  --accent-text: #82441D;
+  --status-success: #43734A;
+  --status-warning: #BA7D18;
+  --status-error: #B03A2E;
+  --shadow-page: 0 1px 3px rgba(44,36,30,0.1);
+}
+
+[data-theme="sage"] {
+  --bg-app: #EBF0EC;
+  --bg-surface: #DFE7E0;
+  --bg-canvas: #E5ECE6;
+  --bg-page: #F6F9F6;
+  --text-primary: #1D2E24;
+  --text-secondary: #55685B;
+  --text-muted: #7E9484;
+  --border-subtle: #C8D6CA;
+  --border-focus: #2E6E4D;
+  --accent-primary: #2E6E4D;
+  --accent-hover: #225139;
+  --accent-subtle: #E2EFE6;
+  --accent-text: #24573D;
+  --status-success: #2E6E4D;
+  --status-warning: #B38600;
+  --status-error: #A83232;
+  --shadow-page: 0 1px 3px rgba(29,46,36,0.1);
+}
+
+/* Global theme color transitions */
+html, body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  transition: background-color 150ms ease, color 150ms ease;
+}

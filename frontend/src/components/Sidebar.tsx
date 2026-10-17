@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { WorkspaceFile, WorkspaceFolder } from '../store/useWorkspaceStore';
 import {
@@ -16,10 +16,12 @@ import {
 } from 'lucide-react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
+import { useUIStore } from '../stores/useUIStore';
 import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 
 export const Sidebar = () => {
     const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
+    const isLeftSidebarOpen = useUIStore((s) => s.isLeftSidebarOpen);
 
     const [contextMenu, setContextMenu] = useState<{
         type: 'file' | 'folder' | 'workspace',
@@ -35,6 +37,7 @@ export const Sidebar = () => {
 
     const [dialogInput, setDialogInput] = useState('');
     const [dialogError, setDialogError] = useState('');
+    const [isSubmitting, setIsSubmitting] = useState(false);
 
     useEffect(() => {
         initWorkspace();
@@ -45,6 +48,23 @@ export const Sidebar = () => {
         document.addEventListener('click', handleClick);
         return () => document.removeEventListener('click', handleClick);
     }, []);
+
+    const closeDialog = useCallback(() => {
+        if (isSubmitting) return;
+        setDialog(null);
+        setDialogInput('');
+        setDialogError('');
+    }, [isSubmitting]);
+
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' && dialog && !isSubmitting) {
+                closeDialog();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [dialog, isSubmitting, closeDialog]);
 
     const handleContextMenu = (e: React.MouseEvent, type: 'file' | 'folder' | 'workspace', target: any) => {
         e.preventDefault();
@@ -57,12 +77,12 @@ export const Sidebar = () => {
         });
     };
 
-            const hasUnsavedChanges = (target: any): boolean => {
+    const hasUnsavedChanges = (target: any): boolean => {
         const { openTabs } = useWorkspaceStore.getState();
         if (target.children) {
             // It's a folder. Check if any open tab is inside this folder and is dirty
-            const prefix = target.path + '/';
-            return openTabs.some(t => t.path.startsWith(prefix) && t.isDirty);
+            const prefix = target.path ? target.path + '/' : '';
+            return openTabs.some(t => (prefix ? t.path.startsWith(prefix) : true) && t.isDirty);
         } else {
             // It's a file. Check if it is dirty in openTabs
             const tab = openTabs.find(t => t.path === target.path);
@@ -72,11 +92,12 @@ export const Sidebar = () => {
 
     const handleDialogSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!dialog) return;
+        if (!dialog || isSubmitting) return;
         
         setDialogError('');
         const val = dialogInput.trim();
         
+        setIsSubmitting(true);
         try {
             if (dialog.type === 'newFile') {
                 if (!val) throw new Error("File name cannot be empty.");
@@ -88,7 +109,10 @@ export const Sidebar = () => {
                 await createFolder(dialog.target, val);
             } else if (dialog.type === 'renameFile') {
                 if (!val) throw new Error("File name cannot be empty.");
-                if (val === dialog.target.name) { setDialog(null); return; }
+                if (val === dialog.target.name) { 
+                    closeDialog(); 
+                    return; 
+                }
                 let finalVal = val;
                 if (!val.includes('.')) {
                     const oldExt = dialog.target.name.split('.').pop();
@@ -97,7 +121,10 @@ export const Sidebar = () => {
                 await renameFile(dialog.target, finalVal);
             } else if (dialog.type === 'renameFolder') {
                 if (!val) throw new Error("Folder name cannot be empty.");
-                if (val === dialog.target.name) { setDialog(null); return; }
+                if (val === dialog.target.name) { 
+                    closeDialog(); 
+                    return; 
+                }
                 await renameFolder(dialog.target, val);
             } else if (dialog.type === 'deleteFile') {
                 await deleteFile(dialog.target);
@@ -105,8 +132,12 @@ export const Sidebar = () => {
                 await deleteFolder(dialog.target);
             }
             setDialog(null);
+            setDialogInput('');
+            setDialogError('');
         } catch (err: any) {
-            setDialogError(err.message);
+            setDialogError(err.message || 'An error occurred');
+        } finally {
+            setIsSubmitting(false);
         }
     };
 
@@ -137,49 +168,62 @@ export const Sidebar = () => {
         }
     };
 
+    const sidebarContainerClass = `bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-primary)] h-full flex flex-col relative shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-in-out ${
+        isLeftSidebarOpen
+            ? 'w-60 border-r opacity-100'
+            : 'w-0 border-r-0 opacity-0 pointer-events-none'
+    }`;
+
     if (!rootFolder) {
         return (
-            <div className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col p-4 items-center justify-center text-center">
-                <FolderOpen size={48} className="text-gray-300 mb-4" />
-                <p className="text-gray-500 mb-4 text-sm">No workspace opened.</p>
-                <button 
-                    onClick={openWorkspace}
-                    disabled={loading}
-                    className="px-4 py-2 bg-blue-600 text-white rounded text-sm hover:bg-blue-700 disabled:opacity-50"
-                >
-                    {loading ? 'Opening...' : 'Open Folder'}
-                </button>
-                {error && <p className="text-red-500 text-xs mt-4">{error}</p>}
-                {rootHandle && error?.includes('Permission') && (
-                    <button onClick={requestPermission} className="px-4 py-2 mt-2 bg-yellow-500 text-white rounded text-sm hover:bg-yellow-600">
-                        Grant Permission
+            <aside data-testid="left-sidebar" aria-hidden={!isLeftSidebarOpen} className={sidebarContainerClass}>
+                <div className="w-60 h-full flex flex-col p-4 items-center justify-center text-center">
+                    <FolderOpen size={48} className="text-[var(--text-muted)] mb-4" />
+                    <p className="text-[var(--text-secondary)] mb-4 text-sm">No workspace opened.</p>
+                    <button 
+                        onClick={openWorkspace}
+                        disabled={loading}
+                        className="px-4 py-2 bg-[var(--accent-primary)] text-white rounded text-sm hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                        {loading ? 'Opening...' : 'Open Folder'}
                     </button>
-                )}
-            </div>
+                    {error && <p className="text-[var(--status-error)] text-xs mt-4">{error}</p>}
+                    {rootHandle && error?.includes('Permission') && (
+                        <button onClick={requestPermission} className="px-4 py-2 mt-2 bg-yellow-500 text-white rounded text-sm hover:bg-yellow-600 cursor-pointer">
+                            Grant Permission
+                        </button>
+                    )}
+                </div>
+            </aside>
         );
     }
 
     return (
-        <div 
-            className="w-64 bg-gray-50 border-r border-gray-200 h-full flex flex-col relative"
-            onContextMenu={(e) => {
-                if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('flex-1')) {
-                    handleContextMenu(e, 'workspace', rootFolder);
-                }
-            }}
+        <aside
+            data-testid="left-sidebar"
+            aria-hidden={!isLeftSidebarOpen}
+            className={sidebarContainerClass}
         >
-            <div className="p-2 border-b border-gray-200 flex justify-between items-center bg-white shrink-0">
-                <h2 className="font-semibold text-gray-700 text-xs uppercase tracking-wider truncate flex-1" title={rootFolder.name}>
+            <div
+                className="w-60 h-full flex flex-col relative"
+                onContextMenu={(e) => {
+                    if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('flex-1')) {
+                        handleContextMenu(e, 'workspace', rootFolder);
+                    }
+                }}
+            >
+                <div className="p-2 border-b border-[var(--border-subtle)] flex justify-between items-center bg-[var(--bg-surface)] shrink-0">
+                <h2 className="font-semibold text-[var(--text-secondary)] text-xs uppercase tracking-wider truncate flex-1" title={rootFolder.name}>
                     {rootFolder.name}
                 </h2>
                 <div className="flex gap-1">
-                    <button onClick={() => { setDialog({ type: 'newFile', target: rootFolder }); setDialogInput(''); }} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="New File">
+                    <button onClick={() => { setDialog({ type: 'newFile', target: rootFolder }); setDialogInput(''); }} className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] rounded hover:bg-[var(--accent-subtle)] cursor-pointer" title="New File">
                         <FilePlus size={14} />
                     </button>
-                    <button onClick={() => { setDialog({ type: 'newFolder', target: rootFolder }); setDialogInput(''); }} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="New Folder">
+                    <button onClick={() => { setDialog({ type: 'newFolder', target: rootFolder }); setDialogInput(''); }} className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] rounded hover:bg-[var(--accent-subtle)] cursor-pointer" title="New Folder">
                         <FolderPlus size={14} />
                     </button>
-                    <button onClick={refreshWorkspace} className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-gray-100" title="Refresh">
+                    <button onClick={refreshWorkspace} className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] rounded hover:bg-[var(--accent-subtle)] cursor-pointer" title="Refresh">
                         <RefreshCw size={14} />
                     </button>
                 </div>
@@ -197,13 +241,13 @@ export const Sidebar = () => {
             {/* Context Menu Overlay */}
             {contextMenu && (
                 <div 
-                    className="fixed bg-white border border-gray-200 shadow-lg rounded py-1 z-50 text-sm min-w-[150px]"
+                    className="fixed bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-xl rounded-md py-1 z-50 text-sm min-w-[160px] text-[var(--text-primary)]"
                     style={{ top: contextMenu.y, left: contextMenu.x }}
                 >
                     {contextMenu.type === 'file' && (
                         <>
                             <button
-                                className="w-full text-left px-4 py-1.5 hover:bg-purple-50 hover:text-purple-700 flex items-center gap-2"
+                                className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer"
                                 onClick={() => {
                                     handleTogglePin(contextMenu.target);
                                     setContextMenu(null);
@@ -213,43 +257,43 @@ export const Sidebar = () => {
                                     size={14}
                                     className={
                                         useContextStore.getState().isAttached(contextMenu.target.path)
-                                            ? 'fill-purple-600 text-purple-600'
-                                            : 'text-gray-500'
+                                            ? 'fill-[var(--accent-primary)] text-[var(--accent-primary)]'
+                                            : 'text-[var(--text-muted)]'
                                     }
                                 />
                                 {useContextStore.getState().isAttached(contextMenu.target.path)
                                     ? 'Unpin from AI Context'
                                     : 'Pin to AI Context'}
                             </button>
-                            <div className="h-px bg-gray-200 my-1"></div>
+                            <div className="h-px bg-[var(--border-subtle)] my-1"></div>
                         </>
                     )}
 
                     {(contextMenu.type === 'folder' || contextMenu.type === 'workspace') && (
                         <>
-                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: 'newFile', target: contextMenu.target }); setDialogInput(''); }}>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: 'newFile', target: contextMenu.target }); setDialogInput(''); }}>
                                 <FilePlus size={14} /> New File
                             </button>
-                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: 'newFolder', target: contextMenu.target }); setDialogInput(''); }}>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: 'newFolder', target: contextMenu.target }); setDialogInput(''); }}>
                                 <FolderPlus size={14} /> New Folder
                             </button>
-                            <div className="h-px bg-gray-200 my-1"></div>
+                            <div className="h-px bg-[var(--border-subtle)] my-1"></div>
                         </>
                     )}
                     
                     {contextMenu.type !== 'workspace' && (
                         <>
-                            <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'renameFile' : 'renameFolder', target: contextMenu.target }); setDialogInput(contextMenu.target.name); }}>
+                            <button className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'renameFile' : 'renameFolder', target: contextMenu.target }); setDialogInput(contextMenu.target.name); }}>
                                 <Pencil size={14} /> Rename
                             </button>
-                            <button className="w-full text-left px-4 py-1.5 text-red-600 hover:bg-red-50 flex items-center gap-2" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'deleteFile' : 'deleteFolder', target: contextMenu.target }); }}>
+                            <button className="w-full text-left px-4 py-1.5 text-[var(--status-error)] hover:bg-red-50 flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'deleteFile' : 'deleteFolder', target: contextMenu.target }); }}>
                                 <Trash2 size={14} /> Delete
                             </button>
                         </>
                     )}
 
                     {contextMenu.type === 'workspace' && (
-                        <button className="w-full text-left px-4 py-1.5 hover:bg-blue-50 hover:text-blue-700 flex items-center gap-2" onClick={refreshWorkspace}>
+                        <button className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer" onClick={refreshWorkspace}>
                             <RefreshCw size={14} /> Refresh
                         </button>
                     )}
@@ -258,8 +302,14 @@ export const Sidebar = () => {
 
             {/* Dialog Overlay */}
             {dialog && (
-                <div className="fixed inset-0 bg-black/30 z-50 flex items-center justify-center p-4">
-                    <div className="bg-white rounded-lg shadow-xl w-full max-w-sm p-4">
+                <div 
+                    className="fixed inset-0 bg-black/30 z-50 flex items-center justify-center p-4"
+                    onClick={closeDialog}
+                >
+                    <div 
+                        className="bg-white rounded-lg shadow-xl w-full max-w-sm p-4"
+                        onClick={(e) => e.stopPropagation()}
+                    >
                         <h3 className="font-semibold text-lg mb-4">
                             {dialog.type === 'newFile' && 'Create New File'}
                             {dialog.type === 'newFolder' && 'Create New Folder'}
@@ -282,7 +332,8 @@ export const Sidebar = () => {
                                     <input 
                                         autoFocus
                                         type="text" 
-                                        className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-blue-500"
+                                        disabled={isSubmitting}
+                                        className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-blue-500 disabled:bg-gray-100 disabled:text-gray-500"
                                         value={dialogInput}
                                         onChange={(e) => setDialogInput(e.target.value)}
                                         placeholder="Name..."
@@ -292,18 +343,30 @@ export const Sidebar = () => {
                             )}
 
                             <div className="flex justify-end gap-2">
-                                <button type="button" onClick={() => setDialog(null)} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded text-sm font-medium">
+                                <button 
+                                    type="button" 
+                                    onClick={closeDialog} 
+                                    disabled={isSubmitting}
+                                    className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded text-sm font-medium disabled:opacity-50"
+                                >
                                     Cancel
                                 </button>
-                                <button type="submit" className={`px-4 py-2 text-white rounded text-sm font-medium ${dialog.type.startsWith('delete') ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
-                                    {dialog.type.startsWith('delete') ? 'Delete' : 'Save'}
+                                <button 
+                                    type="submit" 
+                                    disabled={isSubmitting}
+                                    className={`px-4 py-2 text-white rounded text-sm font-medium disabled:opacity-50 ${dialog.type.startsWith('delete') ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}
+                                >
+                                    {isSubmitting 
+                                        ? (dialog.type.startsWith('delete') ? 'Deleting...' : 'Saving...') 
+                                        : (dialog.type.startsWith('delete') ? 'Delete' : 'Save')}
                                 </button>
                             </div>
                         </form>
                     </div>
                 </div>
             )}
-        </div>
+            </div>
+        </aside>
     );
 };
 
@@ -324,18 +387,18 @@ const FolderNode = ({
         <div className="mb-0.5">
             {!isRoot && (
                 <div 
-                    className="flex items-center gap-1.5 p-1 rounded cursor-pointer hover:bg-gray-200 text-gray-700"
+                    className="flex items-center gap-1.5 p-1 rounded cursor-pointer hover:bg-[var(--accent-subtle)] text-[var(--text-primary)] transition-colors"
                     onClick={() => setIsOpen(!isOpen)}
                     onContextMenu={(e) => onContextMenu(e, 'folder', folder)}
                 >
-                    {isOpen ? <ChevronDown size={14} className="text-gray-500 shrink-0" /> : <ChevronRight size={14} className="text-gray-500 shrink-0" />}
-                    <Folder size={14} className="text-blue-500 shrink-0" />
+                    {isOpen ? <ChevronDown size={14} className="text-[var(--text-muted)] shrink-0" /> : <ChevronRight size={14} className="text-[var(--text-muted)] shrink-0" />}
+                    <Folder size={14} className="text-[var(--accent-primary)] shrink-0" />
                     <span className="text-sm truncate">{folder.name}</span>
                 </div>
             )}
             
             {(isOpen || isRoot) && (
-                <div className={isRoot ? "" : "ml-4 border-l border-gray-200 pl-1"}>
+                <div className={isRoot ? "" : "ml-4 border-l border-[var(--border-subtle)] pl-1"}>
                     {folder.children.map((child) => 
                         'children' in child ? (
                             <FolderNode
@@ -384,15 +447,15 @@ const FileNode = ({
     
     return (
         <div 
-            className={`group flex items-center justify-between p-1 rounded cursor-pointer ${
-                isActive ? 'bg-blue-100 text-blue-800' : 'hover:bg-gray-200 text-gray-600'
+            className={`group flex items-center justify-between p-1 rounded cursor-pointer transition-colors ${
+                isActive ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] font-semibold' : 'hover:bg-[var(--accent-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
             onClick={handleOpen}
             onContextMenu={(e) => onContextMenu(e, 'file', file)}
             title={file.path}
         >
             <div className="flex items-center gap-1.5 overflow-hidden flex-1 min-w-0">
-                <FileText size={14} className={adapter ? "text-gray-500 shrink-0" : "text-gray-300 shrink-0"} />
+                <FileText size={14} className={adapter ? "text-[var(--text-muted)] shrink-0" : "text-[var(--text-muted)]/50 shrink-0"} />
                 <span className={`text-sm truncate ${adapter ? '' : 'italic opacity-70'}`}>{file.name}</span>
             </div>
 
@@ -405,13 +468,13 @@ const FileNode = ({
                     }}
                     className={`p-0.5 rounded transition-colors shrink-0 cursor-pointer ${
                         isPinned
-                            ? 'text-purple-600 hover:text-purple-700 bg-purple-100 hover:bg-purple-200 opacity-100'
-                            : 'text-gray-400 hover:text-gray-600 opacity-0 group-hover:opacity-100'
+                            ? 'text-[var(--accent-primary)] hover:opacity-80 bg-[var(--accent-subtle)] opacity-100'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] opacity-0 group-hover:opacity-100'
                     }`}
                     title={isPinned ? 'Pinned to AI context (Click to unpin)' : 'Pin to AI context'}
                     aria-label={isPinned ? `Unpin ${file.name} from AI context` : `Pin ${file.name} to AI context`}
                 >
-                    <Pin size={12} className={isPinned ? 'fill-purple-600' : ''} />
+                    <Pin size={12} className={isPinned ? 'fill-[var(--accent-primary)]' : ''} />
                 </button>
             )}
         </div>

@@ -1,7 +1,7 @@
-import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { X, CheckCircle, Save, AlertTriangle } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 import { LexicalEditorComponent } from './LexicalEditorComponent';
+import { DocumentTabBar } from './DocumentTabBar';
 import { useCallback, useEffect, useState } from 'react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import debounce from 'lodash.debounce';
@@ -17,8 +17,6 @@ export const EditorWorkspace = () => {
     const { 
         openTabs, 
         activeTabPath, 
-        setActiveTab, 
-        closeTab, 
         pendingDraftRecovery, 
         resolveDraftRecovery,
         pendingConflict,
@@ -29,7 +27,10 @@ export const EditorWorkspace = () => {
     const activeTab = openTabs.find(t => t.path === activeTabPath);
 
     return (
-        <div className="flex-1 flex flex-col h-full bg-white relative">
+        <div
+            data-testid="editor-workspace"
+            className="flex-1 min-w-0 flex flex-col h-full bg-[var(--bg-canvas)] relative transition-colors duration-150"
+        >
             {pendingDraftRecovery && (
                 <DraftRecoveryDialog
                     isOpen={true}
@@ -52,47 +53,25 @@ export const EditorWorkspace = () => {
                 />
             )}
 
+            {/* Tier 2: Document Navigation & Panel Toggles */}
+            <DocumentTabBar />
+
             {openTabs.length === 0 ? (
-                <div className="flex-1 flex items-center justify-center bg-gray-50 h-full">
-                    <div className="text-center text-gray-500">
-                        <p>No files open</p>
-                        <p className="text-sm mt-2">Select a file from the explorer to begin writing.</p>
+                <div className="flex-1 flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)] h-full">
+                    <div className="text-center">
+                        <p className="font-medium text-[var(--text-primary)]">No files open</p>
+                        <p className="text-sm mt-2 text-[var(--text-muted)]">Select a file from the explorer to begin writing.</p>
                     </div>
                 </div>
             ) : (
-                <>
-                    {/* Tabs */}
-                    <div className="flex bg-gray-100 border-b border-gray-200 overflow-x-auto shrink-0">
-                        {openTabs.map(tab => (
-                            <div 
-                                key={tab.path}
-                                onClick={() => setActiveTab(tab.path)}
-                                className={`group flex items-center gap-2 px-4 py-2 border-r border-gray-200 cursor-pointer min-w-[120px] max-w-[200px] ${
-                                    activeTabPath === tab.path ? 'bg-white border-t-2 border-t-blue-500 text-gray-900' : 'text-gray-600 hover:bg-gray-50'
-                                }`}
-                            >
-                                <span className="text-sm truncate flex-1 select-none" title={tab.path}>{tab.name}</span>
-                                {tab.isDirty && <div className="w-2 h-2 rounded-full bg-yellow-500 shrink-0"></div>}
-                                <button 
-                                    onClick={(e) => { e.stopPropagation(); closeTab(tab.path); }}
-                                    className={`p-0.5 rounded-sm hover:bg-gray-200 ${activeTabPath === tab.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-                                >
-                                    <X size={14} />
-                                </button>
-                            </div>
-                        ))}
-                    </div>
-
-                    {/* Editor Area */}
-                    <div className="flex-1 overflow-hidden relative">
-                        {activeTab && (
-                            <EditorContainer 
-                                key={activeTab.id || activeTab.path} 
-                                tabPath={activeTab.path} 
-                            />
-                        )}
-                    </div>
-                </>
+                <div className="flex-1 overflow-hidden relative">
+                    {activeTab && (
+                        <EditorContainer 
+                            key={activeTab.id || activeTab.path} 
+                            tabPath={activeTab.path} 
+                        />
+                    )}
+                </div>
             )}
         </div>
     );
@@ -107,8 +86,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
         setPendingConflict 
     } = useWorkspaceStore();
     const tab = openTabs.find(t => t.path === tabPath);
-    const [saving, setSaving] = useState(false);
-    const [error, setError] = useState<string | null>(null);
+    const [_saving, setSaving] = useState(false);
+    const [_error, setError] = useState<string | null>(null);
 
     const adapter = tab ? formatRegistry.getAdapterForExtension(tab.name) : undefined;
 
@@ -137,6 +116,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
             try {
                 setSaving(true);
                 setError(null);
+                useWorkspaceStore.getState().setTabSaving(path, true, null);
 
                 const exported = await currentAdapter.export(currentTab.canonicalContent);
                 exportedString = typeof exported === 'string' ? exported : await (exported as Blob).text();
@@ -145,6 +125,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 // If content matches clean snapshot, skip disk write
                 if (normalizedExport === (currentTab.cleanSnapshot ?? '')) {
                     markDirty(currentTab.path, false);
+                    useWorkspaceStore.getState().setTabSaving(path, false, null);
                     await draftManager.clearDraft(currentTab.path);
                     return;
                 }
@@ -162,6 +143,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
             } catch (err: any) {
                 if (err instanceof FileConflictError || err.name === 'FileConflictError') {
                     console.warn("File conflict detected on disk:", err);
+                    useWorkspaceStore.getState().setTabSaving(path, false, "File conflict detected on disk");
                     setPendingConflict({
                         file: currentTab,
                         currentContent: exportedString,
@@ -171,9 +153,11 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 } else {
                     console.error("Save failed", err);
                     setError(err.message);
+                    useWorkspaceStore.getState().setTabSaving(path, false, err.message);
                 }
             } finally {
                 setSaving(false);
+                useWorkspaceStore.getState().setTabSaving(path, false);
             }
         }, 1000),
         [updateCleanSnapshot, markDirty, setPendingConflict]
@@ -280,64 +264,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
     }
 
     return (
-        <div className="h-full relative">
-            <div className="absolute top-2 right-4 z-10 flex items-center gap-2 text-xs">
-                {error && (
-                    <span className="text-red-500 flex items-center gap-1">
-                        <AlertTriangle size={12} /> Save Failed
-                    </span>
-                )}
-                {saving && (
-                    <span className="text-gray-400 flex items-center gap-1">
-                        <Save size={12} className="animate-pulse" /> Saving...
-                    </span>
-                )}
-                {!saving && !error && !tab.isDirty && (
-                    <span className="text-green-500 flex items-center gap-1">
-                        <CheckCircle size={12} /> Saved
-                    </span>
-                )}
-                <button 
-                    onClick={async () => {
-                        if (!tab.canonicalContent) return;
-                        const caps = getFileSystemCapabilities();
-                        if (!caps.supported) {
-                            alert(caps.reason);
-                            return;
-                        }
-                        try {
-                            // @ts-ignore
-                            const handle = await window.showSaveFilePicker({
-                                suggestedName: tab.name.split('.')[0],
-                                types: formatRegistry.getAllAdapters().map(a => ({
-                                    description: a.name,
-                                    accept: { [a.mimeType || 'text/plain']: a.extensions }
-                                }))
-                            });
-                            const targetAdapter = formatRegistry.getAdapterForExtension(handle.name);
-                            if (!targetAdapter) {
-                                alert("Unsupported format selected.");
-                                return;
-                            }
-                            const exportedString = await targetAdapter.export(tab.canonicalContent);
-                            const writable = await handle.createWritable();
-                            await writable.write(exportedString);
-                            await writable.close();
-                            alert("Export successful!");
-                        } catch(e: any) {
-                            if (e.name === 'SecurityError' || e.name === 'NotAllowedError') {
-                                alert("Local file access permission was denied. Allow filesystem access and try again.");
-                            } else if (e.name !== 'AbortError') {
-                                alert("Export failed: " + e.message);
-                            }
-                        }
-                    }}
-                    className="ml-2 px-2 py-1 bg-gray-100 text-gray-700 hover:bg-gray-200 rounded border border-gray-300"
-                >
-                    Export As...
-                </button>
-            </div>
-
+        <div className="h-full relative flex flex-col overflow-hidden">
             <LexicalEditorComponent 
                 canonicalContent={tab.canonicalContent} 
                 onChange={handleContentChange} 

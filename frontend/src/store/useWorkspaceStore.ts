@@ -17,6 +17,8 @@ export interface WorkspaceFile {
     cleanSnapshot?: string | null;
     diskBaselineTimestamp?: number;
     loadedLastModified?: number;
+    isSaving?: boolean;
+    saveError?: string | null;
 }
 
 export interface WorkspaceFolder {
@@ -64,6 +66,7 @@ interface WorkspaceStore {
     closeTab: (path: string) => void;
     setActiveTab: (path: string) => void;
     markDirty: (path: string, isDirty: boolean) => void;
+    setTabSaving: (path: string, isSaving: boolean, error?: string | null) => void;
     updateCleanSnapshot: (path: string, cleanSnapshot: string, diskBaselineTimestamp?: number) => void;
     updateTabContent: (path: string, canonical: CanonicalDocument) => void;
     createFile: (parentFolder: WorkspaceFolder, name: string) => Promise<void>;
@@ -106,7 +109,7 @@ const buildTree = async (dirHandle: any, parentPath = '', parentHandle: any | nu
     });
 
     return {
-        path: parentPath || dirHandle.name,
+        path: parentPath,
         name: dirHandle.name,
         handle: dirHandle,
         parentHandle,
@@ -395,6 +398,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 t.path === file.path
                     ? {
                         ...t,
+                        id: crypto.randomUUID(),
                         canonicalContent,
                         isDirty: false,
                         cleanSnapshot: normalizedDiskContent,
@@ -450,8 +454,26 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
     
     markDirty: (path: string, isDirty: boolean) => {
+        const tab = get().openTabs.find(t => t.path === path);
+        if (tab && tab.isDirty === isDirty) return;
         set(state => ({
-            openTabs: state.openTabs.map(t => t.path === path ? { ...t, isDirty } : t)
+            openTabs: state.openTabs.map(t =>
+                t.path === path ? { ...t, isDirty, saveError: isDirty ? t.saveError : null } : t
+            )
+        }));
+    },
+
+    setTabSaving: (path: string, isSaving: boolean, error?: string | null) => {
+        set(state => ({
+            openTabs: state.openTabs.map(t =>
+                t.path === path
+                    ? {
+                        ...t,
+                        isSaving,
+                        saveError: error !== undefined ? error : (isSaving ? null : t.saveError),
+                    }
+                    : t
+            )
         }));
     },
 
@@ -466,6 +488,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                         diskBaselineTimestamp: diskBaselineTimestamp ?? t.diskBaselineTimestamp,
                         loadedLastModified: diskBaselineTimestamp ?? t.loadedLastModified,
                         isDirty: false,
+                        isSaving: false,
+                        saveError: null,
                     }
                     : t
             )
@@ -488,9 +512,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             }
             
             const newHandle = await parentFolder.handle.getFileHandle(name, { create: true });
-            get().refreshWorkspace();
+            await get().refreshWorkspace();
             
-            const newPath = parentFolder.path ? `${parentFolder.path}/${name}` : name;
+            const isRoot = !parentFolder.parentHandle || parentFolder.path === '';
+            const newPath = (!isRoot && parentFolder.path) ? `${parentFolder.path}/${name}` : name;
             await get().openTab({
                 path: newPath,
                 name: name,
@@ -512,7 +537,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 if (e.name !== 'NotFoundError') throw e;
             }
             await parentFolder.handle.getDirectoryHandle(name, { create: true });
-            get().refreshWorkspace();
+            await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to create folder: " + e.message);
         }
