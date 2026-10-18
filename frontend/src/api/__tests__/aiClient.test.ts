@@ -277,4 +277,47 @@ describe('aiClient - SSE Streaming & Abort Handling', () => {
       expect.anything(),
     );
   });
+
+  it('falls back to backend origin when relative /api/ai route returns non-JSON 404', async () => {
+    const html404Response = new Response('Not Found', {
+      status: 404,
+      statusText: 'Not Found',
+      headers: { 'Content-Type': 'text/plain' },
+    });
+    const okStreamResponse = new Response(
+      createMockStream([
+        'data: {"type": "start"}\n\n',
+        'data: {"type": "token", "content": "Fallback succeeded"}\n\n',
+        'data: {"type": "done"}\n\n',
+      ]),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(html404Response)
+      .mockResolvedValueOnce(okStreamResponse);
+
+    const onDone = vi.fn();
+    const onError = vi.fn();
+
+    await streamChat(
+      { messages: [{ role: 'user', content: 'Test fallback' }] },
+      { onDone, onError },
+    );
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(globalThis.fetch).toHaveBeenNthCalledWith(
+      1,
+      '/api/ai/chat',
+      expect.anything(),
+    );
+    expect(globalThis.fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8000/api/ai/chat',
+      expect.anything(),
+    );
+    expect(onDone).toHaveBeenCalledWith('Fallback succeeded');
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

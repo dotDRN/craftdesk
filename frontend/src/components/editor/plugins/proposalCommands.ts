@@ -24,8 +24,29 @@ export const APPLY_PROPOSAL_COMMAND: LexicalCommand<ApplyProposalPayload> =
  * Checks current selection, nodeKeys/offsets, and falls back to text search.
  */
 export function restoreSnapshotSelection(snapshot: SelectionSnapshot): boolean {
-  // 1. Current selection already targets the original text
   const currentSel = $getSelection();
+
+  // 0. Insertion-only snapshot (e.g., "Insert as Proposal" from Chat when no range was selected)
+  if (!snapshot.originalText) {
+    if (snapshot.anchorKey && snapshot.focusKey) {
+      const anchorNode = $getNodeByKey(snapshot.anchorKey);
+      const focusNode = $getNodeByKey(snapshot.focusKey);
+      if (anchorNode && focusNode && $isTextNode(anchorNode) && $isTextNode(focusNode)) {
+        const range = $createRangeSelection();
+        const offset = Math.min(snapshot.anchorOffset ?? 0, anchorNode.getTextContentSize());
+        range.setTextNodeRange(anchorNode, offset, focusNode, offset);
+        $setSelection(range);
+        return true;
+      }
+    }
+    if ($isRangeSelection(currentSel)) {
+      return true;
+    }
+    $getRoot().selectEnd();
+    return true;
+  }
+
+  // 1. Current selection already targets the original text
   if (
     $isRangeSelection(currentSel) &&
     currentSel.getTextContent() === snapshot.originalText

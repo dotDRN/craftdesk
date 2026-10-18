@@ -1,3 +1,5 @@
+import { $getSelection, $isRangeSelection, $getRoot } from 'lexical';
+
 export interface SelectionSnapshot {
   id: string;
   originalText: string;
@@ -70,21 +72,46 @@ export function captureEditorSnapshot(
   let snapshot: SelectionSnapshot | null = null;
   try {
     editor.getEditorState().read(() => {
-      // Dynamic import or global lexical helper check if needed
-      const selection = window.getSelection();
-      const selectedText = selection ? selection.toString() : '';
+      const selection = $getSelection();
+      if ($isRangeSelection(selection)) {
+        const selectedText = selection.getTextContent();
+        const nodes = selection.getNodes();
+        const nodeKeys = nodes.map((n) => n.getKey());
+        const fullText = $getRoot().getTextContent();
+        const idx = selectedText ? fullText.indexOf(selectedText) : -1;
+        const { contextBefore, contextAfter } =
+          idx !== -1
+            ? extractSurroundingContext(fullText, idx, idx + selectedText.length)
+            : { contextBefore: '', contextAfter: '' };
 
-      snapshot = {
-        id: snapshotId,
-        originalText: selectedText,
-        nodeKeys: [],
-        startOffset: 0,
-        endOffset: selectedText.length,
-        contextBefore: '',
-        contextAfter: '',
-        bufferVersion,
-        timestamp: Date.now(),
-      };
+        snapshot = {
+          id: snapshotId,
+          originalText: selectedText,
+          nodeKeys,
+          startOffset: selection.anchor.offset,
+          endOffset: selection.focus.offset,
+          contextBefore,
+          contextAfter,
+          bufferVersion,
+          timestamp: Date.now(),
+          anchorKey: selection.anchor.key,
+          anchorOffset: selection.anchor.offset,
+          focusKey: selection.focus.key,
+          focusOffset: selection.focus.offset,
+        };
+      } else {
+        snapshot = {
+          id: snapshotId,
+          originalText: '',
+          nodeKeys: [],
+          startOffset: 0,
+          endOffset: 0,
+          contextBefore: '',
+          contextAfter: '',
+          bufferVersion,
+          timestamp: Date.now(),
+        };
+      }
     });
   } catch {
     // Return empty fallback on any read failure

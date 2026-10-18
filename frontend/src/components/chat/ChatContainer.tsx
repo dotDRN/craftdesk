@@ -12,6 +12,7 @@ import {
   X,
   FileText,
   ChevronDown,
+  RotateCcw,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { useChatStore } from '../../stores/useChatStore';
@@ -92,16 +93,7 @@ export const ChatContainer: React.FC = () => {
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = input.trim();
-    if (!trimmed || isStreaming) return;
-
-    setInput('');
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-    }
-
-    addMessage({ role: 'user', content: trimmed });
+  const streamCurrentMessages = async () => {
     setStreaming(true);
     setError(null);
 
@@ -148,6 +140,24 @@ export const ChatContainer: React.FC = () => {
       }
       abortControllerRef.current = null;
     }
+  };
+
+  const handleSend = async () => {
+    const trimmed = input.trim();
+    if (!trimmed || isStreaming) return;
+
+    setInput('');
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+    }
+
+    addMessage({ role: 'user', content: trimmed });
+    await streamCurrentMessages();
+  };
+
+  const handleRetry = async () => {
+    if (isStreaming || messages.length === 0) return;
+    await streamCurrentMessages();
   };
 
   const handleAbort = () => {
@@ -445,12 +455,26 @@ export const ChatContainer: React.FC = () => {
           )}
 
           {error && (
-            <div className="p-3 rounded-xl bg-[var(--status-error)]/10 border border-[var(--status-error)]/30 text-[var(--status-error)] text-xs flex items-start gap-2.5 my-2">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="flex-1">
-                <p className="font-semibold">Streaming error</p>
-                <p className="text-[11px] opacity-90 mt-0.5">{error}</p>
+            <div className="p-3 rounded-xl bg-[var(--status-error)]/10 border border-[var(--status-error)]/30 text-[var(--status-error)] text-xs flex items-start justify-between gap-2.5 my-2">
+              <div className="flex items-start gap-2.5 flex-1">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <p className="font-semibold">Streaming error</p>
+                  <p className="text-[11px] opacity-90 mt-0.5">{error}</p>
+                </div>
               </div>
+              {!isStreaming && messages.some((m) => m.role === 'user') && (
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  data-testid="retry-chat-btn"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--status-error)]/30 text-[var(--status-error)] hover:bg-[var(--status-error)]/10 text-xs font-medium shrink-0 cursor-pointer transition"
+                  title="Retry last request"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Retry</span>
+                </button>
+              )}
             </div>
           )}
 

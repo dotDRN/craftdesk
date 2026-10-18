@@ -1,9 +1,11 @@
-from typing import AsyncGenerator, Dict, Any
+from typing import AsyncGenerator, Dict, Any, Optional
 from repositories.provider_repository import ProviderRepository
 from ai.provider import BaseAIProvider
 from ai.ollama import OllamaProvider
 from ai.openai import OpenAICompatibleProvider
 from ai.prompt_builder import PromptBuilder
+from ai.operations import get_operation
+from ai.options import AIRequestOptions
 
 
 class AIService:
@@ -41,18 +43,43 @@ class AIService:
             return False
 
     def build_prompt(self, operation: str, variables: Dict[str, Any]) -> str:
-        # operation e.g., 'rewrite', 'grammar'
-        return self.prompt_builder.build(operation, variables)
+        op_def = get_operation(operation)
+        template_name = op_def.template_name if op_def else operation
+        resolved_vars = dict(variables)
+        if (op_def and op_def.id == "rewrite") or template_name == "rewrite":
+            if not resolved_vars.get("instruction"):
+                resolved_vars["instruction"] = (
+                    "Improve phrasing, prose rhythm, and sensory details."
+                )
+        if "context" not in resolved_vars or resolved_vars["context"] is None:
+            resolved_vars["context"] = ""
+        return self.prompt_builder.build(template_name, resolved_vars)
 
-    async def generate(self, operation: str, variables: Dict[str, Any]) -> str:
+    async def generate(
+        self,
+        operation: str,
+        variables: Dict[str, Any],
+        options: Optional[AIRequestOptions] = None,
+    ) -> str:
         prompt = self.build_prompt(operation, variables)
         provider = await self._get_active_provider_instance()
-        return await provider.generate(prompt)
+        if options is None:
+            op_def = get_operation(operation)
+            temp = op_def.default_temperature if op_def else 0.7
+            options = AIRequestOptions(temperature=temp, think=False)
+        return await provider.generate(prompt, options=options)
 
     async def stream(
-        self, operation: str, variables: Dict[str, Any]
+        self,
+        operation: str,
+        variables: Dict[str, Any],
+        options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
         prompt = self.build_prompt(operation, variables)
         provider = await self._get_active_provider_instance()
-        async for chunk in provider.stream(prompt):
+        if options is None:
+            op_def = get_operation(operation)
+            temp = op_def.default_temperature if op_def else 0.7
+            options = AIRequestOptions(temperature=temp, think=False)
+        async for chunk in provider.stream(prompt, options=options):
             yield chunk

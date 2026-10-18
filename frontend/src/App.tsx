@@ -10,6 +10,7 @@ import { ProposalPanel } from './components/proposal/ProposalPanel';
 import { ChatContainer } from './components/chat/ChatContainer';
 import { ChatSidebar } from './components/chat/ChatSidebar';
 import { useUIStore } from './stores/useUIStore';
+import { useProviderStore } from './store/useProviderStore';
 import './index.css';
 
 function App() {
@@ -20,6 +21,16 @@ function App() {
     toggleFocusMode,
     setFocusMode,
   } = useUIStore();
+  const fetchProviders = useProviderStore((s) => s.fetchProviders);
+
+  useEffect(() => {
+    if (
+      useProviderStore.getState().providers.length === 0 &&
+      import.meta.env.MODE !== 'test'
+    ) {
+      fetchProviders();
+    }
+  }, [fetchProviders]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

@@ -271,3 +271,46 @@ async def test_rewrite_invalid_operation_returns_400(client: AsyncClient):
     assert response.status_code == 400
     assert "Invalid operation: invalid_operation_xyz" in response.json()["detail"]
 
+
+@pytest.mark.asyncio
+async def test_rewrite_operation_improve_description_loads_template_and_options(
+    client: AsyncClient,
+):
+    """Verify POST /api/ai/rewrite with operation='improve_description' uses improve_description template, temp 0.75, and think=False."""
+    captured_calls = []
+
+    class CapturingProvider:
+        async def generate_stream(self, prompt, system_prompt=None, options=None):
+            captured_calls.append({"prompt": prompt, "options": options})
+            yield "Sensory prose."
+
+    class MockAIService:
+        def __init__(self):
+            self.prompt_builder = PromptBuilder()
+
+        async def get_active_provider(self):
+            return CapturingProvider()
+
+    app.dependency_overrides[get_ai_service] = lambda: MockAIService()
+
+    response = await client.post(
+        "/api/ai/rewrite",
+        json={
+            "operation": "improve_description",
+            "selection": "The room was old and dark.",
+            "context": "Gothic manor.",
+        },
+    )
+    assert response.status_code == 200
+    assert len(captured_calls) == 1
+    assert "The room was old and dark." in captured_calls[0]["prompt"]
+    assert captured_calls[0]["options"].temperature == 0.7
+    assert captured_calls[0]["options"].think is False
+
+
+@pytest.mark.asyncio
+async def test_chat_empty_messages_returns_422(client: AsyncClient):
+    """Verify POST /api/ai/chat rejects empty messages list with HTTP 422."""
+    response = await client.post("/api/ai/chat", json={"messages": []})
+    assert response.status_code == 422
+

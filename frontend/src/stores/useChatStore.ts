@@ -404,10 +404,62 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   setError: (error: string | null) => {
-    set((state) => ({
-      error,
-      isStreaming: error ? false : state.isStreaming,
-    }));
+    set((state) => {
+      if (error && state.activeResponse.trim()) {
+        const id = generateId('chat');
+        const now = Date.now();
+        const assistantMsg: ChatMessage = {
+          id,
+          role: 'assistant',
+          content: state.activeResponse,
+          timestamp: now,
+        };
+        const nextMessages = [...state.messages, assistantMsg];
+        let nextConversations = [...state.conversations];
+        let nextActiveId = state.activeConversationId;
+
+        const existingIdx = nextConversations.findIndex((c) => c.id === nextActiveId);
+        if (existingIdx >= 0) {
+          const updatedConv: ChatConversation = {
+            ...nextConversations[existingIdx],
+            messages: nextMessages,
+            updatedAt: now,
+          };
+          nextConversations.splice(existingIdx, 1);
+          nextConversations = [updatedConv, ...nextConversations];
+        } else {
+          const newConvId = generateId('conv');
+          nextActiveId = newConvId;
+          nextConversations = [
+            {
+              id: newConvId,
+              title: 'New Conversation',
+              messages: nextMessages,
+              createdAt: now,
+              updatedAt: now,
+            },
+            ...nextConversations,
+          ];
+        }
+
+        saveStoredConversations(nextConversations, nextActiveId);
+
+        return {
+          messages: nextMessages,
+          conversations: nextConversations,
+          activeConversationId: nextActiveId,
+          activeResponse: '',
+          error,
+          isStreaming: false,
+        };
+      }
+
+      return {
+        error,
+        activeResponse: error ? '' : state.activeResponse,
+        isStreaming: error ? false : state.isStreaming,
+      };
+    });
   },
 
   setStreaming: (isStreaming: boolean) => {

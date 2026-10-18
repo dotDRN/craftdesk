@@ -70,7 +70,14 @@ class ProviderRepository:
     async def delete(self, provider_id: str) -> bool:
         provider = await self.get_by_id(provider_id)
         if provider:
+            was_active = provider.is_active
             await self.session.delete(provider)
             await self.session.flush()
+            if was_active:
+                remaining = await self.get_all()
+                if remaining:
+                    remaining[0].is_active = True
+                    await self.session.flush()
             return True
         return False
+

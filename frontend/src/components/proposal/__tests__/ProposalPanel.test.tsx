@@ -285,4 +285,21 @@ describe('ProposalPanel Component', () => {
     expect(useProposalStore.getState().isPanelOpen).toBe(false);
     expect(onReject).toHaveBeenCalled();
   });
+
+  it('displays partial proposedText alongside error alert when stream fails mid-way', () => {
+    act(() => {
+      useProposalStore.getState().setSnapshot(mockSnapshot);
+      useProposalStore.getState().setProposedText('Partial rewritten paragraph...');
+      useProposalStore.getState().setError('Ollama stream timed out');
+      useProposalStore.getState().setGenerating(false);
+    });
+
+    act(() => {
+      root.render(<ProposalPanel />);
+    });
+
+    expect(container.textContent).toContain('Generation Failed');
+    expect(container.textContent).toContain('Ollama stream timed out');
+    expect(container.textContent).toContain('Partial rewritten paragraph...');
+  });
 });

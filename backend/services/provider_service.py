@@ -1,7 +1,9 @@
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from repositories.provider_repository import ProviderRepository
 from schemas.provider import ProviderCreate
 from database.database import AIProvider
+from ai.ollama import OllamaProvider
+from ai.openai import OpenAICompatibleProvider
 
 
 class ProviderService:
@@ -28,3 +30,34 @@ class ProviderService:
 
     async def delete_provider(self, provider_id: str) -> bool:
         return await self.repository.delete(provider_id)
+
+    async def test_provider_connection(
+        self, provider_id: str
+    ) -> Optional[Dict[str, Any]]:
+        provider_config = await self.repository.get_by_id(provider_id)
+        if not provider_config:
+            return None
+
+        if provider_config.provider_type == "ollama":
+            instance = OllamaProvider(
+                base_url=provider_config.base_url or "",
+                model=provider_config.default_model or "",
+            )
+            health = await instance.check_health()
+        elif provider_config.provider_type == "openai_compatible":
+            instance = OpenAICompatibleProvider(
+                base_url=provider_config.base_url or "",
+                api_key=provider_config.api_key or "",
+                model=provider_config.default_model or "",
+            )
+            health = await instance.check_health()
+        else:
+            health = {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "invalid_configuration",
+                "message": f"Unknown provider type: {provider_config.provider_type}",
+            }
+
+        return {"id": provider_config.id, **health}

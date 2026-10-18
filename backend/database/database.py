@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional
-from sqlalchemy import String, Boolean
+from sqlalchemy import String, Boolean, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from config.settings import settings
@@ -34,3 +34,20 @@ class AIProvider(Base):
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    async with async_session() as session:
+        result = await session.execute(select(AIProvider))
+        existing = result.scalars().first()
+        if existing is None:
+            default_provider = AIProvider(
+                name="Local Ollama",
+                provider_type="ollama",
+                base_url=settings.ollama_url
+                or settings.ollama_base_url
+                or "http://localhost:11434",
+                default_model=settings.model_name or "qwen3:8b",
+                is_active=True,
+            )
+            session.add(default_provider)
+            await session.commit()
+

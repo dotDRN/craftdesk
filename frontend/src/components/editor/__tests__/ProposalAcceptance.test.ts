@@ -166,6 +166,24 @@ describe('Proposal Acceptance & Stale Protection', () => {
       const content = editor.getEditorState().read(() => $getRoot().getTextContent());
       expect(content).toBe(initialText);
     });
+
+    it('inserts proposal text when snapshot has empty originalText (e.g. Insert as Proposal from Chat)', () => {
+      const emptySnapshot = createMockSnapshot({
+        originalText: '',
+        nodeKeys: [],
+        startOffset: 0,
+        endOffset: 0,
+      });
+
+      const applied = editor.dispatchCommand(APPLY_PROPOSAL_COMMAND, {
+        snapshot: emptySnapshot,
+        proposedText: ' Appended from chat.',
+      });
+      expect(applied).toBe(true);
+
+      const content = editor.getEditorState().read(() => $getRoot().getTextContent());
+      expect(content).toBe(`${initialText} Appended from chat.`);
+    });
   });
 
   describe('ProposalPanel Component Integration', () => {

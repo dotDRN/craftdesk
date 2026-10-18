@@ -10,3 +10,4 @@ class AIRequestOptions:
     top_p: float = 0.9
     max_tokens: Optional[int] = None
     stop_sequences: List[str] = field(default_factory=list)
+    think: Optional[bool] = None

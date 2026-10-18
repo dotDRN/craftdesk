@@ -43,6 +43,11 @@ async def test_health_check(client: AsyncClient):
     assert resp.status_code == 200
     assert resp.json() == {"message": "Backend is running"}
 
+    for health_path in ("/health", "/api/health"):
+        h_resp = await client.get(health_path)
+        assert h_resp.status_code == 200
+        assert h_resp.json()["status"] == "ok"
+
 
 @pytest.mark.asyncio
 async def test_get_providers_empty_on_clean_db(client: AsyncClient):
@@ -129,3 +134,113 @@ async def test_provider_not_found(client: AsyncClient):
 
     resp_del = await client.delete("/api/providers/non-existent-id")
     assert resp_del.status_code == 404
+
+    resp_test = await client.post("/api/providers/non-existent-id/test")
+    assert resp_test.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_active_provider_promotes_remaining(client: AsyncClient):
+    r1 = await client.post(
+        "/api/providers",
+        json={
+            "name": "First",
+            "provider_type": "ollama",
+            "default_model": "qwen3:8b",
+            "base_url": "http://localhost:11434",
+        },
+    )
+    r2 = await client.post(
+        "/api/providers",
+        json={
+            "name": "Second",
+            "provider_type": "ollama",
+            "default_model": "llama3",
+            "base_url": "http://localhost:11434",
+        },
+    )
+    p1 = r1.json()
+    p2 = r2.json()
+    assert p1["is_active"] is True
+    assert p2["is_active"] is False
+
+    # Delete the active provider p1; p2 should become active automatically
+    del_resp = await client.delete(f"/api/providers/{p1['id']}")
+    assert del_resp.status_code == 200
+
+    remaining = (await client.get("/api/providers")).json()
+    assert len(remaining) == 1
+    assert remaining[0]["id"] == p2["id"]
+    assert remaining[0]["is_active"] is True
+
+
+@pytest.mark.asyncio
+async def test_provider_connection_validation_diagnostics(client: AsyncClient):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    import httpx
+
+    create_resp = await client.post(
+        "/api/providers",
+        json={
+            "name": "Local Ollama",
+            "provider_type": "ollama",
+            "default_model": "qwen3:8b",
+            "base_url": "http://localhost:11434",
+        },
+    )
+    provider_id = create_resp.json()["id"]
+
+    # 1. Healthy connection with matching model
+    mock_ok_resp = MagicMock()
+    mock_ok_resp.status_code = 200
+    mock_ok_resp.json.return_value = {"models": [{"name": "qwen3:8b"}]}
+    mock_http_client = AsyncMock()
+    mock_http_client.get.return_value = mock_ok_resp
+
+    with patch("httpx.AsyncClient", return_value=mock_http_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_http_client
+        test_resp = await client.post(f"/api/providers/{provider_id}/test")
+        assert test_resp.status_code == 200
+        body = test_resp.json()
+        assert body["status"] == "ok"
+        assert body["connected"] is True
+        assert body["model_available"] is True
+        assert body["error_type"] is None
+
+    # 2. Connected but model unavailable
+    mock_missing_resp = MagicMock()
+    mock_missing_resp.status_code = 200
+    mock_missing_resp.json.return_value = {"models": [{"name": "nomic-embed-text:latest"}]}
+    mock_http_client.get.return_value = mock_missing_resp
+
+    with patch("httpx.AsyncClient", return_value=mock_http_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_http_client
+        test_resp = await client.post(f"/api/providers/{provider_id}/test")
+        body = test_resp.json()
+        assert body["status"] == "error"
+        assert body["connected"] is True
+        assert body["model_available"] is False
+        assert body["error_type"] == "model_unavailable"
+
+    # 3. Timeout error
+    mock_http_client.get.side_effect = httpx.ReadTimeout("Timed out")
+    with patch("httpx.AsyncClient", return_value=mock_http_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_http_client
+        test_resp = await client.post(f"/api/providers/{provider_id}/test")
+        body = test_resp.json()
+        assert body["status"] == "error"
+        assert body["connected"] is False
+        assert body["error_type"] == "timeout"
+
+    # 4. Malformed response
+    mock_malformed_resp = MagicMock()
+    mock_malformed_resp.status_code = 200
+    mock_malformed_resp.json.return_value = {"unexpected": "shape"}
+    mock_http_client.get.side_effect = None
+    mock_http_client.get.return_value = mock_malformed_resp
+    with patch("httpx.AsyncClient", return_value=mock_http_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_http_client
+        test_resp = await client.post(f"/api/providers/{provider_id}/test")
+        body = test_resp.json()
+        assert body["status"] == "error"
+        assert body["error_type"] == "malformed_response"

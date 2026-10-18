@@ -10,7 +10,7 @@ from .exceptions import (
     AIProviderTimeoutError,
 )
 
-DEFAULT_OPENAI_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+DEFAULT_OPENAI_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
 
 
 class OpenAICompatibleProvider(BaseAIProvider):
@@ -81,8 +81,13 @@ class OpenAICompatibleProvider(BaseAIProvider):
                     json=payload,
                 )
                 response.raise_for_status()
-                data = response.json()
-                return data["choices"][0]["message"]["content"]
+                try:
+                    data = response.json()
+                    return str(data["choices"][0]["message"]["content"])
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise AIProviderError(
+                        f"Malformed response from OpenAI-compatible endpoint: {exc}"
+                    ) from exc
         except httpx.ConnectError as exc:
             raise AIProviderConnectionError(
                 f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
@@ -113,6 +118,30 @@ class OpenAICompatibleProvider(BaseAIProvider):
                         json=payload,
                         timeout=self.timeout,
                     ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict):
+                                    err_obj = err_data.get("error")
+                                    if isinstance(err_obj, dict):
+                                        detail = str(err_obj.get("message", ""))
+                                    elif err_obj:
+                                        detail = str(err_obj)
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            if detail:
+                                raise AIProviderError(
+                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                )
                         response.raise_for_status()
                         try:
                             async for line in response.aiter_lines():
@@ -160,6 +189,105 @@ class OpenAICompatibleProvider(BaseAIProvider):
         ):
             yield chunk
 
+    async def check_health(self) -> Dict[str, Any]:
+        if not self.base_url.startswith(("http://", "https://")) or not (
+            self.model and self.model.strip()
+        ):
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "invalid_configuration",
+                "message": "Invalid base URL or missing default model.",
+            }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self.base_url}/models", headers=self.headers
+                )
+                if response.status_code in (401, 403):
+                    return {
+                        "connected": False,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "invalid_configuration",
+                        "message": f"Authentication failed (HTTP {response.status_code}). Check your API key.",
+                    }
+                if response.status_code >= 400:
+                    return {
+                        "connected": False,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "network_failure",
+                        "message": f"Endpoint returned HTTP {response.status_code}.",
+                    }
+                try:
+                    data = response.json()
+                except Exception:
+                    return {
+                        "connected": True,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "malformed_response",
+                        "message": "Malformed JSON response from /models endpoint.",
+                    }
+                if not isinstance(data, dict) or (
+                    "data" in data and not isinstance(data["data"], list)
+                ):
+                    return {
+                        "connected": True,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "malformed_response",
+                        "message": "Malformed response structure from /models endpoint.",
+                    }
+                target = self.model.strip()
+                if isinstance(data.get("data"), list) and data["data"]:
+                    model_ids = [
+                        str(m.get("id", ""))
+                        for m in data["data"]
+                        if isinstance(m, dict)
+                    ]
+                    if model_ids and target not in model_ids:
+                        return {
+                            "connected": True,
+                            "model_available": False,
+                            "status": "error",
+                            "error_type": "model_unavailable",
+                            "message": f"Connected to endpoint, but model '{target}' was not found.",
+                        }
+                return {
+                    "connected": True,
+                    "model_available": True,
+                    "status": "ok",
+                    "error_type": None,
+                    "message": f"Connected to OpenAI-compatible endpoint ({target} ready).",
+                }
+        except httpx.TimeoutException:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "timeout",
+                "message": f"Timed out connecting to endpoint at {self.base_url}.",
+            }
+        except httpx.HTTPError as exc:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "network_failure",
+                "message": f"Failed to connect to endpoint at {self.base_url}: {exc}",
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "network_failure",
+                "message": f"Connection check failed: {exc}",
+            }
+
     async def validate_connection(self) -> bool:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -169,3 +297,4 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 return response.status_code == 200
         except Exception:
             return False
+

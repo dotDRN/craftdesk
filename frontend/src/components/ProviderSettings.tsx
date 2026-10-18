@@ -1,9 +1,20 @@
 import { useEffect, useState } from 'react';
 import { useProviderStore } from '../store/useProviderStore';
-import { Trash2, CheckCircle, Circle, Plus, AlertCircle } from 'lucide-react';
+import { Trash2, CheckCircle, Circle, Plus, AlertCircle, Activity } from 'lucide-react';
 
 export const ProviderSettings: React.FC = () => {
-    const { providers, loading, error, fetchProviders, addProvider, setActiveProvider, deleteProvider } = useProviderStore();
+    const {
+        providers,
+        loading,
+        error,
+        testingProviderId,
+        testResults,
+        fetchProviders,
+        addProvider,
+        setActiveProvider,
+        deleteProvider,
+        testProvider,
+    } = useProviderStore();
     const [isFormOpen, setIsFormOpen] = useState(false);
     const [formData, setFormData] = useState({
         name: '',
@@ -93,7 +104,7 @@ export const ProviderSettings: React.FC = () => {
                                 required
                                 type="text"
                                 className="w-full p-2 border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] rounded-md"
-                                placeholder="e.g. qwen2.5:1.5b or gpt-4o"
+                                placeholder="e.g. qwen3:8b or gpt-4o"
                                 value={formData.default_model}
                                 onChange={e => setFormData({...formData, default_model: e.target.value})}
                             />
@@ -124,33 +135,79 @@ export const ProviderSettings: React.FC = () => {
                 ) : providers.length === 0 ? (
                     <p className="text-[var(--text-muted)] text-center py-8">No AI providers configured.</p>
                 ) : (
-                    providers.map(provider => (
-                        <div key={provider.id} className={`flex items-center justify-between p-4 rounded-lg border ${provider.is_active ? 'border-[var(--accent-primary)] bg-[var(--accent-subtle)]' : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'}`}>
-                            <div className="flex items-center gap-4">
-                                <button 
-                                    onClick={() => setActiveProvider(provider.id)}
-                                    className={`cursor-pointer ${provider.is_active ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'}`}
-                                    title={provider.is_active ? "Active Provider" : "Set as Active"}
-                                >
-                                    {provider.is_active ? <CheckCircle size={24} /> : <Circle size={24} />}
-                                </button>
-                                <div>
-                                    <h4 className="font-medium text-[var(--text-primary)]">{provider.name}</h4>
-                                    <div className="text-sm text-[var(--text-secondary)] flex gap-3 mt-1">
-                                        <span className="bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2 py-0.5 rounded text-xs">{provider.provider_type}</span>
-                                        <span>Model: {provider.default_model}</span>
+                    providers.map(provider => {
+                        const testResult = testResults[provider.id];
+                        const isTesting = testingProviderId === provider.id;
+                        return (
+                            <div
+                                key={provider.id}
+                                className={`flex flex-col p-4 rounded-lg border ${
+                                    provider.is_active
+                                        ? 'border-[var(--accent-primary)] bg-[var(--accent-subtle)]'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                                }`}
+                            >
+                                <div className="flex items-center justify-between">
+                                    <div className="flex items-center gap-4">
+                                        <button 
+                                            onClick={() => setActiveProvider(provider.id)}
+                                            className={`cursor-pointer ${provider.is_active ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'}`}
+                                            title={provider.is_active ? "Active Provider" : "Set as Active"}
+                                        >
+                                            {provider.is_active ? <CheckCircle size={24} /> : <Circle size={24} />}
+                                        </button>
+                                        <div>
+                                            <h4 className="font-medium text-[var(--text-primary)]">{provider.name}</h4>
+                                            <div className="text-sm text-[var(--text-secondary)] flex flex-wrap gap-3 mt-1">
+                                                <span className="bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2 py-0.5 rounded text-xs">{provider.provider_type}</span>
+                                                <span>Model: {provider.default_model}</span>
+                                                {provider.base_url && (
+                                                    <span className="text-xs text-[var(--text-muted)]">{provider.base_url}</span>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            disabled={isTesting}
+                                            onClick={() => testProvider(provider.id)}
+                                            data-testid={`test-provider-${provider.id}`}
+                                            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50 transition cursor-pointer"
+                                            title="Test provider connection and model availability"
+                                        >
+                                            <Activity size={14} />
+                                            <span>{isTesting ? 'Testing...' : 'Test Connection'}</span>
+                                        </button>
+                                        <button 
+                                            onClick={() => deleteProvider(provider.id)}
+                                            className="text-[var(--text-muted)] hover:text-[var(--status-error)] transition p-2 cursor-pointer"
+                                            title="Delete Provider"
+                                        >
+                                            <Trash2 size={18} />
+                                        </button>
                                     </div>
                                 </div>
+                                {testResult && (
+                                    <div
+                                        data-testid={`provider-test-status-${provider.id}`}
+                                        className={`mt-3 px-3 py-2 rounded-md text-xs flex items-center gap-2 border ${
+                                            testResult.status === 'ok'
+                                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700'
+                                                : 'bg-red-500/10 border-red-500/30 text-red-700'
+                                        }`}
+                                    >
+                                        {testResult.status === 'ok' ? (
+                                            <CheckCircle size={14} className="shrink-0" />
+                                        ) : (
+                                            <AlertCircle size={14} className="shrink-0" />
+                                        )}
+                                        <span>{testResult.message}</span>
+                                    </div>
+                                )}
                             </div>
-                            <button 
-                                onClick={() => deleteProvider(provider.id)}
-                                className="text-[var(--text-muted)] hover:text-[var(--status-error)] transition p-2 cursor-pointer"
-                                title="Delete Provider"
-                            >
-                                <Trash2 size={18} />
-                            </button>
-                        </div>
-                    ))
+                        );
+                    })
                 )}
             </div>
         </div>

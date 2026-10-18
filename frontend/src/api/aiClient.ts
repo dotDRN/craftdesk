@@ -147,6 +147,20 @@ export async function readEventStream(
   return accumulatedText;
 }
 
+const DEFAULT_BACKEND_ORIGIN =
+  (typeof import.meta !== 'undefined' &&
+    (import.meta as { env?: Record<string, string> }).env?.VITE_API_ORIGIN) ||
+  'http://localhost:8000';
+
+function shouldFallbackToBackendOrigin(
+  baseUrl: string | undefined,
+  response: Response,
+): boolean {
+  if (baseUrl || response.status !== 404) return false;
+  const contentType = response.headers?.get('content-type') || '';
+  return !contentType.includes('application/json');
+}
+
 /**
  * Initiates an AI rewrite request and streams SSE tokens with lifecycle callbacks.
  */
@@ -165,15 +179,21 @@ export async function streamRewrite(
     ? `${baseUrl.replace(/\/+$/, '')}/api/ai/rewrite`
     : '/api/ai/rewrite';
 
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
   try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/rewrite`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
 
     await readEventStream(response, callbacks);
   } catch (err: any) {
@@ -205,15 +225,21 @@ export async function streamChat(
     ? `${baseUrl.replace(/\/+$/, '')}/api/ai/chat`
     : '/api/ai/chat';
 
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
   try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/chat`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
 
     await readEventStream(response, callbacks);
   } catch (err: any) {

@@ -352,5 +352,50 @@ describe('ChatContainer Component', () => {
     expect(useContextStore.getState().attachedFiles).toHaveLength(0);
     expect(container.querySelector('[data-testid="composer-context-badges"]')).toBeNull();
   });
+
+  it('preserves partial assistant response on mid-stream error and retries on Retry click', async () => {
+    let callCount = 0;
+    vi.spyOn(aiClient, 'streamChat').mockImplementation(async (_payload, callbacks) => {
+      callCount += 1;
+      if (callCount === 1) {
+        callbacks.onToken?.('Partial draft before failure.');
+        callbacks.onError?.(new Error('Connection interrupted'));
+      } else {
+        callbacks.onToken?.('Recovered response.');
+        callbacks.onDone?.('Recovered response.');
+      }
+    });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Write an opening hook');
+    });
+
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    // Partial response is committed as an assistant message and error banner with Retry button appears
+    expect(useChatStore.getState().messages).toHaveLength(2);
+    expect(useChatStore.getState().messages[1].content).toBe('Partial draft before failure.');
+    expect(container.textContent).toContain('Connection interrupted');
+
+    const retryBtn = container.querySelector('[data-testid="retry-chat-btn"]') as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+
+    await act(async () => {
+      retryBtn.click();
+    });
+
+    expect(callCount).toBe(2);
+    expect(useChatStore.getState().error).toBeNull();
+    expect(useChatStore.getState().messages).toHaveLength(3);
+    expect(useChatStore.getState().messages[2].content).toBe('Recovered response.');
+  });
 });
 

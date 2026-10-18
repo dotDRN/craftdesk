@@ -1,6 +1,6 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException
-from schemas.provider import ProviderCreate, ProviderResponse
+from schemas.provider import ProviderCreate, ProviderResponse, ProviderTestResponse
 from services.provider_service import ProviderService
 from api.dependencies import get_provider_service
 
@@ -28,6 +28,16 @@ async def set_active_provider(
     if not success:
         raise HTTPException(status_code=404, detail="Provider not found")
     return {"status": "success"}
+
+
+@router.post("/{provider_id}/test", response_model=ProviderTestResponse)
+async def test_provider(
+    provider_id: str, service: ProviderService = Depends(get_provider_service)
+):
+    result = await service.test_provider_connection(provider_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    return result
 
 
 @router.delete("/{provider_id}")

@@ -60,8 +60,7 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
     setIsOverflowOpen(false);
     if (onSelectOperation) {
       onSelectOperation(opId);
-    }
-    if (opId === 'rewrite' && onRewrite) {
+    } else if (opId === 'rewrite' && onRewrite) {
       onRewrite();
     }
   };
@@ -69,6 +68,7 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
   return (
     <div
       ref={menuRef}
+      onMouseDown={(e) => e.preventDefault()}
       className="fixed z-50 flex items-center gap-1 bg-white border border-gray-200 rounded-lg shadow-lg p-1 select-none"
       style={{
         top: `${Math.max(8, position.top)}px`,

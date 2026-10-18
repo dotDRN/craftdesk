@@ -416,12 +416,19 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
             )}
 
             {error ? (
-              <div className="flex items-start gap-2.5 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-xs">
-                <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                <div className="flex-1">
-                  <p className="font-semibold">Generation Failed</p>
-                  <p className="mt-1">{error}</p>
+              <div className="space-y-3">
+                <div className="flex items-start gap-2.5 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-xs">
+                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                  <div className="flex-1">
+                    <p className="font-semibold">Generation Failed</p>
+                    <p className="mt-1">{error}</p>
+                  </div>
                 </div>
+                {proposedText && (
+                  <div className="font-serif text-sm text-gray-800 leading-relaxed whitespace-pre-wrap bg-gray-50/50 p-3 rounded-lg border border-gray-100">
+                    {proposedText}
+                  </div>
+                )}
               </div>
             ) : isGenerating ? (
               <div>

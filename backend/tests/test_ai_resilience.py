@@ -261,3 +261,42 @@ async def test_openai_streaming_cancellation_closes_response():
 
         assert collected_chunks == ["Chunk A", "Chunk B"]
         mock_response.aclose.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ollama_think_option_serialization():
+    provider = OllamaProvider(base_url="http://localhost:11434", model="qwen3:8b")
+    options = AIRequestOptions(temperature=0.4, think=False)
+
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"response": "Direct output"}
+    mock_response.raise_for_status.return_value = None
+
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_response
+
+    with patch("httpx.AsyncClient", return_value=mock_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_client
+        result = await provider.generate("Hello", options=options)
+        assert result == "Direct output"
+        sent_json = mock_client.post.call_args.kwargs["json"]
+        assert sent_json["think"] is False
+        assert sent_json["options"]["temperature"] == 0.4
+
+
+@pytest.mark.asyncio
+async def test_ollama_malformed_response_raises_ai_provider_error():
+    provider = OllamaProvider(base_url="http://localhost:11434", model="qwen3:8b")
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status.return_value = None
+    mock_response.json.side_effect = ValueError("Invalid JSON")
+
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_response
+
+    with patch("httpx.AsyncClient", return_value=mock_client) as mock_cls:
+        mock_cls.return_value.__aenter__.return_value = mock_client
+        with pytest.raises(AIProviderError) as exc_info:
+            await provider.generate("Hello")
+        assert "malformed response" in str(exc_info.value).lower()

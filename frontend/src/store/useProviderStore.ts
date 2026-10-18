@@ -10,20 +10,34 @@ export interface AIProvider {
     is_active: boolean;
 }
 
+export interface ProviderTestResult {
+    id: string;
+    connected: boolean;
+    model_available: boolean;
+    status: 'ok' | 'error';
+    error_type?: string | null;
+    message: string;
+}
+
 interface ProviderStore {
     providers: AIProvider[];
     loading: boolean;
     error: string | null;
+    testingProviderId: string | null;
+    testResults: Record<string, ProviderTestResult>;
     fetchProviders: () => Promise<void>;
     addProvider: (data: Omit<AIProvider, 'id' | 'is_active'> & { api_key?: string }) => Promise<void>;
     setActiveProvider: (id: string) => Promise<void>;
     deleteProvider: (id: string) => Promise<void>;
+    testProvider: (id: string) => Promise<ProviderTestResult | null>;
 }
 
 export const useProviderStore = create<ProviderStore>((set, get) => ({
     providers: [],
     loading: false,
     error: null,
+    testingProviderId: null,
+    testResults: {},
     
     fetchProviders: async () => {
         set({ loading: true, error: null });
@@ -63,5 +77,31 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
         } catch (err: any) {
             set({ error: err.message, loading: false });
         }
-    }
+    },
+
+    testProvider: async (id) => {
+        set({ testingProviderId: id, error: null });
+        try {
+            const result: ProviderTestResult = await apiClient.post(`/providers/${id}/test`);
+            set((state) => ({
+                testingProviderId: null,
+                testResults: { ...state.testResults, [id]: result },
+            }));
+            return result;
+        } catch (err: any) {
+            const fallbackResult: ProviderTestResult = {
+                id,
+                connected: false,
+                model_available: false,
+                status: 'error',
+                error_type: 'network_failure',
+                message: err.message || 'Connection test failed',
+            };
+            set((state) => ({
+                testingProviderId: null,
+                testResults: { ...state.testResults, [id]: fallbackResult },
+            }));
+            return fallbackResult;
+        }
+    },
 }));

@@ -36,10 +36,15 @@ async def rewrite_endpoint(
 
     try:
         if op_def.id == "rewrite":
+            instruction = (
+                req.instruction.strip()
+                if req.instruction and req.instruction.strip()
+                else "Improve phrasing, prose rhythm, and sensory details."
+            )
             prompt = ai_service.prompt_builder.build_prompt(
                 op_def.template_name,
                 selection=req.selection,
-                instruction=req.instruction,
+                instruction=instruction,
                 context=req.context or "",
             )
         else:
@@ -56,7 +61,7 @@ async def rewrite_endpoint(
         try:
             async for token in provider.generate_stream(
                 prompt,
-                options=AIRequestOptions(temperature=temperature),
+                options=AIRequestOptions(temperature=temperature, think=False),
             ):
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
@@ -87,7 +92,9 @@ async def chat_endpoint(
 
     system_parts = []
     if req.context:
-        system_parts.append(f"Context:\n{req.context}")
+        bounded_context = ai_service.prompt_builder.truncate_context(req.context)
+        if bounded_context:
+            system_parts.append(f"Context:\n{bounded_context}")
 
     for m in req.messages:
         if m.role == "system":
@@ -106,13 +113,15 @@ async def chat_endpoint(
             f"{m.role.capitalize()}: {m.content}" for m in non_system_messages
         )
 
+    temperature = req.temperature if req.temperature is not None else 0.7
+
     async def event_generator():
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
         try:
             async for token in provider.generate_stream(
                 prompt,
                 system_prompt=system_prompt,
-                options=AIRequestOptions(temperature=req.temperature),
+                options=AIRequestOptions(temperature=temperature, think=False),
             ):
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"

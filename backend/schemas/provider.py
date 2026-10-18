@@ -18,3 +18,12 @@ class ProviderResponse(ProviderBase):
     is_active: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ProviderTestResponse(BaseModel):
+    id: str
+    connected: bool
+    model_available: bool
+    status: str  # 'ok' or 'error'
+    error_type: Optional[str] = None
+    message: str

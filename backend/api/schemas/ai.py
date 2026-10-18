@@ -23,6 +23,6 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    messages: List[ChatMessage]
+    messages: List[ChatMessage] = Field(..., min_length=1)
     context: Optional[str] = None
     temperature: Optional[float] = Field(0.7, ge=0.0, le=1.0)
