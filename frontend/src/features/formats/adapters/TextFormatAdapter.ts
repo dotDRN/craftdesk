@@ -1,12 +1,13 @@
 import { createEmptyDocument } from '../CanonicalDocument';
 import type { CanonicalDocument } from '../CanonicalDocument';
-import type { DocumentFormatAdapter } from '../FormatAdapter';
+import { inputToText, type DocumentFormatAdapter, type FormatInputData } from '../FormatAdapter';
 
 export class TextFormatAdapter implements DocumentFormatAdapter {
     id = 'txt';
     name = 'Plain Text';
     extensions = ['.txt'];
     mimeType = 'text/plain';
+    isBinary = false;
     
     capabilities = {
         readable: true,
@@ -20,13 +21,8 @@ export class TextFormatAdapter implements DocumentFormatAdapter {
     
     fidelity = 'EXACT' as const;
 
-    async import(input: File | Blob | string): Promise<CanonicalDocument> {
-        let text = '';
-        if (typeof input === 'string') {
-            text = input;
-        } else {
-            text = await input.text();
-        }
+    async import(input: FormatInputData): Promise<CanonicalDocument> {
+        const text = await inputToText(input);
 
         if (!text.trim()) {
             return createEmptyDocument();

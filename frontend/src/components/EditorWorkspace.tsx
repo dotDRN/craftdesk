@@ -94,8 +94,13 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
     // Debounced emergency draft persistence in IndexedDB (500ms)
     // eslint-disable-next-line react-hooks/exhaustive-deps
     const debouncedDraftSave = useCallback(
-        debounce(async (filePath: string, content: string, baselineTimestamp: number) => {
-            await draftManager.saveDraft(filePath, content, baselineTimestamp);
+        debounce(async (
+            filePath: string,
+            content: string,
+            baselineTimestamp: number,
+            options?: { canonicalContent?: typeof tab extends undefined ? never : NonNullable<typeof tab>['canonicalContent']; isBinary?: boolean }
+        ) => {
+            await draftManager.saveDraft(filePath, content, baselineTimestamp, options);
         }, 500),
         []
     );
@@ -109,14 +114,44 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
             const currentTab = storeState.openTabs.find(t => t.path === path);
             if (!currentTab || !currentTab.isDirty) return;
+            if (!currentTab.handle || typeof currentTab.handle.createWritable !== 'function') return;
             const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
             if (!currentAdapter || !currentTab.canonicalContent) return;
 
             let exportedString = '';
+            let exportedBinary: ArrayBuffer | Uint8Array | Blob | undefined;
             try {
                 setSaving(true);
                 setError(null);
                 useWorkspaceStore.getState().setTabSaving(path, true, null);
+
+                if (currentAdapter.isBinary) {
+                    const snapshot = JSON.stringify(currentTab.canonicalContent);
+                    exportedString = snapshot;
+
+                    if (snapshot === (currentTab.cleanSnapshot ?? '')) {
+                        markDirty(currentTab.path, false);
+                        useWorkspaceStore.getState().setTabSaving(path, false, null);
+                        await draftManager.clearDraft(currentTab.path);
+                        return;
+                    }
+
+                    const exported = await currentAdapter.export(currentTab.canonicalContent);
+                    if (typeof exported !== 'string') {
+                        exportedBinary = exported;
+                    }
+                    const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp;
+                    const writeResult = await browserFileSystemAdapter.writeFile(
+                        currentTab.handle,
+                        exported,
+                        { expectedLastModified: expected },
+                        currentTab.path
+                    );
+
+                    updateCleanSnapshot(currentTab.path, snapshot, writeResult.newLastModified);
+                    await draftManager.clearDraft(currentTab.path);
+                    return;
+                }
 
                 const exported = await currentAdapter.export(currentTab.canonicalContent);
                 exportedString = typeof exported === 'string' ? exported : await (exported as Blob).text();
@@ -147,6 +182,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                     setPendingConflict({
                         file: currentTab,
                         currentContent: exportedString,
+                        currentBinaryContent: exportedBinary,
+                        currentCanonicalContent: currentTab.canonicalContent,
                         diskModified: err.diskModified,
                         expectedModified: err.expectedModified,
                     });
@@ -163,9 +200,30 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
         [updateCleanSnapshot, markDirty, setPendingConflict]
     );
 
-    // Flush on unmount to prevent unsaved loss
+    // Flush on unmount, page hide, or beforeunload to prevent unsaved loss
     useEffect(() => {
+        const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+            debouncedDraftSave.flush();
+            debouncedDiskSave.flush();
+            const hasDirty = useWorkspaceStore.getState().openTabs.some(t => t.isDirty);
+            if (hasDirty) {
+                e.preventDefault();
+            }
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'hidden') {
+                debouncedDraftSave.flush();
+                debouncedDiskSave.flush();
+            }
+        };
+
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+
         return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
             debouncedDraftSave.flush();
             debouncedDiskSave.flush();
         };
@@ -198,13 +256,23 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                     if (freshFile.lastModified > expected) {
                         const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
                         let currentContent = '';
+                        let currentBinaryContent: ArrayBuffer | Uint8Array | Blob | undefined;
                         if (currentTab.canonicalContent && currentAdapter) {
                             const exported = await currentAdapter.export(currentTab.canonicalContent);
-                            currentContent = typeof exported === 'string' ? exported : await (exported as Blob).text();
+                            if (currentAdapter.isBinary) {
+                                currentContent = JSON.stringify(currentTab.canonicalContent);
+                                if (typeof exported !== 'string') {
+                                    currentBinaryContent = exported;
+                                }
+                            } else {
+                                currentContent = typeof exported === 'string' ? exported : await (exported as Blob).text();
+                            }
                         }
                         store.setPendingConflict({
                             file: currentTab,
                             currentContent,
+                            currentBinaryContent,
+                            currentCanonicalContent: currentTab.canonicalContent,
                             diskModified: freshFile.lastModified,
                             expectedModified: expected,
                         });
@@ -228,6 +296,29 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
         const canonical = lexicalToCanonical(editor);
         updateTabContent(currentTab.path, canonical);
+
+        if (currentAdapter.isBinary) {
+            const snapshot = JSON.stringify(canonical);
+            const baseline = currentTab.cleanSnapshot ?? '';
+            const isDirty = snapshot !== baseline;
+
+            markDirty(currentTab.path, isDirty);
+
+            if (isDirty) {
+                debouncedDraftSave(
+                    currentTab.path,
+                    snapshot,
+                    currentTab.diskBaselineTimestamp || Date.now(),
+                    { canonicalContent: canonical, isBinary: true }
+                );
+                debouncedDiskSave(currentTab.path);
+            } else {
+                debouncedDraftSave.cancel();
+                debouncedDiskSave.cancel();
+                await draftManager.clearDraft(currentTab.path);
+            }
+            return;
+        }
 
         const exported = await currentAdapter.export(canonical);
         const exportedString = typeof exported === 'string' ? exported : await (exported as Blob).text();

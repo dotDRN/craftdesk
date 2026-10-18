@@ -1,7 +1,7 @@
 import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
 import { get as idbGet, set as idbSet } from 'idb-keyval';
 import { formatRegistry } from '../features/formats/FormatRegistry';
-import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
+import { createEmptyDocument, type CanonicalDocument } from '../features/formats/CanonicalDocument';
 import { draftManager, type DraftRecord } from '../core/recovery/DraftManager';
 import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 import { create } from 'zustand';
@@ -33,12 +33,16 @@ export interface DraftRecoveryState {
     file: WorkspaceFile;
     draft: DraftRecord;
     diskContent: string;
+    diskBinaryContent?: ArrayBuffer;
+    diskCanonicalContent?: CanonicalDocument;
     diskTimestamp: number;
 }
 
 export interface FileConflictState {
     file: WorkspaceFile;
     currentContent: string;
+    currentBinaryContent?: ArrayBuffer | Uint8Array | Blob;
+    currentCanonicalContent?: CanonicalDocument;
     diskModified: number;
     expectedModified: number;
 }
@@ -218,16 +222,72 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             return;
         }
 
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const isBinaryFormat = Boolean(adapter?.isBinary);
+
         let diskContent = '';
+        let diskBinaryContent: ArrayBuffer | undefined;
         let diskTimestamp = Date.now();
         if (file.handle && typeof file.handle.getFile === 'function') {
             try {
-                const readResult = await browserFileSystemAdapter.readFile(file.handle);
+                const readResult = await browserFileSystemAdapter.readFile(file.handle, {
+                    binary: isBinaryFormat,
+                });
                 diskContent = readResult.content;
+                diskBinaryContent = readResult.binaryContent;
                 diskTimestamp = readResult.lastModified;
             } catch (err) {
                 console.warn('Failed to read file from disk handle', err);
             }
+        }
+
+        if (isBinaryFormat && adapter) {
+            let canonicalContent: CanonicalDocument | undefined;
+            if (diskBinaryContent && diskBinaryContent.byteLength > 0) {
+                canonicalContent = await adapter.import(diskBinaryContent);
+            } else {
+                canonicalContent = createEmptyDocument();
+            }
+            const cleanSnapshot = JSON.stringify(canonicalContent);
+            const draft = await draftManager.getDraft(file.path);
+            const draftSnapshot = draft?.canonicalContent
+                ? JSON.stringify(draft.canonicalContent)
+                : draft?.content;
+
+            if (draft && draftSnapshot && draftSnapshot !== cleanSnapshot) {
+                set({
+                    pendingDraftRecovery: {
+                        file,
+                        draft,
+                        diskContent: cleanSnapshot,
+                        diskBinaryContent,
+                        diskCanonicalContent: canonicalContent,
+                        diskTimestamp,
+                    }
+                });
+                return;
+            }
+
+            if (draft) {
+                await draftManager.clearDraft(file.path);
+            }
+
+            set({
+                openTabs: [
+                    ...state.openTabs,
+                    {
+                        ...file,
+                        id: file.id || crypto.randomUUID(),
+                        canonicalContent,
+                        isDirty: false,
+                        cleanSnapshot,
+                        diskBaselineTimestamp: diskTimestamp,
+                        loadedLastModified: diskTimestamp,
+                    }
+                ],
+                activeTabPath: file.path
+            });
+            return;
         }
 
         const normalizedDiskContent = diskContent.replace(/\r\n/g, '\n');
@@ -248,7 +308,6 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             await draftManager.clearDraft(file.path);
         }
 
-        const adapter = formatRegistry.getAdapterForExtension(file.name);
         let canonicalContent;
         if (adapter) {
             canonicalContent = await adapter.import(normalizedDiskContent);
@@ -275,8 +334,61 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const { pendingDraftRecovery, openTabs } = get();
         if (!pendingDraftRecovery) return;
 
-        const { file, draft, diskContent, diskTimestamp } = pendingDraftRecovery;
+        const { file, draft, diskContent, diskBinaryContent, diskCanonicalContent, diskTimestamp } = pendingDraftRecovery;
         const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const isBinaryFormat = Boolean(adapter?.isBinary);
+
+        if (isBinaryFormat) {
+            if (restore) {
+                let canonicalContent = draft.canonicalContent;
+                if (!canonicalContent && draft.content) {
+                    try {
+                        canonicalContent = JSON.parse(draft.content) as CanonicalDocument;
+                    } catch {
+                        canonicalContent = diskCanonicalContent;
+                    }
+                }
+                set({
+                    openTabs: [
+                        ...openTabs.filter(t => t.path !== file.path),
+                        {
+                            ...file,
+                            id: file.id || crypto.randomUUID(),
+                            canonicalContent,
+                            isDirty: true,
+                            cleanSnapshot: diskContent,
+                            diskBaselineTimestamp: diskTimestamp,
+                            loadedLastModified: diskTimestamp,
+                        }
+                    ],
+                    activeTabPath: file.path,
+                    pendingDraftRecovery: null,
+                });
+            } else {
+                await draftManager.clearDraft(file.path);
+                let canonicalContent = diskCanonicalContent;
+                if (!canonicalContent && adapter && diskBinaryContent) {
+                    canonicalContent = await adapter.import(diskBinaryContent);
+                }
+                set({
+                    openTabs: [
+                        ...openTabs.filter(t => t.path !== file.path),
+                        {
+                            ...file,
+                            id: file.id || crypto.randomUUID(),
+                            canonicalContent,
+                            isDirty: false,
+                            cleanSnapshot: diskContent,
+                            diskBaselineTimestamp: diskTimestamp,
+                            loadedLastModified: diskTimestamp,
+                        }
+                    ],
+                    activeTabPath: file.path,
+                    pendingDraftRecovery: null,
+                });
+            }
+            return;
+        }
 
         if (restore) {
             const contentToLoad = draft.content.replace(/\r\n/g, '\n');
@@ -333,7 +445,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const { pendingConflict } = get();
         if (!pendingConflict) return;
 
-        const { file, currentContent } = pendingConflict;
+        const { file, currentContent, currentBinaryContent, currentCanonicalContent } = pendingConflict;
         if (!file.parentHandle) throw new Error("Cannot save copy without parent handle.");
 
         const dotIndex = file.name.lastIndexOf('.');
@@ -341,10 +453,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const ext = dotIndex !== -1 ? file.name.substring(dotIndex) : '';
         const copyName = `${baseName}.conflict-${Date.now()}${ext}`;
 
+        const adapter = formatRegistry.getAdapterForExtension(copyName);
+        const canonicalToUse = currentCanonicalContent ?? file.canonicalContent;
+        let payloadToWrite: string | ArrayBuffer | Uint8Array | Blob = currentBinaryContent ?? currentContent;
+        if (adapter?.isBinary && !currentBinaryContent && canonicalToUse) {
+            payloadToWrite = await adapter.export(canonicalToUse);
+        }
+
         const newFileHandle = await file.parentHandle.getFileHandle(copyName, { create: true });
         const writeResult = await browserFileSystemAdapter.writeFile(
             newFileHandle,
-            currentContent,
+            payloadToWrite,
             { force: true },
             copyName
         );
@@ -357,8 +476,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         parts.push(copyName);
         const newPath = parts.join('/');
 
-        const adapter = formatRegistry.getAdapterForExtension(copyName);
-        const canonicalContent = adapter ? await adapter.import(currentContent) : undefined;
+        const canonicalContent = currentCanonicalContent
+            ?? (adapter && !adapter.isBinary ? await adapter.import(currentContent) : file.canonicalContent);
 
         set(state => {
             const remainingTabs = state.openTabs.filter(t => t.path !== file.path);
@@ -387,11 +506,25 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         if (!pendingConflict) return;
 
         const { file } = pendingConflict;
-        const readResult = await browserFileSystemAdapter.readFile(file.handle);
-        const normalizedDiskContent = readResult.content.replace(/\r\n/g, '\n');
-
         const adapter = formatRegistry.getAdapterForExtension(file.name);
-        const canonicalContent = adapter ? await adapter.import(normalizedDiskContent) : undefined;
+        const isBinaryFormat = Boolean(adapter?.isBinary);
+
+        const readResult = await browserFileSystemAdapter.readFile(file.handle, {
+            binary: isBinaryFormat,
+        });
+
+        let canonicalContent: CanonicalDocument | undefined;
+        let cleanSnapshot: string;
+
+        if (isBinaryFormat && adapter) {
+            canonicalContent = readResult.binaryContent
+                ? await adapter.import(readResult.binaryContent)
+                : createEmptyDocument();
+            cleanSnapshot = JSON.stringify(canonicalContent);
+        } else {
+            cleanSnapshot = readResult.content.replace(/\r\n/g, '\n');
+            canonicalContent = adapter ? await adapter.import(cleanSnapshot) : undefined;
+        }
 
         set({
             openTabs: openTabs.map(t =>
@@ -401,7 +534,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                         id: crypto.randomUUID(),
                         canonicalContent,
                         isDirty: false,
-                        cleanSnapshot: normalizedDiskContent,
+                        cleanSnapshot,
                         diskBaselineTimestamp: readResult.lastModified,
                         loadedLastModified: readResult.lastModified,
                     }
@@ -417,11 +550,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const { pendingConflict, updateCleanSnapshot } = get();
         if (!pendingConflict) return;
 
-        const { file, currentContent } = pendingConflict;
+        const { file, currentContent, currentBinaryContent, currentCanonicalContent } = pendingConflict;
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const canonicalToUse = currentCanonicalContent ?? file.canonicalContent;
+        let payloadToWrite: string | ArrayBuffer | Uint8Array | Blob = currentBinaryContent ?? currentContent;
+        if (adapter?.isBinary && !currentBinaryContent && canonicalToUse) {
+            payloadToWrite = await adapter.export(canonicalToUse);
+        }
 
         const writeResult = await browserFileSystemAdapter.writeFile(
             file.handle,
-            currentContent,
+            payloadToWrite,
             { force: true },
             file.path
         );
@@ -512,6 +651,11 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             }
             
             const newHandle = await parentFolder.handle.getFileHandle(name, { create: true });
+            const adapter = formatRegistry.getAdapterForExtension(name);
+            if (adapter?.isBinary && newHandle && typeof newHandle.createWritable === 'function') {
+                const initialPayload = await adapter.export(createEmptyDocument());
+                await browserFileSystemAdapter.writeFile(newHandle, initialPayload, { force: true }, name);
+            }
             await get().refreshWorkspace();
             
             const isRoot = !parentFolder.parentHandle || parentFolder.path === '';
@@ -570,7 +714,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             
             const oldDraft = await draftManager.getDraft(file.path);
             if (oldDraft) {
-                await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp);
+                await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+                    canonicalContent: oldDraft.canonicalContent,
+                    isBinary: oldDraft.isBinary,
+                });
                 await draftManager.clearDraft(file.path);
             }
 

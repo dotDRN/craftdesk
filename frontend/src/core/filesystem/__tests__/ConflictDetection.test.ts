@@ -285,4 +285,50 @@ describe('WorkspaceStore Conflict Resolution Workflows', () => {
         const draft = await draftManager.getDraft('scene.md');
         expect(draft).toBeNull();
     });
+
+    it('aborts the writable swap stream if a write error occurs mid-stream without corrupting disk content', async () => {
+        const adapter = new BrowserFileSystemAdapter();
+        let aborted = false;
+        let committedContent = 'Safe baseline on disk';
+
+        const failingHandle = {
+            name: 'important.md',
+            kind: 'file' as const,
+            getFile: async () => ({
+                name: 'important.md',
+                text: async () => committedContent,
+                lastModified: 1000,
+            }),
+            createWritable: async () => ({
+                write: async () => {
+                    throw new Error('Disk quota exceeded');
+                },
+                close: async () => {
+                    committedContent = 'CORRUPTED';
+                },
+                abort: async () => {
+                    aborted = true;
+                },
+            }),
+        };
+
+        await expect(
+            adapter.writeFile(failingHandle, 'New text', { expectedLastModified: 1000 }, 'important.md')
+        ).rejects.toThrow('Disk quota exceeded');
+
+        expect(aborted).toBe(true);
+        expect(committedContent).toBe('Safe baseline on disk');
+    });
+
+    it('guards against 0-byte binary container writes that would corrupt .docx files', async () => {
+        const adapter = new BrowserFileSystemAdapter();
+        const handle = createMockFileHandle('manuscript.docx', 'PK\x03\x04NonEmptyZip', 1000);
+
+        await expect(
+            adapter.writeFile(handle, new Uint8Array(0), { force: true }, 'manuscript.docx')
+        ).rejects.toThrow(/Refusing to write empty 0-byte payload/);
+
+        expect(handle._getContent()).toBe('PK\x03\x04NonEmptyZip');
+    });
 });
+

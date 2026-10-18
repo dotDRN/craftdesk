@@ -86,3 +86,74 @@ html, body {
   color: var(--text-primary);
   transition: background-color 150ms ease, color 150ms ease;
 }
+
+/* Native Print / Vector PDF Stylesheet */
+@media print {
+  @page {
+    margin: 20mm;
+  }
+
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    color: #000000 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Hide all application chrome, toolbars, sidebars, tabs, status bar, and page gap dividers */
+  [data-testid="left-sidebar"],
+  [data-testid="document-tab-bar"],
+  [data-testid="google-docs-toolbar"],
+  [data-testid="status-bar"],
+  [data-testid="page-break-gap"],
+  .no-print {
+    display: none !important;
+  }
+
+  /* Allow the editor workspace and scroll container to expand across all printed pages */
+  [data-testid="editor-workspace"],
+  [data-testid="editor-scroll-container"] {
+    background: #ffffff !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Render paper sheet cleanly for print without shadows or artificial minimum height */
+  [data-testid="paper-sheet"] {
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  [data-testid="lexical-content-editable"] {
+    color: #000000 !important;
+  }
+
+  [data-testid="lexical-content-editable"] h1,
+  [data-testid="lexical-content-editable"] h2,
+  [data-testid="lexical-content-editable"] h3,
+  [data-testid="lexical-content-editable"] h4,
+  [data-testid="lexical-content-editable"] h5,
+  [data-testid="lexical-content-editable"] h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  [data-testid="lexical-content-editable"] blockquote,
+  [data-testid="lexical-content-editable"] pre {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+

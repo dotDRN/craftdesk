@@ -1,5 +1,5 @@
 import type { CanonicalDocument, ElementNode, Mark, TextNode } from '../CanonicalDocument';
-import type { DocumentFormatAdapter } from '../FormatAdapter';
+import { inputToText, type DocumentFormatAdapter, type FormatInputData } from '../FormatAdapter';
 import { lexer } from 'marked';
 import type { Token, Tokens } from 'marked';
 
@@ -8,6 +8,7 @@ export class MarkdownFormatAdapter implements DocumentFormatAdapter {
     name = 'Markdown';
     extensions = ['.md', '.markdown'];
     mimeType = 'text/markdown';
+    isBinary = false;
     
     capabilities = {
         readable: true,
@@ -21,13 +22,8 @@ export class MarkdownFormatAdapter implements DocumentFormatAdapter {
     
     fidelity = 'HIGH' as const;
 
-    async import(input: File | Blob | string): Promise<CanonicalDocument> {
-        let text = '';
-        if (typeof input === 'string') {
-            text = input;
-        } else {
-            text = await input.text();
-        }
+    async import(input: FormatInputData): Promise<CanonicalDocument> {
+        const text = await inputToText(input);
 
         const tokens = lexer(text);
         

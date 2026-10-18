@@ -1,8 +1,17 @@
+import type { CanonicalDocument } from '../../features/formats/CanonicalDocument';
+
 export interface DraftRecord {
     filePath: string;
     content: string;
     timestamp: number;
     diskBaselineTimestamp: number;
+    canonicalContent?: CanonicalDocument;
+    isBinary?: boolean;
+}
+
+export interface SaveDraftOptions {
+    canonicalContent?: CanonicalDocument;
+    isBinary?: boolean;
 }
 
 const DB_NAME = 'writing_studio_drafts';
@@ -33,7 +42,12 @@ export class DraftManager {
         return this.dbPromise;
     }
 
-    async saveDraft(filePath: string, content: string, baselineTimestamp: number): Promise<void> {
+    async saveDraft(
+        filePath: string,
+        content: string,
+        baselineTimestamp: number,
+        options?: SaveDraftOptions
+    ): Promise<void> {
         try {
             const db = await this.getDB();
             return new Promise((resolve, reject) => {
@@ -44,6 +58,8 @@ export class DraftManager {
                     content,
                     timestamp: Date.now(),
                     diskBaselineTimestamp: baselineTimestamp,
+                    ...(options?.canonicalContent !== undefined ? { canonicalContent: options.canonicalContent } : {}),
+                    ...(options?.isBinary !== undefined ? { isBinary: options.isBinary } : {}),
                 };
                 const request = store.put(record);
                 request.onsuccess = () => resolve();

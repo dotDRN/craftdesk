@@ -1,52 +1,22 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Download, PanelLeft, PanelRight, Paperclip, X } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useUIStore } from '../stores/useUIStore';
 import { useContextStore } from '../stores/useContextStore';
-import { formatRegistry } from '../features/formats/FormatRegistry';
-import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
+import { ExportModal } from './dialogs/ExportModal';
 
 export const DocumentTabBar: React.FC = () => {
   const { openTabs, activeTabPath, setActiveTab, closeTab } = useWorkspaceStore();
   const { isLeftSidebarOpen, isRightPanelOpen, toggleLeftSidebar, toggleRightPanel } =
     useUIStore();
   const attachedFiles = useContextStore((s) => s.attachedFiles);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
 
-  const handleExport = async () => {
-    if (!activeTab?.canonicalContent) return;
-    const caps = getFileSystemCapabilities();
-    if (!caps.supported) {
-      alert(caps.reason);
-      return;
-    }
-    try {
-      // @ts-expect-error File System Access API
-      const handle = await window.showSaveFilePicker({
-        suggestedName: activeTab.name.split('.')[0],
-        types: formatRegistry.getAllAdapters().map((a) => ({
-          description: a.name,
-          accept: { [a.mimeType || 'text/plain']: a.extensions },
-        })),
-      });
-      const targetAdapter = formatRegistry.getAdapterForExtension(handle.name);
-      if (!targetAdapter) {
-        alert('Unsupported format selected.');
-        return;
-      }
-      const exportedString = await targetAdapter.export(activeTab.canonicalContent);
-      const writable = await handle.createWritable();
-      await writable.write(exportedString);
-      await writable.close();
-      alert('Export successful!');
-    } catch (e: any) {
-      if (e.name === 'SecurityError' || e.name === 'NotAllowedError') {
-        alert('Local file access permission was denied. Allow filesystem access and try again.');
-      } else if (e.name !== 'AbortError') {
-        alert('Export failed: ' + e.message);
-      }
-    }
+  const handleExport = () => {
+    if (!activeTab) return;
+    setIsExportModalOpen(true);
   };
 
   return (
@@ -198,6 +168,15 @@ export const DocumentTabBar: React.FC = () => {
           <PanelRight className="w-4 h-4" />
         </button>
       </div>
+
+      {activeTab && (
+        <ExportModal
+          isOpen={isExportModalOpen}
+          fileName={activeTab.name}
+          canonicalContent={activeTab.canonicalContent}
+          onClose={() => setIsExportModalOpen(false)}
+        />
+      )}
     </div>
   );
 };
