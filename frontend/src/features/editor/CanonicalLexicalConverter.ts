@@ -17,7 +17,7 @@ export const canonicalToLexical = (editor: LexicalEditor, canonical: CanonicalDo
                 root.append(node);
             }
         }
-    });
+    }, { discrete: true });
 };
 
 const buildLexicalNode = (node: ElementNode | TextNode): any => {

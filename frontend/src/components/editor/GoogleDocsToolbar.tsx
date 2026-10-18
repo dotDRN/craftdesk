@@ -53,7 +53,12 @@ import {
   Outdent,
   Link,
   ChevronDown,
+  BookOpen,
+  FileText,
 } from 'lucide-react';
+import { useUIStore } from '../../stores/useUIStore';
+import { PAGE_CONFIGS } from '../../core/layout/pageConfig';
+import type { PageSizeName } from '../../core/layout/pageConfig';
 
 const BLOCK_LABELS: Record<string, string> = {
   paragraph: 'Normal text',
@@ -93,10 +98,17 @@ export const GoogleDocsToolbar: React.FC = () => {
   const [isStyleMenuOpen, setIsStyleMenuOpen] = useState(false);
   const [isFontMenuOpen, setIsFontMenuOpen] = useState(false);
   const [isAlignMenuOpen, setIsAlignMenuOpen] = useState(false);
+  const [isPageSizeMenuOpen, setIsPageSizeMenuOpen] = useState(false);
 
   const styleMenuRef = useRef<HTMLDivElement>(null);
   const fontMenuRef = useRef<HTMLDivElement>(null);
   const alignMenuRef = useRef<HTMLDivElement>(null);
+  const pageSizeMenuRef = useRef<HTMLDivElement>(null);
+
+  const layoutMode = useUIStore((s) => s.layoutMode);
+  const setLayoutMode = useUIStore((s) => s.setLayoutMode);
+  const pageSize = useUIStore((s) => s.pageSize);
+  const setPageSize = useUIStore((s) => s.setPageSize);
 
   // Close menus when clicking outside or pressing Escape
   useEffect(() => {
@@ -110,12 +122,16 @@ export const GoogleDocsToolbar: React.FC = () => {
       if (alignMenuRef.current && !alignMenuRef.current.contains(e.target as Node)) {
         setIsAlignMenuOpen(false);
       }
+      if (pageSizeMenuRef.current && !pageSizeMenuRef.current.contains(e.target as Node)) {
+        setIsPageSizeMenuOpen(false);
+      }
     };
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsStyleMenuOpen(false);
         setIsFontMenuOpen(false);
         setIsAlignMenuOpen(false);
+        setIsPageSizeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -823,6 +839,89 @@ export const GoogleDocsToolbar: React.FC = () => {
       >
         <Link size={14} />
       </button>
+
+      <div className="h-4 w-px bg-[var(--border-subtle)] mx-1 shrink-0" />
+
+      {/* Group 9: Layout Mode Toggle & Page Size */}
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            setLayoutMode(layoutMode === 'paginated' ? 'continuous' : 'paginated');
+          }}
+          data-testid="toolbar-layout-mode-toggle"
+          className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors cursor-pointer ${
+            layoutMode === 'paginated'
+              ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] font-medium'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--text-primary)]'
+          }`}
+          title={
+            layoutMode === 'paginated'
+              ? 'Switch to Continuous (Pageless) mode'
+              : 'Switch to Paginated mode'
+          }
+          aria-label="Toggle layout mode"
+          aria-pressed={layoutMode === 'paginated'}
+        >
+          {layoutMode === 'paginated' ? (
+            <BookOpen size={13} className="text-[var(--accent-primary)]" />
+          ) : (
+            <FileText size={13} />
+          )}
+          <span>{layoutMode === 'paginated' ? 'Paginated' : 'Continuous'}</span>
+        </button>
+
+        {layoutMode === 'paginated' && (
+          <div ref={pageSizeMenuRef} className="relative z-40">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setIsPageSizeMenuOpen((prev) => !prev)}
+              data-testid="toolbar-page-size-dropdown"
+              className="flex items-center gap-1 px-1.5 py-1 rounded text-xs text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              title="Page Size"
+              aria-label="Page size menu"
+              aria-expanded={isPageSizeMenuOpen}
+            >
+              <span className="font-mono text-[11px]">{pageSize}</span>
+              <ChevronDown size={11} className="text-[var(--text-muted)]" />
+            </button>
+
+            {isPageSizeMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full mt-1 w-44 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg shadow-xl py-1 z-50 text-xs"
+              >
+                {(Object.keys(PAGE_CONFIGS) as PageSizeName[]).map((sizeKey) => {
+                  const cfg = PAGE_CONFIGS[sizeKey];
+                  const isSelected = pageSize === sizeKey;
+                  return (
+                    <button
+                      key={sizeKey}
+                      type="button"
+                      role="menuitem"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setPageSize(sizeKey);
+                        setIsPageSizeMenuOpen(false);
+                      }}
+                      className={`w-full text-left px-3 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] cursor-pointer flex justify-between items-center ${
+                        isSelected
+                          ? 'bg-[var(--accent-subtle)] font-semibold text-[var(--accent-text)]'
+                          : 'text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <span>{cfg.label}</span>
+                      {isSelected && <span className="text-[10px] text-[var(--accent-primary)]">✓</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

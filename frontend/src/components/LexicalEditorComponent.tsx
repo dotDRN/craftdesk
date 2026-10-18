@@ -20,14 +20,17 @@ import { canonicalToLexical } from '../features/editor/CanonicalLexicalConverter
 import { SelectionMenuPlugin } from './editor/plugins/SelectionMenuPlugin';
 import { ProposalPlugin } from './editor/plugins/ProposalPlugin';
 import { CursorPositionPlugin } from './editor/plugins/CursorPositionPlugin';
+import { PaginationPlugin } from './editor/plugins/PaginationPlugin';
 import { GoogleDocsToolbar } from './editor/GoogleDocsToolbar';
 import { useUIStore } from '../stores/useUIStore';
+import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { PAGE_CONFIGS, getUsablePageHeight } from '../core/layout/pageConfig';
 
 const theme = {
   ltr: 'text-left',
   rtl: 'text-right',
   placeholder:
-    'text-[var(--text-muted)] absolute top-12 left-10 sm:top-14 sm:left-14 pointer-events-none select-none text-base font-normal',
+    'text-[var(--text-muted)] absolute pointer-events-none select-none text-base font-normal',
   paragraph: 'mb-4 text-[var(--text-primary)] leading-relaxed text-base font-normal',
   quote: 'border-l-4 border-[var(--border-subtle)] pl-4 italic text-[var(--text-secondary)] mb-4 my-2',
   heading: {
@@ -70,6 +73,17 @@ export interface LexicalEditorProps {
 
 export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEditorProps) => {
   const zoomLevel = useUIStore((s) => s.zoomLevel);
+  const layoutMode = useUIStore((s) => s.layoutMode);
+  const pageSize = useUIStore((s) => s.pageSize);
+  const pageCount = useUIStore((s) => s.pageCount);
+
+  const activeTabPath = useWorkspaceStore((s) => s.activeTabPath);
+  const openTabs = useWorkspaceStore((s) => s.openTabs);
+  const activeTab = openTabs.find((t) => t.path === activeTabPath);
+  const documentName = activeTab?.name || 'Untitled Document';
+
+  const pageConfig = PAGE_CONFIGS[pageSize] || PAGE_CONFIGS.A4;
+  const usableHeight = getUsablePageHeight(pageConfig);
 
   // Reset shared status-bar state when this editor goes away (tab switch / close)
   useEffect(() => {
@@ -107,49 +121,175 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
       <div className="flex flex-col h-full relative overflow-hidden bg-[var(--bg-canvas)]">
         <GoogleDocsToolbar />
 
-        {/* Google Docs-Style Writing Canvas: Neutral desk background with centered paper sheet */}
+        {/* Google Docs-Style Writing Canvas: Neutral desk background */}
         <div
           data-testid="editor-scroll-container"
           className="flex-1 w-full flex justify-center overflow-y-auto p-6 sm:p-8 bg-[var(--bg-canvas)] relative transition-colors duration-150"
         >
-          <div
-            data-testid="paper-sheet"
-            style={{ zoom: `${zoomLevel}%` }}
-            className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out"
-          >
-            <RichTextPlugin
-              contentEditable={
-                <ContentEditable
-                  data-testid="lexical-content-editable"
-                  className="min-h-[750px] outline-none text-[var(--text-primary)] text-base leading-relaxed"
+          {layoutMode === 'continuous' ? (
+            /* Mode A: Continuous writing mode — vertically expanding single page */
+            <div
+              data-testid="paper-sheet"
+              style={{ zoom: `${zoomLevel}%` }}
+              className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out h-fit"
+            >
+              <RichTextPlugin
+                contentEditable={
+                  <ContentEditable
+                    data-testid="lexical-content-editable"
+                    className="min-h-[750px] outline-none text-[var(--text-primary)] text-base leading-relaxed break-words"
+                  />
+                }
+                placeholder={
+                  <div className={`${theme.placeholder} top-12 left-10 sm:top-14 sm:left-14`}>
+                    Start writing...
+                  </div>
+                }
+                ErrorBoundary={LexicalErrorBoundary}
+              />
+              <HistoryPlugin />
+              <ListPlugin />
+              <LinkPlugin />
+              <TabIndentationPlugin />
+              <CanonicalInitPlugin canonical={canonicalContent} />
+              <OnChangePlugin
+                onChange={(editorState: EditorState, editor: LexicalEditor) => {
+                  editorState.read(() => {
+                    const textContent = $getRoot().getTextContent();
+                    const charCount = textContent.length;
+                    const wordCount = textContent
+                      .trim()
+                      .split(/\s+/)
+                      .filter((word) => word.length > 0).length;
+                    useUIStore.getState().setLiveStats({ wordCount, charCount });
+                    onChange(editor, wordCount, charCount);
+                  });
+                }}
+              />
+              <CursorPositionPlugin />
+              <SelectionMenuPlugin />
+              <ProposalPlugin />
+              <PaginationPlugin />
+            </div>
+          ) : (
+            /* Mode B: Paginated writing mode — discrete visual pages with margins, headers, and footers */
+            <div
+              data-testid="paginated-canvas-container"
+              style={{ zoom: `${zoomLevel}%`, width: `${pageConfig.width}px` }}
+              className="w-full max-w-3xl relative mx-auto transition-[max-width,background-color] duration-200 ease-in-out flex flex-col items-center"
+            >
+              {/* Background Multi-Page Sheets Layer */}
+              <div
+                data-testid="page-sheets-layer"
+                className="absolute top-0 left-0 w-full pointer-events-none flex flex-col z-0 select-none"
+                style={{ gap: `${pageConfig.pageGap}px` }}
+              >
+                {Array.from({ length: pageCount }).map((_, index) => {
+                  const pageNum = index + 1;
+                  return (
+                    <div
+                      key={pageNum}
+                      data-testid="paper-sheet"
+                      data-page-number={pageNum}
+                      style={{
+                        width: `${pageConfig.width}px`,
+                        height: `${pageConfig.height}px`,
+                      }}
+                      className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs relative shrink-0 transition-colors duration-150"
+                    >
+                      {/* Page Header */}
+                      <div
+                        data-testid={`page-header-${pageNum}`}
+                        className="absolute top-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-b border-[var(--border-subtle)]/30 pb-1"
+                      >
+                        <span className="truncate max-w-[240px] font-medium text-[var(--text-secondary)]">
+                          {documentName}
+                        </span>
+                        <span className="uppercase tracking-wider font-mono text-[10px]">
+                          {pageConfig.name}
+                        </span>
+                      </div>
+
+                      {/* Page Footer */}
+                      <div
+                        data-testid={`page-footer-${pageNum}`}
+                        className="absolute bottom-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-t border-[var(--border-subtle)]/30 pt-1"
+                      >
+                        <span className="text-[10px] text-[var(--text-muted)]">
+                          Writing Studio
+                        </span>
+                        <span
+                          data-testid={`page-number-${pageNum}`}
+                          className="font-medium font-mono text-[11px]"
+                        >
+                          Page {pageNum} of {pageCount}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Foreground Content Layer */}
+              <div
+                className="relative z-10 w-full"
+                style={{
+                  width: `${pageConfig.width}px`,
+                  paddingTop: `${pageConfig.marginTop}px`,
+                  paddingBottom: `${pageConfig.marginBottom}px`,
+                  paddingLeft: `${pageConfig.marginLeft}px`,
+                  paddingRight: `${pageConfig.marginRight}px`,
+                }}
+              >
+                <RichTextPlugin
+                  contentEditable={
+                    <ContentEditable
+                      data-testid="lexical-content-editable"
+                      style={{
+                        minHeight: `${usableHeight}px`,
+                      }}
+                      className="outline-none text-[var(--text-primary)] text-base leading-relaxed break-words"
+                    />
+                  }
+                  placeholder={
+                    <div
+                      className={theme.placeholder}
+                      style={{
+                        top: `${pageConfig.marginTop}px`,
+                        left: `${pageConfig.marginLeft}px`,
+                      }}
+                    >
+                      Start writing...
+                    </div>
+                  }
+                  ErrorBoundary={LexicalErrorBoundary}
                 />
-              }
-              placeholder={<div className={theme.placeholder}>Start writing...</div>}
-              ErrorBoundary={LexicalErrorBoundary}
-            />
-            <HistoryPlugin />
-            <ListPlugin />
-            <LinkPlugin />
-            <TabIndentationPlugin />
-            <CanonicalInitPlugin canonical={canonicalContent} />
-            <OnChangePlugin
-              onChange={(editorState: EditorState, editor: LexicalEditor) => {
-                editorState.read(() => {
-                  const textContent = $getRoot().getTextContent();
-                  const charCount = textContent.length;
-                  const wordCount = textContent
-                    .trim()
-                    .split(/\s+/)
-                    .filter((word) => word.length > 0).length;
-                  useUIStore.getState().setLiveStats({ wordCount, charCount });
-                  onChange(editor, wordCount, charCount);
-                });
-              }}
-            />
-            <CursorPositionPlugin />
-            <SelectionMenuPlugin />
-            <ProposalPlugin />
-          </div>
+                <HistoryPlugin />
+                <ListPlugin />
+                <LinkPlugin />
+                <TabIndentationPlugin />
+                <CanonicalInitPlugin canonical={canonicalContent} />
+                <OnChangePlugin
+                  onChange={(editorState: EditorState, editor: LexicalEditor) => {
+                    editorState.read(() => {
+                      const textContent = $getRoot().getTextContent();
+                      const charCount = textContent.length;
+                      const wordCount = textContent
+                        .trim()
+                        .split(/\s+/)
+                        .filter((word) => word.length > 0).length;
+                      useUIStore.getState().setLiveStats({ wordCount, charCount });
+                      onChange(editor, wordCount, charCount);
+                    });
+                  }}
+                />
+                <CursorPositionPlugin />
+                <SelectionMenuPlugin />
+                <ProposalPlugin />
+                <PaginationPlugin />
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </LexicalComposer>

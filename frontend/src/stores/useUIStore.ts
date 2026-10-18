@@ -1,10 +1,13 @@
 import { create } from 'zustand';
 import { useChatStore } from './useChatStore';
+import type { LayoutMode, PageSizeName } from '../core/layout/pageConfig';
 
 export type AppDestination = 'workspace' | 'chat' | 'settings';
 
 const STORAGE_KEY = 'writing-studio-ui-layout';
 const ZOOM_STORAGE_KEY = 'writing-studio-zoom';
+const LAYOUT_MODE_STORAGE_KEY = 'writing-studio-layout-mode';
+const PAGE_SIZE_STORAGE_KEY = 'writing-studio-page-size';
 
 interface StoredUILayout {
   isLeftSidebarOpen: boolean;
@@ -75,6 +78,50 @@ function saveStoredZoom(zoom: number): void {
   }
 }
 
+function loadStoredLayoutMode(): LayoutMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(LAYOUT_MODE_STORAGE_KEY);
+      if (raw === 'continuous' || raw === 'paginated') return raw;
+    }
+  } catch {
+    // Ignore
+  }
+  return 'paginated';
+}
+
+function saveStoredLayoutMode(mode: LayoutMode): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function loadStoredPageSize(): PageSizeName {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY);
+      if (raw === 'A4' || raw === 'Letter') return raw;
+    }
+  } catch {
+    // Ignore
+  }
+  return 'A4';
+}
+
+function saveStoredPageSize(size: PageSizeName): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, size);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
 export interface CursorPosition {
   line: number;
   column: number;
@@ -90,6 +137,9 @@ export interface UIState {
   isLeftSidebarOpen: boolean;
   isRightPanelOpen: boolean;
   zoomLevel: number;
+  layoutMode: LayoutMode;
+  pageSize: PageSizeName;
+  pageCount: number;
   isFocusMode: boolean;
   cursorPosition: CursorPosition;
   liveStats: LiveStats;
@@ -104,6 +154,9 @@ export interface UIState {
   toggleRightPanel: () => void;
   setRightPanelOpen: (isOpen: boolean) => void;
   setZoomLevel: (zoom: number) => void;
+  setLayoutMode: (mode: LayoutMode) => void;
+  setPageSize: (size: PageSizeName) => void;
+  setPageCount: (count: number) => void;
   toggleFocusMode: () => void;
   setFocusMode: (isFocus: boolean) => void;
   setCursorPosition: (pos: CursorPosition) => void;
@@ -113,12 +166,17 @@ export interface UIState {
 
 const initialLayout = loadStoredLayout();
 const initialZoom = loadStoredZoom();
+const initialLayoutMode = loadStoredLayoutMode();
+const initialPageSize = loadStoredPageSize();
 
 export const useUIStore = create<UIState>((set, get) => ({
   activeDestination: 'workspace',
   isLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
   isRightPanelOpen: initialLayout.isRightPanelOpen,
   zoomLevel: initialZoom,
+  layoutMode: initialLayoutMode,
+  pageSize: initialPageSize,
+  pageCount: 1,
   isFocusMode: false,
   cursorPosition: { line: 1, column: 1 },
   liveStats: { wordCount: 0, charCount: 0 },
@@ -168,6 +226,20 @@ export const useUIStore = create<UIState>((set, get) => ({
   setZoomLevel: (zoomLevel) => {
     set({ zoomLevel });
     saveStoredZoom(zoomLevel);
+  },
+
+  setLayoutMode: (layoutMode) => {
+    set({ layoutMode });
+    saveStoredLayoutMode(layoutMode);
+  },
+
+  setPageSize: (pageSize) => {
+    set({ pageSize });
+    saveStoredPageSize(pageSize);
+  },
+
+  setPageCount: (pageCount) => {
+    set({ pageCount });
   },
 
   toggleFocusMode: () => {
@@ -223,6 +295,9 @@ export const useUIStore = create<UIState>((set, get) => ({
       activeDestination: 'workspace',
       ...defaults,
       zoomLevel: 100,
+      layoutMode: 'paginated',
+      pageSize: 'A4',
+      pageCount: 1,
       isFocusMode: false,
       cursorPosition: { line: 1, column: 1 },
       liveStats: { wordCount: 0, charCount: 0 },
@@ -232,5 +307,7 @@ export const useUIStore = create<UIState>((set, get) => ({
     useChatStore.getState().setChatPanelOpen(false);
     saveStoredLayout(defaults);
     saveStoredZoom(100);
+    saveStoredLayoutMode('paginated');
+    saveStoredPageSize('A4');
   },
 }));

@@ -36,6 +36,8 @@ export const StatusBar: React.FC = () => {
     setZoomLevel,
     isFocusMode,
     toggleFocusMode,
+    layoutMode,
+    pageCount,
   } = useUIStore();
 
   const [isZoomMenuOpen, setIsZoomMenuOpen] = useState(false);
@@ -135,6 +137,14 @@ export const StatusBar: React.FC = () => {
             <span data-testid="status-reading-time" className="hidden lg:inline text-[var(--text-muted)]">
               {readingTime}
             </span>
+            {layoutMode === 'paginated' && (
+              <>
+                <span className="text-[var(--border-subtle)] hidden sm:inline">•</span>
+                <span data-testid="status-page-count" className="hidden sm:inline font-mono text-[10px] text-[var(--accent-text)] bg-[var(--accent-subtle)] px-1.5 py-0.5 rounded">
+                  {pageCount} {pageCount === 1 ? 'page' : 'pages'}
+                </span>
+              </>
+            )}
           </>
         )}
       </div>
