@@ -10,8 +10,14 @@ import { lexicalToCanonical } from '../features/editor/CanonicalLexicalConverter
 import { DraftRecoveryDialog } from './dialogs/DraftRecoveryDialog';
 import { ConflictResolutionDialog } from './dialogs/ConflictResolutionDialog';
 import { draftManager } from '../core/recovery/DraftManager';
-import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
+import {
+    getFileSystemAdapter,
+    hasReadableFileTarget,
+    hasWritableFileTarget,
+    resolveFileTarget,
+} from '../core/filesystem/fileSystemProvider';
 import { FileConflictError } from '../core/filesystem/FileConflictError';
+import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
 
 export const EditorWorkspace = () => {
     const { 
@@ -114,9 +120,11 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
             const currentTab = storeState.openTabs.find(t => t.path === path);
             if (!currentTab || !currentTab.isDirty) return;
-            if (!currentTab.handle || typeof currentTab.handle.createWritable !== 'function') return;
+            if (!hasWritableFileTarget(currentTab)) return;
             const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
             if (!currentAdapter || !currentTab.canonicalContent) return;
+            const fsAdapter = getFileSystemAdapter(currentTab);
+            const target = resolveFileTarget(currentTab);
 
             let exportedString = '';
             let exportedBinary: ArrayBuffer | Uint8Array | Blob | undefined;
@@ -141,8 +149,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                         exportedBinary = exported;
                     }
                     const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp;
-                    const writeResult = await browserFileSystemAdapter.writeFile(
-                        currentTab.handle,
+                    const writeResult = await fsAdapter.writeFile(
+                        target,
                         exported,
                         { expectedLastModified: expected },
                         currentTab.path
@@ -150,6 +158,19 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
                     updateCleanSnapshot(currentTab.path, snapshot, writeResult.newLastModified);
                     await draftManager.clearDraft(currentTab.path);
+
+                    if (import.meta.env.MODE !== 'test') {
+                        const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                        if (activeProjId) {
+                            workspaceIndexSync.syncDocument(
+                                activeProjId,
+                                currentTab.path,
+                                currentTab.name,
+                                snapshot,
+                                writeResult.newLastModified
+                            ).catch(() => {});
+                        }
+                    }
                     return;
                 }
 
@@ -166,8 +187,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 }
 
                 const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp;
-                const writeResult = await browserFileSystemAdapter.writeFile(
-                    currentTab.handle,
+                const writeResult = await fsAdapter.writeFile(
+                    target,
                     exportedString,
                     { expectedLastModified: expected },
                     currentTab.path
@@ -175,6 +196,20 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
                 updateCleanSnapshot(currentTab.path, normalizedExport, writeResult.newLastModified);
                 await draftManager.clearDraft(currentTab.path);
+
+                // Background FTS5 index sync
+                if (import.meta.env.MODE !== 'test') {
+                    const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                    if (activeProjId) {
+                        workspaceIndexSync.syncDocument(
+                            activeProjId,
+                            currentTab.path,
+                            currentTab.name,
+                            normalizedExport,
+                            writeResult.newLastModified
+                        ).catch(() => {});
+                    }
+                }
             } catch (err: any) {
                 if (err instanceof FileConflictError || err.name === 'FileConflictError') {
                     console.warn("File conflict detected on disk:", err);
@@ -246,14 +281,15 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
         const handleWindowFocus = async () => {
             const store = useWorkspaceStore.getState();
             const currentTab = store.openTabs.find(t => t.path === tabPath);
-            if (!currentTab || !currentTab.isDirty || !currentTab.handle) return;
+            if (!currentTab || !currentTab.isDirty || !hasReadableFileTarget(currentTab)) return;
             if (store.pendingConflict) return;
 
             try {
-                if (typeof currentTab.handle.getFile === 'function') {
-                    const freshFile = await currentTab.handle.getFile();
+                const fsAdapter = getFileSystemAdapter(currentTab);
+                if (typeof fsAdapter.getLastModified === 'function') {
+                    const diskModified = await fsAdapter.getLastModified(resolveFileTarget(currentTab));
                     const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp || 0;
-                    if (freshFile.lastModified > expected) {
+                    if (diskModified > expected) {
                         const currentAdapter = formatRegistry.getAdapterForExtension(currentTab.name);
                         let currentContent = '';
                         let currentBinaryContent: ArrayBuffer | Uint8Array | Blob | undefined;
@@ -273,7 +309,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                             currentContent,
                             currentBinaryContent,
                             currentCanonicalContent: currentTab.canonicalContent,
-                            diskModified: freshFile.lastModified,
+                            diskModified,
                             expectedModified: expected,
                         });
                     }

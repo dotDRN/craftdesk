@@ -285,3 +285,52 @@ class OllamaProvider(BaseAIProvider):
         except Exception:
             return False
 
+    async def embed(
+        self,
+        texts: list[str],
+        model: Optional[str] = None,
+        cpu_only: bool = True,
+    ) -> list[list[float]]:
+        """Generates dense vector embeddings via Ollama /api/embed.
+
+        Defaults to CPU execution (num_gpu=0) so the active generation LLM
+        is never evicted from GPU VRAM during background indexing or retrieval.
+        """
+        if not texts:
+            return []
+
+        embed_model = (model or "nomic-embed-text").strip()
+        payload: Dict[str, Any] = {
+            "model": embed_model,
+            "input": texts,
+        }
+        if cpu_only:
+            payload["options"] = {"num_gpu": 0}
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/embed",
+                    json=payload,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise AIProviderError("Malformed embedding response from Ollama")
+                if data.get("error"):
+                    raise AIProviderError(f"Ollama embedding error: {data['error']}")
+                embeddings = data.get("embeddings")
+                if not isinstance(embeddings, list):
+                    raise AIProviderError("Missing 'embeddings' list in Ollama response")
+                return [[float(x) for x in vec] for vec in embeddings]
+        except httpx.ConnectError as exc:
+            raise AIProviderConnectionError(
+                f"Failed to connect to Ollama at {self.base_url}: {exc}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise AIProviderTimeoutError(
+                f"Ollama embedding request timed out: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"Ollama HTTP error during embedding: {exc}") from exc
+

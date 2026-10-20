@@ -1,5 +1,22 @@
+export interface ContextSourceCitation {
+  source_type: 'chunk' | 'memory' | 'explicit';
+  label: string;
+  relative_path?: string | null;
+  heading_breadcrumb?: string | null;
+  score?: number;
+  token_count?: number;
+  preview?: string;
+}
+
+export interface ContextManifestPayload {
+  sources: ContextSourceCitation[];
+  retrieval_mode: string;
+  total_tokens: number;
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
+  onContextManifest?: (manifest: ContextManifestPayload) => void;
   onToken?: (token: string) => void;
   onDone?: (fullText: string) => void;
   onError?: (error: Error) => void;
@@ -12,6 +29,10 @@ export interface RewriteRequestPayload {
   instruction?: string;
   context?: string;
   temperature?: number;
+  project_id?: string;
+  active_doc_path?: string;
+  active_selection_start?: number;
+  active_selection_end?: number;
 }
 
 export interface ChatMessage {
@@ -23,10 +44,20 @@ export interface ChatRequestPayload {
   messages: ChatMessage[];
   context?: string;
   temperature?: number;
+  project_id?: string;
+  active_doc_path?: string;
+  active_selection_start?: number;
+  active_selection_end?: number;
 }
 
 export type SSEEvent =
   | { type: 'start' }
+  | {
+      type: 'context_manifest';
+      sources: ContextSourceCitation[];
+      retrieval_mode: string;
+      total_tokens: number;
+    }
   | { type: 'token'; content: string }
   | { type: 'done' }
   | { type: 'error'; message: string };
@@ -88,6 +119,12 @@ export async function readEventStream(
         const data: SSEEvent = JSON.parse(jsonStr);
         if (data.type === 'start') {
           callbacks.onStart?.();
+        } else if (data.type === 'context_manifest') {
+          callbacks.onContextManifest?.({
+            sources: data.sources || [],
+            retrieval_mode: data.retrieval_mode || 'fts5',
+            total_tokens: data.total_tokens || 0,
+          });
         } else if (data.type === 'token') {
           accumulatedText += data.content;
           callbacks.onToken?.(data.content);

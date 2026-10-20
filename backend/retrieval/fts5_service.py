@@ -1,0 +1,261 @@
+import re
+from dataclasses import dataclass, field
+from typing import List, Optional
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@dataclass
+class RetrievedChunk:
+    chunk_id: int
+    project_id: str
+    document_id: str
+    relative_path: str
+    filename: str
+    chunk_index: int
+    heading_breadcrumb: str
+    content: str
+    start_char_offset: int
+    end_char_offset: int
+    token_count: int
+    bm25_score: float
+    context_citation: str
+
+
+@dataclass
+class RetrievedMemory:
+    id: str
+    category: str
+    subject: str
+    content: str
+    authority: str
+    status: str
+    source_type: str
+
+
+@dataclass
+class SearchResult:
+    query: str
+    total_matches: int
+    chunks: List[RetrievedChunk] = field(default_factory=list)
+    memories: List[RetrievedMemory] = field(default_factory=list)
+
+
+def sanitize_fts5_query(raw_query: str) -> str:
+    """Sanitizes user search query into safe SQLite FTS5 MATCH syntax.
+
+    Removes special operator characters that break FTS5 parsing while
+    supporting quoted phrases and stemming terms.
+    """
+    if not raw_query or not raw_query.strip():
+        return ""
+
+    # Check for user-enclosed exact phrase
+    phrase_match = re.search(r'"([^"]+)"', raw_query)
+    if phrase_match:
+        phrase = phrase_match.group(1).strip()
+        cleaned_phrase = re.sub(r"[^\w\s-]", " ", phrase).strip()
+        if cleaned_phrase:
+            return f'"{cleaned_phrase}"'
+
+    # Extract alphanumeric words
+    tokens = re.findall(r"\b[\w'-]+\b", raw_query)
+    clean_tokens = []
+    stopwords = {"the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with"}
+
+    for t in tokens:
+        cleaned = re.sub(r"[^\w]", "", t).strip()
+        if cleaned and len(cleaned) > 1 and cleaned.lower() not in stopwords:
+            clean_tokens.append(f'"{cleaned}"*')
+
+    if not clean_tokens:
+        # Fallback to single token if all were filtered
+        fallback = [re.sub(r"[^\w]", "", t) for t in tokens if re.sub(r"[^\w]", "", t)]
+        return f'"{fallback[0]}"*' if fallback else ""
+
+    # Combine with OR so any matching character/term contributes to BM25 ranking
+    return " OR ".join(clean_tokens)
+
+
+class FTS5SearchService:
+    """Executes full-text lexical search and ranking via SQLite FTS5 with BM25."""
+
+    async def search_chunks(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        query: str,
+        limit: int = 8,
+        active_doc_path: Optional[str] = None,
+        active_range: Optional[tuple[int, int]] = None,
+    ) -> List[RetrievedChunk]:
+        safe_query = sanitize_fts5_query(query)
+        if not safe_query:
+            return []
+
+        sql = text(
+            """
+            SELECT 
+                c.id,
+                c.project_id,
+                c.document_id,
+                c.chunk_index,
+                c.heading_breadcrumb,
+                c.content,
+                c.start_char_offset,
+                c.end_char_offset,
+                c.token_count,
+                d.relative_path,
+                d.filename,
+                bm25(chunks_fts, 10.0, 1.0) AS rank
+            FROM chunks_fts f
+            JOIN document_chunks c ON f.rowid = c.id
+            JOIN workspace_documents d ON c.document_id = d.id
+            WHERE chunks_fts MATCH :match_query
+              AND c.project_id = :project_id
+            ORDER BY rank
+            LIMIT :limit;
+            """
+        )
+
+        result = await session.execute(
+            sql,
+            {
+                "match_query": safe_query,
+                "project_id": project_id,
+                "limit": limit * 2,  # fetch buffer for deduplication & overlap filtering
+            },
+        )
+        rows = result.fetchall()
+
+        retrieved: List[RetrievedChunk] = []
+        for r in rows:
+            rel_path = r[9]
+            start_char = r[6]
+            end_char = r[7]
+
+            # Overlap suppression: ignore if chunk falls within immediate active editor selection
+            if (
+                active_doc_path
+                and active_range
+                and rel_path == active_doc_path
+            ):
+                sel_start, sel_end = active_range
+                if not (end_char < sel_start or start_char > sel_end):
+                    continue
+
+            breadcrumb = r[4] or "Document"
+            citation = f"[{rel_path} | {breadcrumb}]"
+            retrieved.append(
+                RetrievedChunk(
+                    chunk_id=r[0],
+                    project_id=r[1],
+                    document_id=r[2],
+                    relative_path=rel_path,
+                    filename=r[10],
+                    chunk_index=r[3],
+                    heading_breadcrumb=breadcrumb,
+                    content=r[5],
+                    start_char_offset=start_char,
+                    end_char_offset=end_char,
+                    token_count=r[8],
+                    bm25_score=float(r[11]),
+                    context_citation=citation,
+                )
+            )
+
+        # Merge adjacent chunks from the same document section
+        merged = self._merge_adjacent_chunks(retrieved)
+        return merged[:limit]
+
+    async def search_memories(
+        self, session: AsyncSession, project_id: str, query: str, limit: int = 5
+    ) -> List[RetrievedMemory]:
+        tokens = re.findall(r"\b[\w]+\b", query)
+        if not tokens:
+            return []
+
+        # Find memories where subject or content matches query tokens
+        conditions = []
+        params = {"project_id": project_id, "limit": limit}
+
+        for i, t in enumerate(tokens[:4]):
+            p_name = f"t_{i}"
+            params[p_name] = f"%{t}%"
+            conditions.append(f"(subject LIKE :{p_name} OR content LIKE :{p_name})")
+
+        sql = text(
+            f"""
+            SELECT id, category, subject, content, authority, status, source_type
+            FROM project_memories
+            WHERE project_id = :project_id
+              AND status = 'active'
+              AND ({' OR '.join(conditions)})
+            ORDER BY CASE WHEN authority = 'user_confirmed' THEN 1 ELSE 2 END, updated_at DESC
+            LIMIT :limit;
+            """
+        )
+
+        res = await session.execute(sql, params)
+        rows = res.fetchall()
+
+        return [
+            RetrievedMemory(
+                id=r[0],
+                category=r[1],
+                subject=r[2],
+                content=r[3],
+                authority=r[4],
+                status=r[5],
+                source_type=r[6],
+            )
+            for r in rows
+        ]
+
+    def _merge_adjacent_chunks(self, chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
+        """Merges adjacent chunks from the same document into continuous passages."""
+        if len(chunks) <= 1:
+            return chunks
+
+        merged: List[RetrievedChunk] = []
+        skip_indices = set()
+
+        for i in range(len(chunks)):
+            if i in skip_indices:
+                continue
+
+            current = chunks[i]
+            # Look ahead for adjacent chunk from same document
+            if i + 1 < len(chunks):
+                next_chunk = chunks[i + 1]
+                if (
+                    current.document_id == next_chunk.document_id
+                    and next_chunk.chunk_index == current.chunk_index + 1
+                    and current.heading_breadcrumb == next_chunk.heading_breadcrumb
+                ):
+                    combined_content = f"{current.content}\n\n{next_chunk.content}"
+                    combined = RetrievedChunk(
+                        chunk_id=current.chunk_id,
+                        project_id=current.project_id,
+                        document_id=current.document_id,
+                        relative_path=current.relative_path,
+                        filename=current.filename,
+                        chunk_index=current.chunk_index,
+                        heading_breadcrumb=current.heading_breadcrumb,
+                        content=combined_content,
+                        start_char_offset=current.start_char_offset,
+                        end_char_offset=next_chunk.end_char_offset,
+                        token_count=current.token_count + next_chunk.token_count,
+                        bm25_score=min(current.bm25_score, next_chunk.bm25_score),
+                        context_citation=current.context_citation,
+                    )
+                    merged.append(combined)
+                    skip_indices.add(i + 1)
+                    continue
+
+            merged.append(current)
+
+        return merged
+
+
+fts5_search_service = FTS5SearchService()

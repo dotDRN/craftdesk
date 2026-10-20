@@ -18,9 +18,15 @@ import {
 import { useProposalStore } from '../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
+import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { APPLY_PROPOSAL_COMMAND } from '../editor/plugins/proposalCommands';
-import { aiClient } from '../../api/aiClient';
+import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
 import { WordDiffView } from './WordDiffView';
+import {
+  computeProposalHunks,
+  assembleAcceptedHunks,
+  type ProposalHunk,
+} from '../../core/diff/hunkDiff';
 import type { SelectionSnapshot } from '../../types/selection';
 import {
   EDITING_OPERATIONS,
@@ -71,6 +77,8 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
   const [activeTab, setActiveTab] = useState<'diff' | 'clean'>('diff');
   const [copied, setCopied] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [hunks, setHunks] = useState<ProposalHunk[]>([]);
+  const [ragManifest, setRagManifest] = useState<ContextManifestPayload | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const streamInitiatedForSnapshotRef = useRef<string | null>(null);
 
@@ -80,6 +88,21 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
   const isStale = Boolean(
     activeSnapshot && currentBufferVersion !== activeSnapshot.bufferVersion,
   );
+
+  // Compute multi-paragraph hunks whenever finished proposal arrives
+  useEffect(() => {
+    if (!isGenerating && proposedText && activeSnapshot) {
+      setHunks(computeProposalHunks(activeSnapshot.originalText, proposedText));
+    } else {
+      setHunks([]);
+    }
+  }, [isGenerating, proposedText, activeSnapshot]);
+
+  const toggleHunk = (hunkIndex: number) => {
+    setHunks((prev) =>
+      prev.map((h) => (h.index === hunkIndex ? { ...h, accepted: !h.accepted } : h)),
+    );
+  };
 
   const startGeneration = useCallback(
     (targetOpId?: OperationId) => {
@@ -93,6 +116,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
       setGenerating(true);
       setProposedText('');
       setError(null);
+      setRagManifest(null);
 
       const compiledContext = useContextStore.getState().getCompiledContext();
 
@@ -110,16 +134,26 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         .filter(Boolean)
         .join('\n\n');
 
+      const activeProjectId = workspaceIndexSync.getCurrentProjectId();
+      const activeTabPath = useWorkspaceStore.getState().activeTabPath;
+
       aiClient.streamRewrite(
         {
           selection: activeSnapshot.originalText,
           operation: opId,
           instruction: 'Improve phrasing, prose rhythm, and sensory details.',
           context: fullContext || undefined,
+          ...(activeProjectId ? { project_id: activeProjectId } : {}),
+          ...(activeProjectId && activeTabPath
+            ? { active_doc_path: activeTabPath }
+            : {}),
         },
         {
           onStart: () => {
             setGenerating(true);
+          },
+          onContextManifest: (manifest) => {
+            setRagManifest(manifest);
           },
           onToken: (token) => {
             appendToken(token);
@@ -215,13 +249,16 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
   const handleAccept = useCallback(() => {
     if (!activeSnapshot || isGenerating || !proposedText || isStale) return;
 
+    const finalProposed =
+      hunks.length > 1 ? assembleAcceptedHunks(hunks) : proposedText;
+
     if (onAcceptProposal) {
-      onAcceptProposal(proposedText, activeSnapshot);
+      onAcceptProposal(finalProposed, activeSnapshot);
     }
 
     if (activeEditor) {
       activeEditor.dispatchCommand(APPLY_PROPOSAL_COMMAND, {
-        proposedText,
+        proposedText: finalProposed,
         snapshot: activeSnapshot,
       });
       activeEditor.focus();
@@ -244,6 +281,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
     isGenerating,
     proposedText,
     isStale,
+    hunks,
     onAcceptProposal,
     activeEditor,
     closePanel,
@@ -448,17 +486,81 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
                 </div>
               </div>
             ) : proposedText ? (
-              activeTab === 'diff' ? (
-                <WordDiffView
-                  original={activeSnapshot.originalText}
-                  proposed={proposedText}
-                  className="bg-gray-50/50 p-3 rounded-lg border border-gray-100"
-                />
-              ) : (
-                <div className="font-serif text-sm text-gray-800 leading-relaxed whitespace-pre-wrap bg-gray-50/50 p-3 rounded-lg border border-gray-100">
-                  {proposedText}
-                </div>
-              )
+              <div className="space-y-3">
+                {ragManifest && ragManifest.sources.length > 0 && (
+                  <div
+                    data-testid="proposal-rag-receipt"
+                    className="flex items-center flex-wrap gap-1.5 p-2 rounded-lg bg-purple-50/70 border border-purple-100 text-[11px]"
+                  >
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-purple-700 mr-1">
+                      Context Used ({ragManifest.retrieval_mode}):
+                    </span>
+                    {ragManifest.sources.map((src, idx) => (
+                      <span
+                        key={`${src.label}-${idx}`}
+                        className="inline-flex items-center px-1.5 py-0.5 rounded bg-white text-purple-800 border border-purple-200 text-[10px] font-medium"
+                      >
+                        {src.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {activeTab === 'diff' ? (
+                  hunks.length > 1 ? (
+                    <div
+                      data-testid="multi-hunk-diff-list"
+                      className="space-y-2.5"
+                    >
+                      {hunks.map((hunk) => (
+                        <div
+                          key={hunk.id}
+                          data-testid={`proposal-hunk-${hunk.index}`}
+                          className={`rounded-lg border p-2.5 transition-colors ${
+                            hunk.accepted
+                              ? 'bg-gray-50/50 border-gray-200'
+                              : 'bg-gray-100/60 border-gray-200 opacity-60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-gray-200/70">
+                            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-700 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                data-testid={`hunk-checkbox-${hunk.index}`}
+                                checked={hunk.accepted}
+                                onChange={() => toggleHunk(hunk.index)}
+                                className="rounded border-gray-300 text-purple-600 focus:ring-purple-500 cursor-pointer"
+                              />
+                              <span>Paragraph {hunk.index + 1}</span>
+                            </label>
+                            <span className="text-[10px] font-medium text-gray-500">
+                              {hunk.accepted ? 'Include edit' : 'Keep original'}
+                            </span>
+                          </div>
+                          <WordDiffView
+                            original={hunk.originalText}
+                            proposed={
+                              hunk.accepted
+                                ? hunk.proposedText
+                                : hunk.originalText
+                            }
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <WordDiffView
+                      original={activeSnapshot.originalText}
+                      proposed={proposedText}
+                      className="bg-gray-50/50 p-3 rounded-lg border border-gray-100"
+                    />
+                  )
+                ) : (
+                  <div className="font-serif text-sm text-gray-800 leading-relaxed whitespace-pre-wrap bg-gray-50/50 p-3 rounded-lg border border-gray-100">
+                    {hunks.length > 1 ? assembleAcceptedHunks(hunks) : proposedText}
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="text-center py-6 text-gray-400 text-xs">
                 No proposal text available.

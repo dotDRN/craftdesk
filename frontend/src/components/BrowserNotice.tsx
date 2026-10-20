@@ -1,6 +1,11 @@
 import React from 'react';
+import { isDesktopRuntime } from '../core/filesystem/IFileSystemAdapter';
 
 export const BrowserNotice: React.FC = () => {
+  if (isDesktopRuntime()) {
+    return null;
+  }
+
   if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
     return null;
   }

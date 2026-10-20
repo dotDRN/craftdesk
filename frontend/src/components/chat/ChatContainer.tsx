@@ -18,7 +18,9 @@ import { marked } from 'marked';
 import { useChatStore } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useProviderStore } from '../../store/useProviderStore';
-import { aiClient } from '../../api/aiClient';
+import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
+import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
 import { ChatMessageItem } from './ChatMessageItem';
 
 export const ChatContainer: React.FC = () => {
@@ -51,6 +53,7 @@ export const ChatContainer: React.FC = () => {
 
   const [input, setInput] = useState('');
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
+  const [ragManifest, setRagManifest] = useState<ContextManifestPayload | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -107,15 +110,24 @@ export const ChatContainer: React.FC = () => {
     }));
 
     const context = useContextStore.getState().getCompiledContext();
+    const activeProjectId = workspaceIndexSync.getCurrentProjectId();
+    const activeTabPath = useWorkspaceStore.getState().activeTabPath;
 
     try {
       await aiClient.streamChat(
         {
           messages: chatPayloadMessages,
           context: context || undefined,
+          ...(activeProjectId ? { project_id: activeProjectId } : {}),
+          ...(activeProjectId && activeTabPath
+            ? { active_doc_path: activeTabPath }
+            : {}),
         },
         {
           onStart: () => {},
+          onContextManifest: (manifest) => {
+            setRagManifest(manifest);
+          },
           onToken: (token) => {
             appendStreamToken(token);
           },
@@ -485,6 +497,27 @@ export const ChatContainer: React.FC = () => {
       {/* Full-Featured Composer Footer */}
       <div className="p-3.5 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] shrink-0">
         <div className="max-w-3xl w-full mx-auto space-y-2">
+          {/* RAG Context Receipt Bar */}
+          {ragManifest && ragManifest.sources.length > 0 && (
+            <div
+              data-testid="rag-context-receipt"
+              className="flex items-center flex-wrap gap-1.5 px-1 text-[11px]"
+            >
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-primary)] mr-1">
+                Context Used ({ragManifest.retrieval_mode}):
+              </span>
+              {ragManifest.sources.map((src, idx) => (
+                <span
+                  key={`${src.label}-${idx}`}
+                  title={src.preview || src.label}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-subtle)] text-[var(--accent-text)] border border-[var(--accent-primary)]/20 text-[10px] font-medium"
+                >
+                  {src.label}
+                </span>
+              ))}
+            </div>
+          )}
+
           {/* Context Attachment Badges Bar */}
           {attachedFiles.length > 0 && (
             <div

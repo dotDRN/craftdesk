@@ -1,6 +1,7 @@
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
+from config.credential_vault import encrypt_api_key
 from database.database import AIProvider
 
 
@@ -43,7 +44,7 @@ class ProviderRepository:
             provider_type=provider_type,
             default_model=default_model,
             base_url=base_url,
-            api_key=api_key,
+            api_key=encrypt_api_key(api_key),
             is_active=is_active,
         )
         self.session.add(provider)

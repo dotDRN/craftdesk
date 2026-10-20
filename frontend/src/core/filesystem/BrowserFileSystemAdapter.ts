@@ -1,28 +1,20 @@
 import { FileConflictError } from './FileConflictError';
+import type {
+    FileContent,
+    IFileSystemAdapter,
+    ReadFileOptions,
+    ReadFileResult,
+    WriteFileOptions,
+    WriteFileResult,
+} from './IFileSystemAdapter';
 
-export type FileContent = string | ArrayBuffer | Uint8Array | Blob;
-
-export interface ReadFileOptions {
-    binary?: boolean;
-}
-
-export interface ReadFileResult {
-    content: string;
-    binaryContent?: ArrayBuffer;
-    isBinary: boolean;
-    lastModified: number;
-}
-
-export interface WriteFileOptions {
-    expectedLastModified?: number;
-    force?: boolean;
-    allowEmptyBinary?: boolean;
-}
-
-export interface WriteFileResult {
-    success: boolean;
-    newLastModified: number;
-}
+export type {
+    FileContent,
+    ReadFileOptions,
+    ReadFileResult,
+    WriteFileOptions,
+    WriteFileResult,
+};
 
 const BINARY_EXTENSIONS = new Set(['.docx', '.pdf', '.epub', '.odt', '.doc']);
 
@@ -34,15 +26,24 @@ export function isBinaryFileName(filename: string): boolean {
     return BINARY_EXTENSIONS.has(ext);
 }
 
-function getBinaryByteLength(content: FileContent): number | null {
+export function getBinaryByteLength(content: FileContent): number | null {
     if (content instanceof ArrayBuffer) return content.byteLength;
     if (content instanceof Uint8Array) return content.byteLength;
     if (content instanceof Blob) return content.size;
     return null;
 }
 
-export class BrowserFileSystemAdapter {
+export class BrowserFileSystemAdapter implements IFileSystemAdapter {
+    readonly kind = 'browser' as const;
     private writeLocks: Map<string, Promise<unknown>> = new Map();
+
+    async getLastModified(handle: any): Promise<number> {
+        if (!handle || typeof handle.getFile !== 'function') {
+            throw new Error('Invalid file handle provided to getLastModified');
+        }
+        const file = await handle.getFile();
+        return file.lastModified || Date.now();
+    }
 
     /**
      * Reads a file handle and returns its content (UTF-8 text or raw ArrayBuffer for binary files)

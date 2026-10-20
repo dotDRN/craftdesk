@@ -1,4 +1,5 @@
 from typing import List, Optional, Dict, Any
+from config.credential_vault import decrypt_api_key
 from repositories.provider_repository import ProviderRepository
 from schemas.provider import ProviderCreate
 from database.database import AIProvider
@@ -47,7 +48,7 @@ class ProviderService:
         elif provider_config.provider_type == "openai_compatible":
             instance = OpenAICompatibleProvider(
                 base_url=provider_config.base_url or "",
-                api_key=provider_config.api_key or "",
+                api_key=decrypt_api_key(provider_config.api_key) or "",
                 model=provider_config.default_model or "",
             )
             health = await instance.check_health()

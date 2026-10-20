@@ -1,13 +1,27 @@
+import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
+
 export interface FileSystemCapabilities {
     directoryPicker: boolean;
     filePicker: boolean;
     saveFilePicker: boolean;
     isSecureContext: boolean;
     supported: boolean;
+    isDesktop?: boolean;
     reason?: string;
 }
 
 export const getFileSystemCapabilities = (): FileSystemCapabilities => {
+    if (isDesktopRuntime()) {
+        return {
+            directoryPicker: true,
+            filePicker: true,
+            saveFilePicker: true,
+            isSecureContext: true,
+            supported: true,
+            isDesktop: true,
+        };
+    }
+
     const isSecureContext = window.isSecureContext === true;
     const directoryPicker = 'showDirectoryPicker' in window;
     const filePicker = 'showOpenFilePicker' in window;
@@ -28,6 +42,7 @@ export const getFileSystemCapabilities = (): FileSystemCapabilities => {
         saveFilePicker,
         isSecureContext,
         supported,
+        isDesktop: false,
         reason
     };
 };

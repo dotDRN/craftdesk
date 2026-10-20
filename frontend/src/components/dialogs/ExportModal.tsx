@@ -3,6 +3,8 @@ import { Download, FileText, Printer, X } from 'lucide-react';
 import { formatRegistry } from '../../features/formats/FormatRegistry';
 import type { CanonicalDocument } from '../../features/formats/CanonicalDocument';
 import { browserFileSystemAdapter } from '../../core/filesystem/BrowserFileSystemAdapter';
+import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
+import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
 
 export interface ExportModalProps {
     isOpen: boolean;
@@ -153,7 +155,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         try {
             const suggestedName = `${baseName}${selectedOption.extension}`;
 
-            if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+            if (isDesktopRuntime()) {
+                const extWithoutDot = selectedOption.extension.replace(/^\./, '');
+                const savePath = await nativeFileSystemAdapter.pickSaveFile(suggestedName, [
+                    {
+                        name: selectedOption.name,
+                        extensions: [extWithoutDot],
+                    },
+                ]);
+                if (!savePath) {
+                    setIsExporting(false);
+                    return;
+                }
+                const exportedData = await adapter.export(canonicalContent);
+                await nativeFileSystemAdapter.writeFile(
+                    savePath,
+                    exportedData,
+                    { force: true },
+                    suggestedName
+                );
+            } else if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
                 // Request file handle first while transient user activation is active
                 // @ts-expect-error File System Access API
                 const handle = await window.showSaveFilePicker({

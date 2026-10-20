@@ -20,12 +20,12 @@ Unlike conventional AI tools that silently alter text or operate inside propriet
 
 | Component | Technology | Description |
 | :--- | :--- | :--- |
+| **Desktop Wrapper** | Tauri v2 (Rust) | Lightweight native desktop shell with direct OS file dialogs and filesystem integration. |
 | **Frontend** | React 19, TypeScript, Vite | Modern single-page application built for speed and responsiveness. |
 | **Editor** | Meta's Lexical (`@lexical/react`) | Extensible rich-text framework with clean Markdown import/export roundtripping. |
 | **State & Styling** | Zustand, Tailwind CSS v4, Lucide Icons | Reactive state stores with atomic utility styling. |
-| **Storage & API** | File System Access API, IndexedDB | Direct local file handle management and crash-resilient draft recovery. |
-| **Backend** | Python (>=3.14), FastAPI, Uvicorn | Asynchronous, lightweight API server managing AI providers and prompts. |
-| **Database** | SQLite + SQLAlchemy (`aiosqlite`) | Local metadata storage for application preferences and provider configs. |
+| **Storage & Retrieval**| SQLite WAL, FTS5 BM25, Vector Embeddings | Local-first relational indexing, hybrid lexical/semantic search (RRF), and canon memory. |
+| **Backend** | Python (>=3.14), FastAPI, Uvicorn | Asynchronous, lightweight API server managing AI providers, RAG assembler, and prompts. |
 | **AI Gateway** | Ollama, HTTPX, Pydantic | Local streaming LLM inference, structured prompt assembly, and error resilience. |
 | **Testing** | Vitest (Frontend), Pytest (Backend) | Comprehensive unit and integration test coverage. |
 
@@ -73,90 +73,88 @@ writing-ai/
 
 Before running the application, ensure the following are installed:
 
-1. **Python**: Version `3.14` or newer (or version compatible with project dependencies). Recommended: [`uv`](https://docs.astral.sh/uv/) for fast Python packaging.
+1. **Python**: Version `3.14` or newer (or version compatible with project dependencies). Recommended: [`uv`](https://docs.astral.sh/uv/) or standard `venv`.
 2. **Node.js**: Version `18.x` or `20.x+` with `npm`.
-3. **Ollama**: Download and install [Ollama](https://ollama.com). Ensure the Ollama daemon is running locally (`http://localhost:11434`).
-4. **Browser**: A Chromium-based browser (Google Chrome, Microsoft Edge, Brave, Opera) is recommended for full support of the [File System Access API](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API).
+3. **Rust & Cargo**: Required for running and building the native desktop app via Tauri (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` or install via [rustup.rs](https://rustup.rs) on Windows).
+4. **Ollama**: Download and install [Ollama](https://ollama.com). Ensure the daemon is active locally (`http://localhost:11434`).
+5. **Browser (Optional Fallback)**: A Chromium-based browser (Chrome, Edge, Brave) if you choose to run in Web Browser mode rather than the native desktop shell.
 
 ---
 
 ## How to Run the App
 
-### 1. Launch Ollama & Pull a Model
+### 1. Launch Ollama & Pull Models
 
-Make sure Ollama is active and pull your desired writing model:
+Make sure Ollama is active and pull the recommended generation model and semantic embedding model:
 
 ```bash
-# Pull your preferred model (e.g., qwen2.5 or qwen3)
+# Writing & chat model (e.g., qwen2.5 or qwen3)
 ollama pull qwen3:8b
-# or
-ollama pull qwen2.5:7b
+
+# Local semantic embeddings for Hybrid RAG search (274 MB)
+ollama pull nomic-embed-text
 ```
 
 ---
 
-### 2. Quick Start (Development Scripts)
+### 2. Option A: Native Desktop App (Recommended)
 
-Convenient one-step development scripts are provided in the `scripts/` folder to launch both backend and frontend simultaneously:
+Local AI Writing Studio runs as a native desktop application powered by **Tauri v2** with direct OS file dialogs and local filesystem access (no browser URL bar or sandbox prompts).
 
-#### On Windows (PowerShell):
+#### One-Click Launch (Windows):
+Double-click `run-desktop.bat` in File Explorer, or run in PowerShell:
 ```powershell
-.\scripts\dev.ps1
+.\run-desktop.ps1
 ```
+*This launches the Python FastAPI backend in the background and opens the native **Writing Studio** desktop window.*
 
-#### On Linux / macOS (Bash):
-```bash
-chmod +x ./scripts/dev.sh
-./scripts/dev.sh
-```
+#### Manual Two-Terminal Launch:
+If you prefer running services in separate terminal windows:
 
-These scripts start:
-* **Backend API**: `http://localhost:8000`
-* **Frontend Web App**: `http://localhost:5173`
-
----
-
-### 3. Manual Step-by-Step Setup
-
-If you prefer running each service independently:
-
-#### A. Backend Setup
-
-```bash
+**Terminal 1 — Backend API:**
+```powershell
 cd backend
-
-# 1. (Optional) Create environment file if custom settings are needed
-cp .env.example .env    # On Windows: copy .env.example .env
-
-# 2. Install dependencies using uv (recommended):
-uv sync
-
-# Or using standard pip in a virtual environment:
-# python -m venv .venv
-# source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e .
-
-# 3. Start the FastAPI development server:
 uv run uvicorn app.main:app --reload --port 8000
+# or with standard venv:
+# .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --app-dir backend --reload
 ```
 
-The backend API will be available at `http://localhost:8000` (interactive API documentation at `http://localhost:8000/docs`).
+**Terminal 2 — Native Tauri Window:**
+```powershell
+cd frontend
+npm run tauri dev
+```
 
-#### B. Frontend Setup
-
-In a separate terminal window:
-
+#### Packaging a Standalone Desktop Binary / Installer (`.exe` / `.msi`):
+To compile an optimized production desktop release for your device:
 ```bash
 cd frontend
-
-# 1. Install dependencies:
-npm install
-
-# 2. Start the Vite development server:
-npm run dev
+npm run tauri build
 ```
+The compiled output will be generated in:
+* **Standalone Executable:** `frontend/src-tauri/target/release/writing_studio.exe`
+* **Windows Installer:** `frontend/src-tauri/target/release/bundle/msi/`
 
-Open your browser and navigate to `http://localhost:5173`.
+---
+
+### 3. Option B: Web Browser Mode (Alternative)
+
+If you prefer to run the application in a web browser tab:
+
+#### Development Scripts:
+- **Windows (PowerShell):** `.\scripts\dev.ps1`
+- **Linux / macOS (Bash):** `./scripts/dev.sh`
+
+#### Manual Steps:
+1. Start backend:
+   ```bash
+   cd backend && uv run uvicorn app.main:app --reload --port 8000
+   ```
+2. Start frontend:
+   ```bash
+   cd frontend && npm run dev
+   ```
+3. Open `http://localhost:5173` in a Chromium-based browser. Interactive API documentation is available at `http://localhost:8000/docs`.
 
 ---
 

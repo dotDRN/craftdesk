@@ -1,4 +1,5 @@
 from typing import AsyncGenerator, Dict, Any, Optional
+from config.credential_vault import decrypt_api_key
 from repositories.provider_repository import ProviderRepository
 from ai.provider import BaseAIProvider
 from ai.ollama import OllamaProvider
@@ -26,7 +27,7 @@ class AIService:
         elif provider_config.provider_type == "openai_compatible":
             return OpenAICompatibleProvider(
                 base_url=provider_config.base_url or "",
-                api_key=provider_config.api_key or "",
+                api_key=decrypt_api_key(provider_config.api_key) or "",
                 model=provider_config.default_model,
             )
         else:

@@ -17,7 +17,11 @@ import {
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
 import { useUIStore } from '../stores/useUIStore';
-import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
+import {
+    getFileSystemAdapter,
+    hasReadableFileTarget,
+    resolveFileTarget,
+} from '../core/filesystem/fileSystemProvider';
 
 export const Sidebar = () => {
     const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
@@ -156,8 +160,9 @@ export const Sidebar = () => {
                 let content = '';
                 if (openTab?.cleanSnapshot) {
                     content = openTab.cleanSnapshot;
-                } else if (file.handle) {
-                    const result = await browserFileSystemAdapter.readFile(file.handle);
+                } else if (hasReadableFileTarget(file)) {
+                    const fsAdapter = getFileSystemAdapter(file);
+                    const result = await fsAdapter.readFile(resolveFileTarget(file));
                     content = result.content;
                 }
                 contextStore.attachFile(file.path, file.name, content);

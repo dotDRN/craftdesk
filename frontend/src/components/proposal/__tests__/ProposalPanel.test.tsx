@@ -302,4 +302,51 @@ describe('ProposalPanel Component', () => {
     expect(container.textContent).toContain('Ollama stream timed out');
     expect(container.textContent).toContain('Partial rewritten paragraph...');
   });
+
+  it('supports multi-hunk paragraph review with individual hunk checkboxes on Accept', () => {
+    const multiParaSnapshot: SelectionSnapshot = {
+      ...mockSnapshot,
+      originalText: 'Para 1 old.\n\nPara 2 old.\n\nPara 3 old.',
+    };
+    const onAccept = vi.fn();
+
+    act(() => {
+      useProposalStore.getState().setSnapshot(multiParaSnapshot);
+      useProposalStore
+        .getState()
+        .setProposedText('Para 1 new.\n\nPara 2 new.\n\nPara 3 new.');
+      useProposalStore.getState().setGenerating(false);
+    });
+
+    act(() => {
+      root.render(<ProposalPanel onAcceptProposal={onAccept} />);
+    });
+
+    const hunkList = container.querySelector('[data-testid="multi-hunk-diff-list"]');
+    expect(hunkList).not.toBeNull();
+
+    // Uncheck Paragraph 2 (index 1)
+    const checkbox1 = container.querySelector(
+      '[data-testid="hunk-checkbox-1"]',
+    ) as HTMLInputElement;
+    expect(checkbox1).not.toBeNull();
+    expect(checkbox1.checked).toBe(true);
+
+    act(() => {
+      checkbox1.click();
+    });
+
+    const acceptBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Accept'),
+    );
+    act(() => {
+      acceptBtn?.click();
+    });
+
+    // Paragraph 1 and 3 should be new; Paragraph 2 should remain old
+    expect(onAccept).toHaveBeenCalledWith(
+      'Para 1 new.\n\nPara 2 old.\n\nPara 3 new.',
+      multiParaSnapshot,
+    );
+  });
 });

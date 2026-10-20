@@ -4,14 +4,28 @@ import { formatRegistry } from '../features/formats/FormatRegistry';
 import { createEmptyDocument, type CanonicalDocument } from '../features/formats/CanonicalDocument';
 import { draftManager, type DraftRecord } from '../core/recovery/DraftManager';
 import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
+import { nativeFileSystemAdapter } from '../core/filesystem/NativeFileSystemAdapter';
+import {
+    getFileSystemAdapter,
+    hasReadableFileTarget,
+    resolveFileTarget,
+} from '../core/filesystem/fileSystemProvider';
+import {
+    getParentPath,
+    isDesktopRuntime,
+    joinPath,
+    type FileEntryNode,
+} from '../core/filesystem/IFileSystemAdapter';
+import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
 import { create } from 'zustand';
 
 export interface WorkspaceFile {
     id?: string;
-    parentHandle: any;
+    parentHandle?: any;
     path: string; // e.g. "Chapter 1.md"
+    absolutePath?: string; // e.g. "D:/MyNovel/Chapter 1.md"
     name: string;
-    handle: any; // FileSystemFileHandle
+    handle?: any; // FileSystemFileHandle (browser) or native path string (desktop)
     canonicalContent?: CanonicalDocument;
     isDirty: boolean;
     cleanSnapshot?: string | null;
@@ -22,10 +36,11 @@ export interface WorkspaceFile {
 }
 
 export interface WorkspaceFolder {
-    parentHandle: any | null;
+    parentHandle?: any | null;
     path: string;
+    absolutePath?: string;
     name: string;
-    handle: any; // FileSystemDirectoryHandle
+    handle?: any; // FileSystemDirectoryHandle (browser) or native path string (desktop)
     children: (WorkspaceFile | WorkspaceFolder)[];
 }
 
@@ -48,6 +63,7 @@ export interface FileConflictState {
 }
 
 interface WorkspaceStore {
+    rootPath?: string | null;
     rootHandle: any | null;
     rootFolder: WorkspaceFolder | null;
     openTabs: WorkspaceFile[];
@@ -59,6 +75,7 @@ interface WorkspaceStore {
 
     initWorkspace: () => Promise<void>;
     openWorkspace: () => Promise<void>;
+    openWorkspaceByPath?: (dirPath: string) => Promise<void>;
     requestPermission: () => Promise<void>;
     refreshWorkspace: () => Promise<void>;
     openTab: (file: WorkspaceFile) => Promise<void>;
@@ -121,7 +138,41 @@ const buildTree = async (dirHandle: any, parentPath = '', parentHandle: any | nu
     };
 };
 
+const convertEntryNodeToWorkspaceFolder = (
+    node: FileEntryNode,
+    parentAbsPath: string | null = null
+): WorkspaceFolder => {
+    const children: (WorkspaceFile | WorkspaceFolder)[] = (node.children ?? []).map((child) => {
+        if (child.isDirectory) {
+            return convertEntryNodeToWorkspaceFolder(child, node.absolutePath);
+        }
+        return {
+            path: child.path,
+            absolutePath: child.absolutePath,
+            name: child.name,
+            handle: child.absolutePath,
+            parentHandle: node.absolutePath,
+            isDirty: false,
+        };
+    });
+
+    return {
+        path: node.path,
+        absolutePath: node.absolutePath,
+        name: node.name,
+        handle: node.absolutePath,
+        parentHandle: parentAbsPath,
+        children,
+    };
+};
+
+const buildNativeTree = async (rootPath: string): Promise<WorkspaceFolder> => {
+    const entryTree = await nativeFileSystemAdapter.readDirectoryTree(rootPath);
+    return convertEntryNodeToWorkspaceFolder(entryTree, null);
+};
+
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
+    rootPath: null,
     rootHandle: null,
     rootFolder: null,
     openTabs: [],
@@ -134,6 +185,27 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     initWorkspace: async () => {
         set({ loading: true, error: null });
         try {
+            if (isDesktopRuntime()) {
+                const savedPath =
+                    (typeof window !== 'undefined' ? window.localStorage.getItem('workspace-root-path') : null) ||
+                    ((await idbGet('workspace-root-path')) as string | undefined);
+                if (savedPath && (await nativeFileSystemAdapter.exists(savedPath))) {
+                    const rootFolder = await buildNativeTree(savedPath);
+                    if (import.meta.env.MODE !== 'test') {
+                        workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, savedPath).catch(() => {});
+                    }
+                    set({
+                        rootPath: savedPath,
+                        rootHandle: savedPath,
+                        rootFolder,
+                        loading: false,
+                    });
+                } else {
+                    set({ loading: false });
+                }
+                return;
+            }
+
             const handle = await idbGet('workspace-root');
             if (handle) {
                 // @ts-ignore
@@ -152,6 +224,33 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
     },
 
+    openWorkspaceByPath: async (dirPath: string) => {
+        set({ loading: true, error: null });
+        try {
+            const rootFolder = await buildNativeTree(dirPath);
+            if (import.meta.env.MODE !== 'test') {
+                workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, dirPath).catch(() => {});
+            }
+            if (typeof window !== 'undefined') {
+                window.localStorage.setItem('workspace-root-path', dirPath);
+            }
+            await idbSet('workspace-root-path', dirPath);
+
+            set({
+                rootPath: dirPath,
+                rootHandle: dirPath,
+                rootFolder,
+                loading: false,
+                openTabs: [],
+                activeTabPath: null,
+                pendingDraftRecovery: null,
+                pendingConflict: null,
+            });
+        } catch (err: any) {
+            set({ error: err.message, loading: false });
+        }
+    },
+
     openWorkspace: async () => {
         set({ loading: true, error: null });
         
@@ -162,13 +261,27 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
 
         try {
+            if (isDesktopRuntime()) {
+                const selectedDir = await nativeFileSystemAdapter.pickDirectory();
+                if (!selectedDir) {
+                    set({ loading: false });
+                    return;
+                }
+                await get().openWorkspaceByPath?.(selectedDir);
+                return;
+            }
+
             // @ts-ignore
             const dirHandle = await window.showDirectoryPicker();
             
             await idbSet('workspace-root', dirHandle);
             const rootFolder = await buildTree(dirHandle);
+            if (import.meta.env.MODE !== 'test') {
+                workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, null).catch(() => {});
+            }
 
             set({
+                rootPath: null,
                 rootHandle: dirHandle,
                 rootFolder,
                 loading: false,
@@ -189,7 +302,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     requestPermission: async () => {
-        const { rootHandle } = get();
+        const { rootHandle, rootPath } = get();
+        if (rootPath || typeof rootHandle === 'string') {
+            const targetPath = rootPath || rootHandle;
+            try {
+                const rootFolder = await buildNativeTree(targetPath);
+                set({ rootFolder, error: null });
+            } catch (err: any) {
+                set({ error: err.message });
+            }
+            return;
+        }
         if (!rootHandle) return;
         try {
             // @ts-ignore
@@ -204,7 +327,16 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
     
     refreshWorkspace: async () => {
-        const { rootHandle } = get();
+        const { rootHandle, rootPath } = get();
+        if (rootPath || typeof rootHandle === 'string') {
+            try {
+                const rootFolder = await buildNativeTree(rootPath || rootHandle);
+                set({ rootFolder });
+            } catch (err) {
+                console.error("Failed to refresh native workspace", err);
+            }
+            return;
+        }
         if (!rootHandle) return;
         try {
             const rootFolder = await buildTree(rootHandle);
@@ -228,16 +360,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         let diskContent = '';
         let diskBinaryContent: ArrayBuffer | undefined;
         let diskTimestamp = Date.now();
-        if (file.handle && typeof file.handle.getFile === 'function') {
+        if (hasReadableFileTarget(file)) {
             try {
-                const readResult = await browserFileSystemAdapter.readFile(file.handle, {
+                const fsAdapter = getFileSystemAdapter(file);
+                const readResult = await fsAdapter.readFile(resolveFileTarget(file), {
                     binary: isBinaryFormat,
                 });
                 diskContent = readResult.content;
                 diskBinaryContent = readResult.binaryContent;
                 diskTimestamp = readResult.lastModified;
             } catch (err) {
-                console.warn('Failed to read file from disk handle', err);
+                console.warn('Failed to read file from disk target', err);
             }
         }
 
@@ -446,7 +579,16 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         if (!pendingConflict) return;
 
         const { file, currentContent, currentBinaryContent, currentCanonicalContent } = pendingConflict;
-        if (!file.parentHandle) throw new Error("Cannot save copy without parent handle.");
+        const nativeParentDir =
+            typeof file.parentHandle === 'string'
+                ? file.parentHandle
+                : file.absolutePath
+                  ? getParentPath(file.absolutePath)
+                  : null;
+
+        if (!file.parentHandle && !nativeParentDir) {
+            throw new Error("Cannot save copy without parent handle.");
+        }
 
         const dotIndex = file.name.lastIndexOf('.');
         const baseName = dotIndex !== -1 ? file.name.substring(0, dotIndex) : file.name;
@@ -460,13 +602,28 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             payloadToWrite = await adapter.export(canonicalToUse);
         }
 
-        const newFileHandle = await file.parentHandle.getFileHandle(copyName, { create: true });
-        const writeResult = await browserFileSystemAdapter.writeFile(
-            newFileHandle,
-            payloadToWrite,
-            { force: true },
-            copyName
-        );
+        let newFileHandle: any;
+        let newAbsolutePath: string | undefined;
+        let writeResult: { success: boolean; newLastModified: number };
+
+        if (nativeParentDir && (!file.parentHandle || typeof file.parentHandle.getFileHandle !== 'function')) {
+            newAbsolutePath = joinPath(nativeParentDir, copyName);
+            newFileHandle = newAbsolutePath;
+            writeResult = await nativeFileSystemAdapter.writeFile(
+                newAbsolutePath,
+                payloadToWrite,
+                { force: true },
+                copyName
+            );
+        } else {
+            newFileHandle = await file.parentHandle.getFileHandle(copyName, { create: true });
+            writeResult = await browserFileSystemAdapter.writeFile(
+                newFileHandle,
+                payloadToWrite,
+                { force: true },
+                copyName
+            );
+        }
 
         await draftManager.clearDraft(file.path);
         await get().refreshWorkspace();
@@ -484,9 +641,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             const newTab: WorkspaceFile = {
                 id: crypto.randomUUID(),
                 path: newPath,
+                absolutePath: newAbsolutePath,
                 name: copyName,
                 handle: newFileHandle,
-                parentHandle: file.parentHandle,
+                parentHandle: file.parentHandle ?? nativeParentDir,
                 canonicalContent,
                 isDirty: false,
                 cleanSnapshot: currentContent,
@@ -509,7 +667,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const adapter = formatRegistry.getAdapterForExtension(file.name);
         const isBinaryFormat = Boolean(adapter?.isBinary);
 
-        const readResult = await browserFileSystemAdapter.readFile(file.handle, {
+        const fsAdapter = getFileSystemAdapter(file);
+        const readResult = await fsAdapter.readFile(resolveFileTarget(file), {
             binary: isBinaryFormat,
         });
 
@@ -558,8 +717,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             payloadToWrite = await adapter.export(canonicalToUse);
         }
 
-        const writeResult = await browserFileSystemAdapter.writeFile(
-            file.handle,
+        const fsAdapter = getFileSystemAdapter(file);
+        const writeResult = await fsAdapter.writeFile(
+            resolveFileTarget(file),
             payloadToWrite,
             { force: true },
             file.path
@@ -643,6 +803,35 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
 
     createFile: async (parentFolder, name) => {
         try {
+            const adapter = formatRegistry.getAdapterForExtension(name);
+            const nativeDirPath =
+                parentFolder.absolutePath ||
+                (typeof parentFolder.handle === 'string' ? parentFolder.handle : null);
+
+            if (nativeDirPath && (!parentFolder.handle || typeof parentFolder.handle.getFileHandle !== 'function')) {
+                const initialPayload = adapter?.isBinary
+                    ? await adapter.export(createEmptyDocument())
+                    : '';
+                const newAbsPath = await nativeFileSystemAdapter.createFile(
+                    nativeDirPath,
+                    name,
+                    initialPayload
+                );
+                await get().refreshWorkspace();
+
+                const isRoot = !parentFolder.parentHandle || parentFolder.path === '';
+                const newPath = (!isRoot && parentFolder.path) ? `${parentFolder.path}/${name}` : name;
+                await get().openTab({
+                    path: newPath,
+                    absolutePath: newAbsPath,
+                    name,
+                    handle: newAbsPath,
+                    parentHandle: nativeDirPath,
+                    isDirty: false,
+                });
+                return;
+            }
+
             try {
                 await parentFolder.handle.getFileHandle(name);
                 throw new Error("A file with this name already exists.");
@@ -651,7 +840,6 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             }
             
             const newHandle = await parentFolder.handle.getFileHandle(name, { create: true });
-            const adapter = formatRegistry.getAdapterForExtension(name);
             if (adapter?.isBinary && newHandle && typeof newHandle.createWritable === 'function') {
                 const initialPayload = await adapter.export(createEmptyDocument());
                 await browserFileSystemAdapter.writeFile(newHandle, initialPayload, { force: true }, name);
@@ -674,6 +862,16 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
 
     createFolder: async (parentFolder, name) => {
         try {
+            const nativeDirPath =
+                parentFolder.absolutePath ||
+                (typeof parentFolder.handle === 'string' ? parentFolder.handle : null);
+
+            if (nativeDirPath && (!parentFolder.handle || typeof parentFolder.handle.getDirectoryHandle !== 'function')) {
+                await nativeFileSystemAdapter.createDirectory(nativeDirPath, name);
+                await get().refreshWorkspace();
+                return;
+            }
+
             try {
                 await parentFolder.handle.getDirectoryHandle(name);
                 throw new Error("A folder with this name already exists.");
@@ -688,8 +886,56 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     renameFile: async (file, newName) => {
-        if (!file.parentHandle) throw new Error("Cannot rename root folder or unparented file.");
+        const nativeParentDir =
+            typeof file.parentHandle === 'string'
+                ? file.parentHandle
+                : file.absolutePath
+                  ? getParentPath(file.absolutePath)
+                  : null;
+
+        if (!file.parentHandle && !nativeParentDir) {
+            throw new Error("Cannot rename root folder or unparented file.");
+        }
+
         try {
+            const parts = file.path.split('/');
+            parts.pop();
+            parts.push(newName);
+            const newPath = parts.join('/');
+
+            if (nativeParentDir && (!file.parentHandle || typeof file.parentHandle.getFileHandle !== 'function')) {
+                const oldAbsPath = file.absolutePath || joinPath(nativeParentDir, file.name);
+                const newAbsPath = joinPath(nativeParentDir, newName);
+                await nativeFileSystemAdapter.renameEntry(oldAbsPath, newAbsPath, false);
+
+                const oldDraft = await draftManager.getDraft(file.path);
+                if (oldDraft) {
+                    await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+                        canonicalContent: oldDraft.canonicalContent,
+                        isBinary: oldDraft.isBinary,
+                    });
+                    await draftManager.clearDraft(file.path);
+                }
+
+                set(state => ({
+                    openTabs: state.openTabs.map(t =>
+                        t.path === file.path
+                            ? {
+                                  ...t,
+                                  name: newName,
+                                  path: newPath,
+                                  absolutePath: newAbsPath,
+                                  handle: newAbsPath,
+                              }
+                            : t
+                    ),
+                    activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath,
+                }));
+
+                await get().refreshWorkspace();
+                return;
+            }
+
             try {
                 await file.parentHandle.getFileHandle(newName);
                 throw new Error("A file with this name already exists.");
@@ -706,11 +952,6 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             await writable.close();
             
             await file.parentHandle.removeEntry(file.name);
-            
-            const parts = file.path.split('/');
-            parts.pop();
-            parts.push(newName);
-            const newPath = parts.join('/');
             
             const oldDraft = await draftManager.getDraft(file.path);
             if (oldDraft) {
@@ -737,8 +978,59 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     renameFolder: async (folder, newName) => {
-        if (!folder.parentHandle) throw new Error("Cannot rename workspace root.");
+        const nativeParentDir =
+            typeof folder.parentHandle === 'string'
+                ? folder.parentHandle
+                : folder.absolutePath && folder.path !== ''
+                  ? getParentPath(folder.absolutePath)
+                  : null;
+
+        if (!folder.parentHandle && !nativeParentDir) {
+            throw new Error("Cannot rename workspace root.");
+        }
+
         try {
+            if (nativeParentDir && (!folder.parentHandle || typeof folder.parentHandle.getDirectoryHandle !== 'function')) {
+                const oldAbsPath = folder.absolutePath || joinPath(nativeParentDir, folder.name);
+                const newAbsPath = joinPath(nativeParentDir, newName);
+                await nativeFileSystemAdapter.renameEntry(oldAbsPath, newAbsPath, true);
+
+                const oldPrefix = folder.path + '/';
+                const parts = folder.path.split('/');
+                parts.pop();
+                parts.push(newName);
+                const newFolderPath = parts.join('/');
+
+                set(state => {
+                    let newActivePath = state.activeTabPath;
+                    const newTabs = state.openTabs.map(t => {
+                        if (t.path.startsWith(oldPrefix)) {
+                            const restOfPath = t.path.substring(oldPrefix.length);
+                            const newPath = newFolderPath + '/' + restOfPath;
+                            const updatedAbsPath = joinPath(newAbsPath, restOfPath);
+                            if (state.activeTabPath === t.path) {
+                                newActivePath = newPath;
+                            }
+                            return {
+                                ...t,
+                                path: newPath,
+                                absolutePath: updatedAbsPath,
+                                handle: updatedAbsPath,
+                                parentHandle: getParentPath(updatedAbsPath),
+                            };
+                        }
+                        return t;
+                    });
+                    return {
+                        openTabs: newTabs,
+                        activeTabPath: newActivePath,
+                    };
+                });
+
+                await get().refreshWorkspace();
+                return;
+            }
+
             try {
                 await folder.parentHandle.getDirectoryHandle(newName);
                 throw new Error("A folder with this name already exists.");
@@ -812,8 +1104,22 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     deleteFile: async (file) => {
-        if (!file.parentHandle) throw new Error("Cannot delete without parent handle.");
+        const nativeAbsPath =
+            file.absolutePath || (typeof file.handle === 'string' ? file.handle : null);
+
+        if (!file.parentHandle && !nativeAbsPath) {
+            throw new Error("Cannot delete without parent handle.");
+        }
+
         try {
+            if (nativeAbsPath && (!file.parentHandle || typeof file.parentHandle.removeEntry !== 'function')) {
+                await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, false);
+                await draftManager.clearDraft(file.path);
+                get().closeTab(file.path);
+                await get().refreshWorkspace();
+                return;
+            }
+
             await file.parentHandle.removeEntry(file.name);
             await draftManager.clearDraft(file.path);
             get().closeTab(file.path);
@@ -824,9 +1130,19 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     deleteFolder: async (folder) => {
-        if (!folder.parentHandle) throw new Error("Cannot delete workspace root.");
+        const nativeAbsPath =
+            folder.absolutePath || (typeof folder.handle === 'string' ? folder.handle : null);
+
+        if (!folder.parentHandle && (!nativeAbsPath || folder.path === '')) {
+            throw new Error("Cannot delete workspace root.");
+        }
+
         try {
-            await folder.parentHandle.removeEntry(folder.name, { recursive: true });
+            if (nativeAbsPath && (!folder.parentHandle || typeof folder.parentHandle.removeEntry !== 'function')) {
+                await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, true);
+            } else {
+                await folder.parentHandle.removeEntry(folder.name, { recursive: true });
+            }
             
             const oldPrefix = folder.path + '/';
             set(state => {
@@ -838,7 +1154,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 return { openTabs: newTabs, activeTabPath: newActivePath };
             });
             
-            get().refreshWorkspace();
+            await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to delete folder: " + e.message);
         }
