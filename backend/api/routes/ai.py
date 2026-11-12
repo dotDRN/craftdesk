@@ -6,12 +6,57 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.dependencies import get_ai_service, get_db
 from services.ai_service import AIService
 from services.context_assembler import context_assembler
-from api.schemas.ai import RewriteRequest, ChatRequest
+from services.conversation_service import conversation_service
+from services.orchestrator_service import orchestrator_service
+from services.web_search_service import web_search_service
+from api.schemas.ai import RewriteRequest, ChatRequest, InteractRequest
 from ai.options import AIRequestOptions
 from ai.operations import get_operation
 
 ai_router = APIRouter(prefix="/api/ai", tags=["ai"])
 router = ai_router
+
+
+@ai_router.get("/capabilities")
+async def list_capabilities_endpoint():
+    """Returns all registered universal AI capabilities."""
+    return {"capabilities": orchestrator_service.registry.list_capabilities()}
+
+
+@ai_router.post("/interact")
+async def interact_endpoint(
+    req: InteractRequest,
+    ai_service: AIService = Depends(get_ai_service),
+    db: AsyncSession = Depends(get_db),
+):
+    """Universal AI Orchestrator endpoint supporting all intents, 5-tier memory, web research, and proposals."""
+    plan = orchestrator_service.classify(req)
+    if plan.capability_id != "remember":
+        try:
+            await ai_service.get_active_provider()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    async def event_generator():
+        try:
+            async for sse_chunk in orchestrator_service.stream_interaction(
+                session=db,
+                req=req,
+                ai_service=ai_service,
+            ):
+                yield sse_chunk
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @ai_router.post("/rewrite")
@@ -56,8 +101,11 @@ async def rewrite_endpoint(
             active_doc_path=req.active_doc_path,
             active_range=active_range,
             embed_fn=embed_fn,
+            conversation_id=req.conversation_id,
         )
         effective_context = assembled.formatted_context
+
+    max_ctx_chars = 48000 if assembled is not None else 12000
 
     try:
         if op_def.id == "rewrite":
@@ -71,12 +119,14 @@ async def rewrite_endpoint(
                 selection=req.selection,
                 instruction=instruction,
                 context=effective_context,
+                max_context_chars=max_ctx_chars,
             )
         else:
             prompt = ai_service.prompt_builder.build_prompt(
                 op_def.template_name,
                 selection=req.selection,
                 context=effective_context,
+                max_context_chars=max_ctx_chars,
             )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Prompt build error: {exc}")
@@ -85,12 +135,42 @@ async def rewrite_endpoint(
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
         if assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
+        collected_tokens: list[str] = []
         try:
             async for token in provider.generate_stream(
                 prompt,
                 options=AIRequestOptions(temperature=temperature, think=False),
             ):
+                collected_tokens.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+
+            if req.conversation_id or req.project_id:
+                conv = await conversation_service.get_or_create_conversation(
+                    db,
+                    conversation_id=req.conversation_id,
+                    project_id=req.project_id,
+                    title=f"Edit ({op_def.id})",
+                )
+                await conversation_service.append_message(
+                    db,
+                    conversation_id=conv.id,
+                    project_id=req.project_id,
+                    role="user",
+                    content=f"[{op_def.id}] {req.instruction or ''}: {req.selection[:200]}",
+                    task_type="edit",
+                    active_document_path=req.active_doc_path,
+                )
+                await conversation_service.append_message(
+                    db,
+                    conversation_id=conv.id,
+                    project_id=req.project_id,
+                    role="assistant",
+                    content="".join(collected_tokens),
+                    task_type="edit",
+                    active_document_path=req.active_doc_path,
+                )
+                await db.commit()
+
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
@@ -120,6 +200,14 @@ async def chat_endpoint(
 
     assembled = None
     effective_context = req.context
+    user_msgs = [m.content for m in req.messages if m.role == "user"]
+    rag_query = user_msgs[-1] if user_msgs else req.messages[-1].content
+
+    web_results = None
+    if req.allow_web_search:
+        distilled_q = web_search_service.distill_query(rag_query)
+        web_results = await web_search_service.search(distilled_q, max_results=4)
+
     if req.project_id and req.project_id.strip():
         embed_fn = getattr(provider, "embed", None)
         active_range = (
@@ -128,8 +216,6 @@ async def chat_endpoint(
             and req.active_selection_end is not None
             else None
         )
-        user_msgs = [m.content for m in req.messages if m.role == "user"]
-        rag_query = user_msgs[-1] if user_msgs else req.messages[-1].content
         assembled = await context_assembler.assemble(
             session=db,
             query=rag_query,
@@ -138,14 +224,25 @@ async def chat_endpoint(
             active_doc_path=req.active_doc_path,
             active_range=active_range,
             embed_fn=embed_fn,
+            active_document_excerpt=req.active_document_excerpt,
+            conversation_id=req.conversation_id,
+            web_results=web_results,
         )
         effective_context = assembled.formatted_context or None
 
     system_parts = []
     if effective_context:
-        bounded_context = ai_service.prompt_builder.truncate_context(effective_context)
+        max_ctx_chars = 48000 if assembled is not None else 12000
+        bounded_context = ai_service.prompt_builder.truncate_context(
+            effective_context, max_chars=max_ctx_chars
+        )
         if bounded_context:
             system_parts.append(f"Context:\n{bounded_context}")
+    elif req.active_document_excerpt and req.active_document_excerpt.strip():
+        doc_label = req.active_doc_path or "Active Document"
+        system_parts.append(
+            f"Active Document ({doc_label}):\n{req.active_document_excerpt.strip()[:6000]}"
+        )
 
     for m in req.messages:
         if m.role == "system":
@@ -170,13 +267,56 @@ async def chat_endpoint(
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
         if assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
+        collected_tokens: list[str] = []
         try:
-            async for token in provider.generate_stream(
-                prompt,
-                system_prompt=system_prompt,
-                options=AIRequestOptions(temperature=temperature, think=False),
-            ):
+            if hasattr(provider, "chat_stream"):
+                chat_messages = []
+                if system_prompt:
+                    chat_messages.append({"role": "system", "content": system_prompt})
+                for m in non_system_messages:
+                    chat_messages.append({"role": m.role, "content": m.content})
+                stream_iter = provider.chat_stream(
+                    chat_messages,
+                    options=AIRequestOptions(temperature=temperature, think=False),
+                )
+            else:
+                stream_iter = provider.generate_stream(
+                    prompt,
+                    system_prompt=system_prompt,
+                    options=AIRequestOptions(temperature=temperature, think=False),
+                )
+
+            async for token in stream_iter:
+                collected_tokens.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+
+            if (req.conversation_id or req.project_id) and user_msgs:
+                conv = await conversation_service.get_or_create_conversation(
+                    db,
+                    conversation_id=req.conversation_id,
+                    project_id=req.project_id,
+                    title=user_msgs[-1][:60],
+                )
+                await conversation_service.append_message(
+                    db,
+                    conversation_id=conv.id,
+                    project_id=req.project_id,
+                    role="user",
+                    content=user_msgs[-1],
+                    task_type="answer",
+                    active_document_path=req.active_doc_path,
+                )
+                await conversation_service.append_message(
+                    db,
+                    conversation_id=conv.id,
+                    project_id=req.project_id,
+                    role="assistant",
+                    content="".join(collected_tokens),
+                    task_type="answer",
+                    active_document_path=req.active_doc_path,
+                )
+                await db.commit()
+
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"

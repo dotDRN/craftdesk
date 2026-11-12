@@ -14,6 +14,55 @@ export interface SelectionSnapshot {
   anchorOffset?: number;
   focusKey?: string;
   focusOffset?: number;
+  documentPath?: string;
+}
+
+/**
+ * Computes exact document character offsets for a Lexical range selection by walking text nodes
+ * in document order, avoiding indexOf() collisions on repeated words/phrases.
+ * Falls back to fullText.indexOf(selectedText) if text node traversal is unavailable (e.g. unit test mocks).
+ */
+export function computeSelectionCharOffsets(
+  root: any,
+  selection: any,
+  fullText: string,
+  selectedText: string,
+): { startOffset: number; endOffset: number } {
+  try {
+    if (root && typeof root.getAllTextNodes === 'function' && selection?.anchor && selection?.focus) {
+      const textNodes = root.getAllTextNodes();
+      if (Array.isArray(textNodes) && textNodes.length > 0) {
+        let cumulative = 0;
+        let anchorAbs: number | null = null;
+        let focusAbs: number | null = null;
+
+        for (const iNode of textNodes) {
+          const key = typeof iNode.getKey === 'function' ? iNode.getKey() : '';
+          const text = typeof iNode.getTextContent === 'function' ? iNode.getTextContent() : '';
+          if (key === selection.anchor.key) {
+            anchorAbs = cumulative + Math.min(selection.anchor.offset ?? 0, text.length);
+          }
+          if (key === selection.focus.key) {
+            focusAbs = cumulative + Math.min(selection.focus.offset ?? 0, text.length);
+          }
+          cumulative += text.length;
+        }
+
+        if (anchorAbs !== null && focusAbs !== null) {
+          const start = Math.min(anchorAbs, focusAbs);
+          const end = Math.max(anchorAbs, focusAbs, start + selectedText.length);
+          return { startOffset: start, endOffset: end };
+        }
+      }
+    }
+  } catch {
+    // Fallback to indexOf below
+  }
+
+  const idx = selectedText ? fullText.indexOf(selectedText) : -1;
+  const startOffset = idx !== -1 ? idx : (selection?.anchor?.offset ?? 0);
+  const endOffset = idx !== -1 ? idx + selectedText.length : (selection?.focus?.offset ?? startOffset + selectedText.length);
+  return { startOffset, endOffset };
 }
 
 /**
@@ -49,6 +98,7 @@ export function extractSurroundingContext(
 export function captureEditorSnapshot(
   editor: any,
   bufferVersion = 1,
+  documentPath?: string,
 ): SelectionSnapshot {
   const snapshotId =
     typeof crypto !== 'undefined' && crypto.randomUUID
@@ -66,6 +116,7 @@ export function captureEditorSnapshot(
       contextAfter: '',
       bufferVersion,
       timestamp: Date.now(),
+      documentPath,
     };
   }
 
@@ -77,19 +128,24 @@ export function captureEditorSnapshot(
         const selectedText = selection.getTextContent();
         const nodes = selection.getNodes();
         const nodeKeys = nodes.map((n) => n.getKey());
-        const fullText = $getRoot().getTextContent();
-        const idx = selectedText ? fullText.indexOf(selectedText) : -1;
-        const { contextBefore, contextAfter } =
-          idx !== -1
-            ? extractSurroundingContext(fullText, idx, idx + selectedText.length)
-            : { contextBefore: '', contextAfter: '' };
+        const root = $getRoot();
+        const fullText = root.getTextContent();
+        const { startOffset, endOffset } = computeSelectionCharOffsets(
+          root,
+          selection,
+          fullText,
+          selectedText,
+        );
+        const { contextBefore, contextAfter } = selectedText
+          ? extractSurroundingContext(fullText, startOffset, endOffset)
+          : extractSurroundingContext(fullText, startOffset, startOffset);
 
         snapshot = {
           id: snapshotId,
           originalText: selectedText,
           nodeKeys,
-          startOffset: selection.anchor.offset,
-          endOffset: selection.focus.offset,
+          startOffset,
+          endOffset,
           contextBefore,
           contextAfter,
           bufferVersion,
@@ -98,6 +154,7 @@ export function captureEditorSnapshot(
           anchorOffset: selection.anchor.offset,
           focusKey: selection.focus.key,
           focusOffset: selection.focus.offset,
+          documentPath,
         };
       } else {
         snapshot = {
@@ -110,6 +167,7 @@ export function captureEditorSnapshot(
           contextAfter: '',
           bufferVersion,
           timestamp: Date.now(),
+          documentPath,
         };
       }
     });
@@ -128,6 +186,7 @@ export function captureEditorSnapshot(
       contextAfter: '',
       bufferVersion,
       timestamp: Date.now(),
+      documentPath,
     }
   );
 }

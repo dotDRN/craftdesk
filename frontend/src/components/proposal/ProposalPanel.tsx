@@ -75,6 +75,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
   } = useProposalStore();
 
   const [activeTab, setActiveTab] = useState<'diff' | 'clean'>('diff');
+  const [customInstruction, setCustomInstruction] = useState('');
   const [copied, setCopied] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hunks, setHunks] = useState<ProposalHunk[]>([]);
@@ -105,10 +106,13 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
   };
 
   const startGeneration = useCallback(
-    (targetOpId?: OperationId) => {
+    (targetOpId?: OperationId, instructionOverride?: string) => {
       if (!activeSnapshot) return;
 
       const opId = targetOpId || activeOperationId || 'rewrite';
+      const effectiveInstruction =
+        (instructionOverride !== undefined ? instructionOverride : customInstruction).trim() ||
+        'Improve phrasing, prose rhythm, and sensory details.';
 
       abortControllerRef.current?.abort();
       abortControllerRef.current = new AbortController();
@@ -141,7 +145,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         {
           selection: activeSnapshot.originalText,
           operation: opId,
-          instruction: 'Improve phrasing, prose rhythm, and sensory details.',
+          instruction: effectiveInstruction,
           context: fullContext || undefined,
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
           ...(activeProjectId && activeTabPath
@@ -173,7 +177,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         abortControllerRef.current.signal,
       );
     },
-    [activeSnapshot, activeOperationId, setGenerating, setProposedText, setError, appendToken],
+    [activeSnapshot, activeOperationId, customInstruction, setGenerating, setProposedText, setError, appendToken],
   );
 
   // Trigger stream when a new snapshot arrives and panel opens
@@ -385,6 +389,35 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
               title="Close (Escape)"
             >
               <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Custom Instruction Bar */}
+          <div className="flex items-center gap-1.5 px-4 py-2 bg-gray-50/80 border-b border-gray-200">
+            <input
+              type="text"
+              data-testid="proposal-custom-instruction-input"
+              aria-label="Custom editing instruction"
+              value={customInstruction}
+              disabled={isGenerating}
+              onChange={(e) => setCustomInstruction(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  startGeneration(activeOperationId, customInstruction);
+                }
+              }}
+              placeholder="Optional custom direction (e.g., 'Make tone more urgent')..."
+              className="flex-1 min-w-0 text-xs bg-white border border-gray-200 rounded px-2.5 py-1 text-gray-800 placeholder:text-gray-400 focus:outline-none focus:ring-1 focus:ring-purple-500 disabled:opacity-50"
+            />
+            <button
+              type="button"
+              data-testid="proposal-custom-instruction-submit"
+              disabled={isGenerating || !customInstruction.trim()}
+              onClick={() => startGeneration(activeOperationId, customInstruction)}
+              className="px-2.5 py-1 text-[11px] font-medium text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition-colors disabled:opacity-40 cursor-pointer"
+            >
+              Refine
             </button>
           </div>
 

@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from models.document import DocumentChunk, WorkspaceDocument
-from models.memory import ProjectMemory
+from models.memory import ProjectContextPin, ProjectMemory
 from models.project import Project
 from retrieval.chunker import StructuralChunker, compute_sha256
 from retrieval.fts5_service import fts5_search_service, SearchResult
@@ -252,6 +252,8 @@ class ProjectService:
         content: str,
         authority: str = "user_confirmed",
         source_type: str = "manual",
+        source_id: Optional[str] = None,
+        source_quote: Optional[str] = None,
     ) -> ProjectMemory:
         now_ms = int(time.time() * 1000)
         res = await session.execute(
@@ -263,14 +265,20 @@ class ProjectService:
             )
         )
         existing = res.scalars().first()
+        supersedes_id: Optional[str] = None
         if existing:
-            existing.content = content
-            existing.authority = authority
-            existing.source_type = source_type
+            if existing.content.strip() == content.strip():
+                existing.authority = authority
+                existing.source_type = source_type
+                existing.updated_at = now_ms
+                await session.commit()
+                await session.refresh(existing)
+                return existing
+            # Mark previous canon rule as superseded and preserve lineage
+            existing.status = "superseded"
             existing.updated_at = now_ms
-            await session.commit()
-            await session.refresh(existing)
-            return existing
+            supersedes_id = existing.id
+            await session.flush()
 
         mem = ProjectMemory(
             id=str(uuid.uuid4()),
@@ -281,6 +289,9 @@ class ProjectService:
             authority=authority,
             status="active",
             source_type=source_type,
+            source_id=source_id,
+            source_quote=source_quote,
+            supersedes_id=supersedes_id,
             created_at=now_ms,
             updated_at=now_ms,
         )
@@ -288,6 +299,22 @@ class ProjectService:
         await session.commit()
         await session.refresh(mem)
         return mem
+
+    async def delete_memory(
+        self, session: AsyncSession, project_id: str, memory_id: str
+    ) -> bool:
+        res = await session.execute(
+            select(ProjectMemory).where(
+                ProjectMemory.project_id == project_id,
+                ProjectMemory.id == memory_id,
+            )
+        )
+        mem = res.scalars().first()
+        if not mem:
+            return False
+        await session.delete(mem)
+        await session.commit()
+        return True
 
     async def list_memories(
         self, session: AsyncSession, project_id: str
@@ -301,6 +328,67 @@ class ProjectService:
             .order_by(ProjectMemory.updated_at.desc())
         )
         return list(res.scalars().all())
+
+    async def upsert_pin(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        relative_path: str,
+        is_external: bool = False,
+        external_content: Optional[str] = None,
+    ) -> ProjectContextPin:
+        res = await session.execute(
+            select(ProjectContextPin).where(
+                ProjectContextPin.project_id == project_id,
+                ProjectContextPin.relative_path == relative_path,
+            )
+        )
+        existing = res.scalars().first()
+        if existing:
+            existing.is_external = is_external
+            existing.external_content = external_content
+            await session.commit()
+            await session.refresh(existing)
+            return existing
+
+        pin = ProjectContextPin(
+            id=str(uuid.uuid4()),
+            project_id=project_id,
+            relative_path=relative_path,
+            is_external=is_external,
+            external_content=external_content,
+            created_at=int(time.time() * 1000),
+        )
+        session.add(pin)
+        await session.commit()
+        await session.refresh(pin)
+        return pin
+
+    async def list_pins(
+        self, session: AsyncSession, project_id: str
+    ) -> List[ProjectContextPin]:
+        res = await session.execute(
+            select(ProjectContextPin)
+            .where(ProjectContextPin.project_id == project_id)
+            .order_by(ProjectContextPin.created_at.asc())
+        )
+        return list(res.scalars().all())
+
+    async def delete_pin(
+        self, session: AsyncSession, project_id: str, relative_path: str
+    ) -> bool:
+        res = await session.execute(
+            select(ProjectContextPin).where(
+                ProjectContextPin.project_id == project_id,
+                ProjectContextPin.relative_path == relative_path,
+            )
+        )
+        pin = res.scalars().first()
+        if not pin:
+            return False
+        await session.delete(pin)
+        await session.commit()
+        return True
 
     async def retrieve_context(
         self,

@@ -18,6 +18,7 @@ import {
 } from '../core/filesystem/fileSystemProvider';
 import { FileConflictError } from '../core/filesystem/FileConflictError';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
+import { BottomAIBar } from './editor/BottomAIBar';
 
 export const EditorWorkspace = () => {
     const { 
@@ -79,6 +80,9 @@ export const EditorWorkspace = () => {
                     )}
                 </div>
             )}
+
+            {/* Universal AI Interaction Bar (Google Docs / Gemini style) */}
+            <BottomAIBar />
         </div>
     );
 };

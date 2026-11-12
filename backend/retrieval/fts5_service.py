@@ -34,11 +34,24 @@ class RetrievedMemory:
 
 
 @dataclass
+class RetrievedChatMessage:
+    id: str
+    conversation_id: str
+    role: str
+    content: str
+    task_type: str
+    authority_tier: str
+    created_at: int
+    bm25_score: float = 0.0
+
+
+@dataclass
 class SearchResult:
     query: str
     total_matches: int
     chunks: List[RetrievedChunk] = field(default_factory=list)
     memories: List[RetrievedMemory] = field(default_factory=list)
+    messages: List[RetrievedChatMessage] = field(default_factory=list)
 
 
 def sanitize_fts5_query(raw_query: str) -> str:
@@ -50,13 +63,15 @@ def sanitize_fts5_query(raw_query: str) -> str:
     if not raw_query or not raw_query.strip():
         return ""
 
-    # Check for user-enclosed exact phrase
+    # Check for user-enclosed exact phrase (short search phrase, not dialogue sentence)
     phrase_match = re.search(r'"([^"]+)"', raw_query)
     if phrase_match:
-        phrase = phrase_match.group(1).strip()
-        cleaned_phrase = re.sub(r"[^\w\s-]", " ", phrase).strip()
-        if cleaned_phrase:
-            return f'"{cleaned_phrase}"'
+        raw_inner = phrase_match.group(1).strip()
+        # Dialogue quotes typically end with comma/period/exclamation inside the quote or exceed 5 words
+        if raw_inner and raw_inner[-1] not in ",.!?" and len(raw_inner.split()) <= 5:
+            cleaned_phrase = re.sub(r"[^\w\s-]", " ", raw_inner).strip()
+            if cleaned_phrase:
+                return f'"{cleaned_phrase}"'
 
     # Extract alphanumeric words
     tokens = re.findall(r"\b[\w'-]+\b", raw_query)
@@ -208,6 +223,102 @@ class FTS5SearchService:
                 authority=r[4],
                 status=r[5],
                 source_type=r[6],
+            )
+            for r in rows
+        ]
+
+    async def get_confirmed_canon(
+        self, session: AsyncSession, project_id: str, limit: int = 12
+    ) -> List[RetrievedMemory]:
+        """Retrieves active user-confirmed project canon rules regardless of keyword match."""
+        sql = text(
+            """
+            SELECT id, category, subject, content, authority, status, source_type
+            FROM project_memories
+            WHERE project_id = :project_id
+              AND status = 'active'
+              AND authority = 'user_confirmed'
+            ORDER BY updated_at DESC
+            LIMIT :limit;
+            """
+        )
+        res = await session.execute(sql, {"project_id": project_id, "limit": limit})
+        rows = res.fetchall()
+        return [
+            RetrievedMemory(
+                id=r[0],
+                category=r[1],
+                subject=r[2],
+                content=r[3],
+                authority=r[4],
+                status=r[5],
+                source_type=r[6],
+            )
+            for r in rows
+        ]
+
+    async def search_messages(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        query: str,
+        exclude_conversation_id: Optional[str] = None,
+        limit: int = 4,
+    ) -> List[RetrievedChatMessage]:
+        """Searches past project messages via SQLite FTS5 messages_fts."""
+        safe_query = sanitize_fts5_query(query)
+        if not safe_query:
+            return []
+
+        exclude_clause = (
+            "AND m.conversation_id != :exclude_conv_id"
+            if exclude_conversation_id
+            else ""
+        )
+        sql = text(
+            f"""
+            SELECT
+                m.id,
+                m.conversation_id,
+                m.role,
+                m.content,
+                m.task_type,
+                m.authority_tier,
+                m.created_at,
+                bm25(messages_fts) AS rank
+            FROM messages_fts f
+            JOIN messages m ON f.rowid = m.rowid
+            WHERE messages_fts MATCH :match_query
+              AND m.project_id = :project_id
+              {exclude_clause}
+            ORDER BY rank
+            LIMIT :limit;
+            """
+        )
+        params = {
+            "match_query": safe_query,
+            "project_id": project_id,
+            "limit": limit,
+        }
+        if exclude_conversation_id:
+            params["exclude_conv_id"] = exclude_conversation_id
+
+        try:
+            res = await session.execute(sql, params)
+            rows = res.fetchall()
+        except Exception:
+            return []
+
+        return [
+            RetrievedChatMessage(
+                id=r[0],
+                conversation_id=r[1],
+                role=r[2],
+                content=r[3],
+                task_type=r[4],
+                authority_tier=r[5],
+                created_at=r[6],
+                bm25_score=float(r[7]),
             )
             for r in rows
         ]

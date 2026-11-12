@@ -51,12 +51,156 @@ class OllamaProvider(BaseAIProvider):
                 ollama_opts["top_p"] = options.top_p
             if options.max_tokens is not None:
                 ollama_opts["num_predict"] = options.max_tokens
+            if options.num_ctx is not None:
+                ollama_opts["num_ctx"] = options.num_ctx
             if options.stop_sequences:
                 ollama_opts["stop"] = options.stop_sequences
             if ollama_opts:
                 payload["options"] = ollama_opts
 
         return payload
+
+    def _build_chat_payload(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+        stream: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": stream,
+        }
+        if options:
+            if options.think is not None:
+                payload["think"] = options.think
+            ollama_opts: Dict[str, Any] = {}
+            if options.temperature is not None:
+                ollama_opts["temperature"] = options.temperature
+            if options.top_p is not None:
+                ollama_opts["top_p"] = options.top_p
+            if options.max_tokens is not None:
+                ollama_opts["num_predict"] = options.max_tokens
+            if options.num_ctx is not None:
+                ollama_opts["num_ctx"] = options.num_ctx
+            if options.stop_sequences:
+                ollama_opts["stop"] = options.stop_sequences
+            if ollama_opts:
+                payload["options"] = ollama_opts
+        return payload
+
+    async def chat(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> str:
+        payload = self._build_chat_payload(messages, options=options, stream=False)
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                )
+                response.raise_for_status()
+                try:
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise AIProviderError("Malformed response from Ollama /api/chat: expected JSON object")
+                    if data.get("error"):
+                        raise AIProviderError(f"Ollama error: {data['error']}")
+                    msg = data.get("message")
+                    if isinstance(msg, dict):
+                        return str(msg.get("content", ""))
+                    return str(data.get("response", ""))
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                    raise AIProviderError(f"Malformed response from Ollama /api/chat: {exc}") from exc
+        except httpx.ConnectError as exc:
+            raise AIProviderConnectionError(
+                f"Failed to connect to Ollama at {self.base_url}: {exc}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise AIProviderTimeoutError(
+                f"Ollama chat request timed out: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"Ollama HTTP error: {exc}") from exc
+
+    async def chat_stream(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[str, None]:
+        payload = self._build_chat_payload(messages, options=options, stream=True)
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/api/chat",
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict) and err_data.get("error"):
+                                    detail = str(err_data["error"])
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            if detail:
+                                raise AIProviderError(
+                                    f"Ollama error (HTTP {response.status_code}): {detail}"
+                                )
+                        response.raise_for_status()
+                        try:
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                try:
+                                    data = json.loads(line)
+                                    if isinstance(data, dict) and data.get("error"):
+                                        raise AIProviderError(
+                                            f"Ollama stream error: {data['error']}"
+                                        )
+                                    msg = data.get("message")
+                                    chunk = ""
+                                    if isinstance(msg, dict):
+                                        chunk = msg.get("content", "")
+                                    elif "response" in data:
+                                        chunk = data.get("response", "")
+                                    if chunk:
+                                        yield chunk
+                                    if data.get("done", False):
+                                        break
+                                except json.JSONDecodeError:
+                                    continue
+                        finally:
+                            await response.aclose()
+                except httpx.ConnectError as exc:
+                    raise AIProviderConnectionError(
+                        f"Failed to connect to Ollama at {self.base_url}: {exc}"
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise AIProviderTimeoutError(
+                        f"Ollama chat stream timed out: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise AIProviderError(
+                        f"Ollama HTTP error during chat streaming: {exc}"
+                    ) from exc
+        except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
+            raise
+        except Exception as exc:
+            raise AIProviderError(f"Unexpected error in Ollama chat stream: {exc}") from exc
 
     async def generate(
         self,

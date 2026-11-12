@@ -171,6 +171,21 @@ const buildNativeTree = async (rootPath: string): Promise<WorkspaceFolder> => {
     return convertEntryNodeToWorkspaceFolder(entryTree, null);
 };
 
+const triggerBackgroundWorkspaceSync = (rootFolder: WorkspaceFolder, workspacePath: string | null) => {
+    if (import.meta.env.MODE === 'test') return;
+    workspaceIndexSync
+        .resolveProject(rootFolder.name, rootFolder.name, workspacePath)
+        .then((proj) => {
+            return workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, async (file: WorkspaceFile) => {
+                if (!hasReadableFileTarget(file)) return null;
+                const fsAdapter = getFileSystemAdapter(file);
+                const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: false });
+                return { content: res.content, lastModified: res.lastModified };
+            });
+        })
+        .catch(() => {});
+};
+
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     rootPath: null,
     rootHandle: null,
@@ -191,9 +206,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     ((await idbGet('workspace-root-path')) as string | undefined);
                 if (savedPath && (await nativeFileSystemAdapter.exists(savedPath))) {
                     const rootFolder = await buildNativeTree(savedPath);
-                    if (import.meta.env.MODE !== 'test') {
-                        workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, savedPath).catch(() => {});
-                    }
+                    triggerBackgroundWorkspaceSync(rootFolder, savedPath);
                     set({
                         rootPath: savedPath,
                         rootHandle: savedPath,
@@ -212,6 +225,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 const permission = await handle.queryPermission({ mode: 'readwrite' });
                 if (permission === 'granted') {
                     const rootFolder = await buildTree(handle);
+                    triggerBackgroundWorkspaceSync(rootFolder, null);
                     set({ rootHandle: handle, rootFolder, loading: false });
                 } else {
                     set({ rootHandle: handle, loading: false, error: 'Permission required to restore workspace.' });
@@ -228,9 +242,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         set({ loading: true, error: null });
         try {
             const rootFolder = await buildNativeTree(dirPath);
-            if (import.meta.env.MODE !== 'test') {
-                workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, dirPath).catch(() => {});
-            }
+            triggerBackgroundWorkspaceSync(rootFolder, dirPath);
             if (typeof window !== 'undefined') {
                 window.localStorage.setItem('workspace-root-path', dirPath);
             }
@@ -276,9 +288,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             
             await idbSet('workspace-root', dirHandle);
             const rootFolder = await buildTree(dirHandle);
-            if (import.meta.env.MODE !== 'test') {
-                workspaceIndexSync.resolveProject(rootFolder.name, rootFolder.name, null).catch(() => {});
-            }
+            triggerBackgroundWorkspaceSync(rootFolder, null);
 
             set({
                 rootPath: null,

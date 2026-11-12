@@ -5,6 +5,7 @@ import type { OperationId } from '../core/operations/OperationRegistry';
 
 export interface ProposalState {
   activeSnapshot: SelectionSnapshot | null;
+  liveSelection: SelectionSnapshot | null;
   activeOperationId: OperationId;
   isGenerating: boolean;
   proposedText: string;
@@ -14,6 +15,7 @@ export interface ProposalState {
   activeEditor: LexicalEditor | null;
 
   setSnapshot: (snapshot: SelectionSnapshot | null, operationId?: OperationId) => void;
+  setLiveSelection: (snapshot: SelectionSnapshot | null) => void;
   setOperationId: (operationId: OperationId) => void;
   clearSnapshot: () => void;
   setGenerating: (isGenerating: boolean) => void;
@@ -31,6 +33,7 @@ export interface ProposalState {
 
 export const useProposalStore = create<ProposalState>((set) => ({
   activeSnapshot: null,
+  liveSelection: null,
   activeOperationId: 'rewrite',
   isGenerating: false,
   proposedText: '',
@@ -38,6 +41,11 @@ export const useProposalStore = create<ProposalState>((set) => ({
   isPanelOpen: false,
   currentBufferVersion: 1,
   activeEditor: null,
+
+  setLiveSelection: (liveSelection) =>
+    set({
+      liveSelection: liveSelection ? { ...liveSelection } : null,
+    }),
 
   mountProposal: (snapshot: SelectionSnapshot, proposedText: string) =>
     set({

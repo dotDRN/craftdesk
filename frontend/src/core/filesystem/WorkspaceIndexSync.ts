@@ -205,6 +205,111 @@ export class WorkspaceIndexSync {
             memories: RetrievedMemoryPayload[];
         };
     }
+
+    async deleteMemory(projectId: string, memoryId: string): Promise<boolean> {
+        try {
+            await apiClient.delete(`/projects/${projectId}/memories/${encodeURIComponent(memoryId)}`);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async upsertPin(
+        projectId: string,
+        relativePath: string,
+        isExternal = false,
+        externalContent?: string
+    ): Promise<{ id: string; relative_path: string }> {
+        return (await apiClient.post(`/projects/${projectId}/pins`, {
+            relative_path: relativePath,
+            is_external: isExternal,
+            external_content: externalContent,
+        })) as { id: string; relative_path: string };
+    }
+
+    async listPins(projectId: string): Promise<{
+        pins: Array<{
+            id: string;
+            relative_path: string;
+            is_external: boolean;
+            external_content?: string | null;
+        }>;
+    }> {
+        return (await apiClient.get(`/projects/${projectId}/pins`)) as {
+            pins: Array<{
+                id: string;
+                relative_path: string;
+                is_external: boolean;
+                external_content?: string | null;
+            }>;
+        };
+    }
+
+    async deletePin(projectId: string, relativePath: string): Promise<boolean> {
+        try {
+            await apiClient.delete(
+                `/projects/${projectId}/pins?relative_path=${encodeURIComponent(relativePath)}`
+            );
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async syncWorkspaceTree(
+        projectId: string,
+        rootFolder: { children?: any[] } | null,
+        readFileFn: (file: any) => Promise<{ content: string; lastModified: number } | null>
+    ): Promise<void> {
+        if (!projectId || !rootFolder || !Array.isArray(rootFolder.children)) return;
+
+        const textFiles: any[] = [];
+        const walk = (nodes: any[]) => {
+            for (const node of nodes) {
+                if (node && Array.isArray(node.children)) {
+                    walk(node.children);
+                } else if (node && typeof node.name === 'string') {
+                    const lower = node.name.toLowerCase();
+                    if (lower.endsWith('.md') || lower.endsWith('.txt') || lower.endsWith('.markdown')) {
+                        textFiles.push(node);
+                    }
+                }
+            }
+        };
+        walk(rootFolder.children);
+        if (textFiles.length === 0) return;
+
+        try {
+            const manifestEntries: FileManifestEntry[] = textFiles.map((f) => ({
+                relative_path: f.path,
+                last_modified_ms: f.loadedLastModified || 0,
+            }));
+
+            const checkRes = await this.checkManifest(projectId, manifestEntries, false);
+            const staleSet = new Set(checkRes.stale_or_missing_paths || []);
+            const filesToSync = textFiles.filter((f) => staleSet.has(f.path));
+
+            for (const file of filesToSync) {
+                try {
+                    const readRes = await readFileFn(file);
+                    if (readRes && readRes.content && readRes.content.trim().length > 0) {
+                        await this.syncDocument(
+                            projectId,
+                            file.path,
+                            file.name,
+                            readRes.content,
+                            readRes.lastModified
+                        );
+                    }
+                } catch {
+                    // Continue syncing remaining files on individual read failure
+                }
+            }
+        } catch {
+            // Ignore background manifest errors
+        }
+    }
 }
 
 export const workspaceIndexSync = new WorkspaceIndexSync();

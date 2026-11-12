@@ -1,5 +1,5 @@
 export interface ContextSourceCitation {
-  source_type: 'chunk' | 'memory' | 'explicit';
+  source_type: 'chunk' | 'memory' | 'explicit' | 'conversation' | 'web' | 'pin';
   label: string;
   relative_path?: string | null;
   heading_breadcrumb?: string | null;
@@ -14,11 +14,49 @@ export interface ContextManifestPayload {
   total_tokens: number;
 }
 
+export interface WebSourceItem {
+  title: string;
+  url: string;
+  snippet: string;
+  source?: string;
+}
+
+export interface ProposalEventPayload {
+  operation_type: 'replace_selection' | 'insert_at_cursor';
+  original_text: string;
+  proposed_text: string;
+  rationale?: string;
+  document_path?: string | null;
+}
+
+export interface IntentEventPayload {
+  capability: string;
+  emits_proposal: boolean;
+  proposal_operation?: string | null;
+  needs_web_search?: boolean;
+  tools_used?: string[];
+}
+
+export interface SavedMemoryPayload {
+  id: string;
+  project_id: string;
+  category: string;
+  subject: string;
+  content: string;
+  authority: string;
+  status: string;
+  supersedes_id?: string | null;
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
+  onIntent?: (intent: IntentEventPayload) => void;
   onContextManifest?: (manifest: ContextManifestPayload) => void;
+  onWebSources?: (sources: WebSourceItem[]) => void;
+  onMemorySaved?: (memory: SavedMemoryPayload) => void;
+  onProposal?: (proposal: ProposalEventPayload) => void;
   onToken?: (token: string) => void;
-  onDone?: (fullText: string) => void;
+  onDone?: (fullText: string, meta?: { conversation_id?: string; message_id?: string }) => void;
   onError?: (error: Error) => void;
   onAbort?: () => void;
 }
@@ -30,9 +68,11 @@ export interface RewriteRequestPayload {
   context?: string;
   temperature?: number;
   project_id?: string;
+  conversation_id?: string;
   active_doc_path?: string;
   active_selection_start?: number;
   active_selection_end?: number;
+  allow_web_search?: boolean;
 }
 
 export interface ChatMessage {
@@ -45,21 +85,65 @@ export interface ChatRequestPayload {
   context?: string;
   temperature?: number;
   project_id?: string;
+  conversation_id?: string;
   active_doc_path?: string;
+  active_document_excerpt?: string;
   active_selection_start?: number;
   active_selection_end?: number;
+  allow_web_search?: boolean;
+}
+
+export interface EditorScopePayload {
+  document_path?: string | null;
+  scope_type?: 'selection' | 'block_range' | 'insert_at_cursor' | 'full_document' | 'none';
+  selected_text?: string | null;
+  surrounding_before?: string | null;
+  surrounding_after?: string | null;
+  selection_start?: number | null;
+  selection_end?: number | null;
+  section_heading?: string | null;
+  active_document_excerpt?: string | null;
+  buffer_version?: number | null;
+}
+
+export type InteractMode =
+  | 'auto'
+  | 'edit'
+  | 'create'
+  | 'ask'
+  | 'brainstorm'
+  | 'analyze'
+  | 'retrieve'
+  | 'research'
+  | 'remember';
+
+export interface InteractRequestPayload {
+  prompt: string;
+  project_id?: string | null;
+  conversation_id?: string | null;
+  mode?: InteractMode;
+  operation_id?: string | null;
+  editor_scope?: EditorScopePayload | null;
+  explicit_context?: string | null;
+  messages?: ChatMessage[] | null;
+  allow_web_search?: boolean;
+  temperature?: number | null;
 }
 
 export type SSEEvent =
-  | { type: 'start' }
+  | { type: 'start'; task_type?: string; tools_used?: string[] }
+  | ({ type: 'intent' } & IntentEventPayload)
   | {
       type: 'context_manifest';
       sources: ContextSourceCitation[];
       retrieval_mode: string;
       total_tokens: number;
     }
+  | { type: 'web_sources'; results: WebSourceItem[] }
+  | { type: 'memory_saved'; memory: SavedMemoryPayload }
+  | ({ type: 'proposal' } & ProposalEventPayload)
   | { type: 'token'; content: string }
-  | { type: 'done' }
+  | { type: 'done'; conversation_id?: string; message_id?: string }
   | { type: 'error'; message: string };
 
 /**
@@ -119,18 +203,45 @@ export async function readEventStream(
         const data: SSEEvent = JSON.parse(jsonStr);
         if (data.type === 'start') {
           callbacks.onStart?.();
+        } else if (data.type === 'intent') {
+          callbacks.onIntent?.({
+            capability: data.capability,
+            emits_proposal: data.emits_proposal,
+            proposal_operation: data.proposal_operation,
+            needs_web_search: data.needs_web_search,
+            tools_used: data.tools_used,
+          });
         } else if (data.type === 'context_manifest') {
           callbacks.onContextManifest?.({
             sources: data.sources || [],
             retrieval_mode: data.retrieval_mode || 'fts5',
             total_tokens: data.total_tokens || 0,
           });
+        } else if (data.type === 'web_sources') {
+          callbacks.onWebSources?.(data.results || []);
+        } else if (data.type === 'memory_saved') {
+          callbacks.onMemorySaved?.(data.memory);
+        } else if (data.type === 'proposal') {
+          callbacks.onProposal?.({
+            operation_type: data.operation_type || 'replace_selection',
+            original_text: data.original_text || '',
+            proposed_text: data.proposed_text || '',
+            rationale: data.rationale,
+            document_path: data.document_path,
+          });
         } else if (data.type === 'token') {
           accumulatedText += data.content;
           callbacks.onToken?.(data.content);
         } else if (data.type === 'done') {
           doneEmitted = true;
-          callbacks.onDone?.(accumulatedText);
+          if (data.conversation_id || data.message_id) {
+            callbacks.onDone?.(accumulatedText, {
+              conversation_id: data.conversation_id,
+              message_id: data.message_id,
+            });
+          } else {
+            callbacks.onDone?.(accumulatedText);
+          }
         } else if (data.type === 'error') {
           errorEmitted = true;
           const err = new Error(data.message || 'AI streaming error');
@@ -290,8 +401,56 @@ export async function streamChat(
   }
 }
 
+/**
+ * Initiates a Universal AI Orchestrator interaction request (POST /api/ai/interact)
+ * supporting all workspace intents, 5-tier memory, online web search, and proposals.
+ */
+export async function streamInteract(
+  payload: InteractRequestPayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = baseUrl
+    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact`
+    : '/api/ai/interact';
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
 export const aiClient = {
   streamRewrite,
   streamChat,
+  streamInteract,
   readEventStream,
 };

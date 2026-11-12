@@ -13,6 +13,7 @@ import {
   FileText,
   ChevronDown,
   RotateCcw,
+  Globe,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { useChatStore } from '../../stores/useChatStore';
@@ -52,6 +53,7 @@ export const ChatContainer: React.FC = () => {
   const setActiveProvider = useProviderStore((s) => s.setActiveProvider);
 
   const [input, setInput] = useState('');
+  const [allowWebSearch, setAllowWebSearch] = useState(false);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [ragManifest, setRagManifest] = useState<ContextManifestPayload | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -111,7 +113,13 @@ export const ChatContainer: React.FC = () => {
 
     const context = useContextStore.getState().getCompiledContext();
     const activeProjectId = workspaceIndexSync.getCurrentProjectId();
-    const activeTabPath = useWorkspaceStore.getState().activeTabPath;
+    const wsState = useWorkspaceStore.getState();
+    const activeTabPath = wsState.activeTabPath;
+    const activeTabObj = wsState.openTabs.find((t) => t.path === activeTabPath);
+    const activeDocExcerpt =
+      activeProjectId && activeTabObj?.cleanSnapshot
+        ? activeTabObj.cleanSnapshot.slice(0, 6000)
+        : undefined;
 
     try {
       await aiClient.streamChat(
@@ -122,6 +130,10 @@ export const ChatContainer: React.FC = () => {
           ...(activeProjectId && activeTabPath
             ? { active_doc_path: activeTabPath }
             : {}),
+          ...(activeDocExcerpt
+            ? { active_document_excerpt: activeDocExcerpt }
+            : {}),
+          ...(allowWebSearch ? { allow_web_search: true } : {}),
         },
         {
           onStart: () => {},
@@ -578,6 +590,25 @@ export const ChatContainer: React.FC = () => {
                 >
                   <Paperclip className="w-3.5 h-3.5" />
                   <span>Attach</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAllowWebSearch((prev) => !prev)}
+                  data-testid="composer-web-search-toggle"
+                  className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs border transition-colors cursor-pointer ${
+                    allowWebSearch
+                      ? 'bg-sky-500/15 text-sky-400 border-sky-500/40 font-medium'
+                      : 'text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)] hover:bg-[var(--bg-canvas)]'
+                  }`}
+                  title={
+                    allowWebSearch
+                      ? 'Online Web Search Enabled (click to disable)'
+                      : 'Enable Online Web Search for factual queries'
+                  }
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>{allowWebSearch ? 'Web On' : 'Web Search'}</span>
                 </button>
 
                 <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">

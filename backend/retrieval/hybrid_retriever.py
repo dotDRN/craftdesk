@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from retrieval.fts5_service import (
     FTS5SearchService,
+    RetrievedChatMessage,
     RetrievedChunk,
     RetrievedMemory,
     fts5_search_service,
@@ -23,6 +24,7 @@ class HybridSearchResult:
     retrieval_mode: str = "fts5"
     chunks: List[RetrievedChunk] = field(default_factory=list)
     memories: List[RetrievedMemory] = field(default_factory=list)
+    messages: List[RetrievedChatMessage] = field(default_factory=list)
 
 
 def reciprocal_rank_fusion(
@@ -110,6 +112,8 @@ class HybridRetrievalService:
         embed_fn: Optional[EmbedCallback] = None,
         query_vector: Optional[Sequence[float]] = None,
         rrf_k: int = 60,
+        exclude_conversation_id: Optional[str] = None,
+        include_confirmed_canon: bool = True,
     ) -> HybridSearchResult:
         # 1. Execute fast FTS5 lexical search
         lexical_chunks = await self.fts_service.search_chunks(
@@ -121,12 +125,32 @@ class HybridRetrievalService:
             active_range=active_range,
         )
 
-        # 2. Retrieve matching project memories
+        # 2. Retrieve matching project memories + confirmed canon
         memories = await self.fts_service.search_memories(
             session=session,
             project_id=project_id,
             query=query,
             limit=5,
+        )
+        if include_confirmed_canon:
+            confirmed = await self.fts_service.get_confirmed_canon(
+                session=session,
+                project_id=project_id,
+                limit=10,
+            )
+            seen_mem_ids = {m.id for m in memories}
+            for c_mem in confirmed:
+                if c_mem.id not in seen_mem_ids:
+                    memories.append(c_mem)
+                    seen_mem_ids.add(c_mem.id)
+
+        # 2b. Search past conversation messages via messages_fts
+        past_messages = await self.fts_service.search_messages(
+            session=session,
+            project_id=project_id,
+            query=query,
+            exclude_conversation_id=exclude_conversation_id,
+            limit=4,
         )
 
         # 3. Attempt semantic vector search if query_vector or embed_fn is available
@@ -170,10 +194,11 @@ class HybridRetrievalService:
 
         return HybridSearchResult(
             query=query,
-            total_matches=len(final_chunks) + len(memories),
+            total_matches=len(final_chunks) + len(memories) + len(past_messages),
             retrieval_mode=retrieval_mode,
             chunks=final_chunks,
             memories=memories,
+            messages=past_messages,
         )
 
 

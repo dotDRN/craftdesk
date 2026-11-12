@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { Copy, Check, FileDown, Bot, User } from 'lucide-react';
+import { Copy, Check, FileDown, Bot, User, BookmarkPlus } from 'lucide-react';
 import { marked } from 'marked';
 import type { ChatMessage } from '../../stores/useChatStore';
 import { useProposalStore } from '../../stores/useProposalStore';
+import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { captureEditorSnapshot } from '../../types/selection';
 
 export interface ChatMessageItemProps {
@@ -12,6 +14,7 @@ export interface ChatMessageItemProps {
 export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message }) => {
   const [copied, setCopied] = useState(false);
   const [inserted, setInserted] = useState(false);
+  const [remembered, setRemembered] = useState(false);
 
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
@@ -32,11 +35,36 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message }) => 
     const proposalStore = useProposalStore.getState();
     const editor = proposalStore.activeEditor;
     const bufferVersion = proposalStore.currentBufferVersion;
-    const snapshot = captureEditorSnapshot(editor, bufferVersion);
+    const activeTabPath = useWorkspaceStore.getState().activeTabPath || undefined;
+    const snapshot = captureEditorSnapshot(editor, bufferVersion, activeTabPath);
 
     proposalStore.mountProposal(snapshot, message.content);
     setInserted(true);
     setTimeout(() => setInserted(false), 2500);
+  };
+
+  const handleRememberCanon = async () => {
+    const projectId = workspaceIndexSync.getCurrentProjectId();
+    if (!projectId) return;
+    try {
+      const firstLine =
+        message.content
+          .replace(/[#*_`>-]/g, '')
+          .trim()
+          .split('\n')[0]
+          .slice(0, 48) || 'Chat Decision';
+      await workspaceIndexSync.upsertMemory(
+        projectId,
+        'plot_decision',
+        firstLine,
+        message.content.trim().slice(0, 600),
+        'user_confirmed',
+      );
+      setRemembered(true);
+      setTimeout(() => setRemembered(false), 3000);
+    } catch {
+      // ignore
+    }
   };
 
   const renderContent = () => {
@@ -161,6 +189,31 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message }) => 
                   <>
                     <FileDown className="w-3 h-3" />
                     <span>Insert as Proposal</span>
+                  </>
+                )}
+              </button>
+
+              <span className="text-[var(--border-subtle)]">•</span>
+
+              <button
+                type="button"
+                data-testid="chat-remember-canon-btn"
+                onClick={handleRememberCanon}
+                className="flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                title="Save this decision to Story Canon"
+                aria-label="Remember Decision"
+              >
+                {remembered ? (
+                  <>
+                    <Check className="w-3 h-3 text-[var(--status-success)]" />
+                    <span className="text-[var(--status-success)] font-medium">
+                      Saved to Canon
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <BookmarkPlus className="w-3 h-3" />
+                    <span>Remember</span>
                   </>
                 )}
               </button>

@@ -55,7 +55,7 @@ class PromptBuilder:
         with open(filepath, "r", encoding="utf-8") as f:
             return f.read()
 
-    def build_prompt(self, template_name: str, **kwargs: Any) -> str:
+    def build_prompt(self, template_name: str, max_context_chars: int = 12000, **kwargs: Any) -> str:
         """Loads a template, validates required variables, and injects values into placeholders."""
         content = self.load_template(template_name)
 
@@ -89,7 +89,9 @@ class PromptBuilder:
             if raw_context is None:
                 kwargs["context"] = ""
             else:
-                kwargs["context"] = self.truncate_context(str(raw_context))
+                kwargs["context"] = self.truncate_context(
+                    str(raw_context), max_chars=max_context_chars
+                )
 
         def replace_var(match: re.Match) -> str:
             var_name = match.group(1).strip()

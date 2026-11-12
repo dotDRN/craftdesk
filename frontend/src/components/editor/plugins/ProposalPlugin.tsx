@@ -11,6 +11,7 @@ import {
 } from './proposalCommands';
 export type { ApplyProposalPayload } from './proposalCommands';
 import { useProposalStore } from '../../../stores/useProposalStore';
+import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
 
 export const ProposalPlugin: React.FC = () => {
   const [editor] = useLexicalComposerContext();
@@ -30,6 +31,17 @@ export const ProposalPlugin: React.FC = () => {
       APPLY_PROPOSAL_COMMAND,
       ({ proposedText, snapshot }) => {
         const store = useProposalStore.getState();
+        const activeTabPath = useWorkspaceStore.getState().activeTabPath;
+        if (
+          snapshot.documentPath &&
+          activeTabPath &&
+          snapshot.documentPath !== activeTabPath
+        ) {
+          console.warn(
+            `Cannot apply proposal: active tab (${activeTabPath}) does not match proposal target (${snapshot.documentPath}).`,
+          );
+          return false;
+        }
         if (store.currentBufferVersion !== snapshot.bufferVersion) {
           console.warn('Cannot apply proposal: document changed (stale buffer).');
           return false;

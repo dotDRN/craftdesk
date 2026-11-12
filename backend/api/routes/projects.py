@@ -2,15 +2,11 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from database.database import async_session
+from api.dependencies import get_db
+from retrieval.embedding_worker import embedding_worker
 from services.project_service import project_service
 
 router = APIRouter(prefix="/projects", tags=["projects"])
-
-
-async def get_db():
-    async with async_session() as session:
-        yield session
 
 
 class ProjectResolveRequest(BaseModel):
@@ -37,6 +33,13 @@ class SyncDocumentRequest(BaseModel):
     format_ext: str = ".md"
     content: str
     last_modified_ms: Optional[int] = None
+    auto_embed: bool = True
+
+
+class PinUpsertRequest(BaseModel):
+    relative_path: str
+    is_external: bool = False
+    external_content: Optional[str] = None
 
 
 class RetrieveRequest(BaseModel):
@@ -148,6 +151,8 @@ async def sync_document(
         content=payload.content,
         last_modified_ms=payload.last_modified_ms,
     )
+    if payload.auto_embed:
+        embedding_worker.enqueue_project(project_id)
     return res
 
 
@@ -197,6 +202,7 @@ async def upsert_memory(
         "authority": mem.authority,
         "status": mem.status,
         "source_type": mem.source_type,
+        "supersedes_id": mem.supersedes_id,
         "updated_at": mem.updated_at,
     }
 
@@ -223,11 +229,100 @@ async def list_memories(
                 "authority": m.authority,
                 "status": m.status,
                 "source_type": m.source_type,
+                "supersedes_id": m.supersedes_id,
                 "updated_at": m.updated_at,
             }
             for m in memories
         ]
     }
+
+
+@router.delete("/{project_id}/memories/{memory_id}", status_code=status.HTTP_200_OK)
+async def delete_memory(
+    project_id: str,
+    memory_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    deleted = await project_service.delete_memory(
+        session=db, project_id=project_id, memory_id=memory_id
+    )
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found in project '{project_id}'",
+        )
+    return {"success": True, "id": memory_id}
+
+
+@router.get("/{project_id}/pins", status_code=status.HTTP_200_OK)
+async def list_pins(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    project = await project_service.get_project(db, project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found",
+        )
+    pins = await project_service.list_pins(session=db, project_id=project_id)
+    return {
+        "pins": [
+            {
+                "id": p.id,
+                "relative_path": p.relative_path,
+                "is_external": p.is_external,
+                "external_content": p.external_content,
+                "created_at": p.created_at,
+            }
+            for p in pins
+        ]
+    }
+
+
+@router.post("/{project_id}/pins", status_code=status.HTTP_200_OK)
+async def upsert_pin(
+    project_id: str,
+    payload: PinUpsertRequest,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    project = await project_service.get_project(db, project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found",
+        )
+    pin = await project_service.upsert_pin(
+        session=db,
+        project_id=project_id,
+        relative_path=payload.relative_path,
+        is_external=payload.is_external,
+        external_content=payload.external_content,
+    )
+    return {
+        "id": pin.id,
+        "relative_path": pin.relative_path,
+        "is_external": pin.is_external,
+        "external_content": pin.external_content,
+        "created_at": pin.created_at,
+    }
+
+
+@router.delete("/{project_id}/pins", status_code=status.HTTP_200_OK)
+async def delete_pin(
+    project_id: str,
+    relative_path: str = Query(..., description="Relative path of pinned file"),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    deleted = await project_service.delete_pin(
+        session=db, project_id=project_id, relative_path=relative_path
+    )
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Pin '{relative_path}' not found in project '{project_id}'",
+        )
+    return {"success": True, "relative_path": relative_path}
 
 
 @router.post("/{project_id}/index/embed", status_code=status.HTTP_200_OK)

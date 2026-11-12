@@ -8,9 +8,13 @@ import {
   COMMAND_PRIORITY_LOW,
 } from 'lexical';
 import { FloatingActionMenu } from '../FloatingActionMenu';
-import { extractSurroundingContext } from '../../../types/selection';
+import {
+  extractSurroundingContext,
+  computeSelectionCharOffsets,
+} from '../../../types/selection';
 import type { SelectionSnapshot } from '../../../types/selection';
 import { useProposalStore } from '../../../stores/useProposalStore';
+import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
 import type { OperationId } from '../../../core/operations/OperationRegistry';
 
 export const SelectionMenuPlugin: React.FC = () => {
@@ -28,6 +32,7 @@ export const SelectionMenuPlugin: React.FC = () => {
       if (!$isRangeSelection(selection) || selection.isCollapsed()) {
         setPosition(null);
         setPendingSnapshot(null);
+        useProposalStore.getState().setLiveSelection?.(null);
         return;
       }
 
@@ -35,6 +40,7 @@ export const SelectionMenuPlugin: React.FC = () => {
       if (!selectedText || selectedText.trim().length === 0) {
         setPosition(null);
         setPendingSnapshot(null);
+        useProposalStore.getState().setLiveSelection?.(null);
         return;
       }
 
@@ -61,10 +67,13 @@ export const SelectionMenuPlugin: React.FC = () => {
       const root = $getRoot();
       const fullText = root.getTextContent();
 
-      // Find character offsets in document
-      const matchIndex = fullText.indexOf(selectedText);
-      const startOffset = matchIndex !== -1 ? matchIndex : selection.anchor.offset;
-      const endOffset = startOffset + selectedText.length;
+      // Compute exact character offsets in document by walking text nodes (falls back to indexOf)
+      const { startOffset, endOffset } = computeSelectionCharOffsets(
+        root,
+        selection,
+        fullText,
+        selectedText,
+      );
 
       // Extract surrounding context up to 500 characters
       const { contextBefore, contextAfter } = extractSurroundingContext(
@@ -78,6 +87,8 @@ export const SelectionMenuPlugin: React.FC = () => {
         typeof crypto !== 'undefined' && crypto.randomUUID
           ? crypto.randomUUID()
           : `snapshot-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+
+      const activeTabPath = useWorkspaceStore.getState().activeTabPath || undefined;
 
       const snapshot: SelectionSnapshot = {
         id: snapshotId,
@@ -93,9 +104,11 @@ export const SelectionMenuPlugin: React.FC = () => {
         anchorOffset: selection.anchor.offset,
         focusKey: selection.focus.key,
         focusOffset: selection.focus.offset,
+        documentPath: activeTabPath,
       };
 
       setPendingSnapshot(snapshot);
+      useProposalStore.getState().setLiveSelection?.(snapshot);
       setPosition({
         top: rect.top - 42,
         left: rect.left + rect.width / 2,
