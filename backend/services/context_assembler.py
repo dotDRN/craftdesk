@@ -1,12 +1,15 @@
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from models.document import DocumentChunk, WorkspaceDocument
 from retrieval.chunker import estimate_token_count
+from retrieval.fts5_service import RetrievedChunk
 from retrieval.hybrid_retriever import HybridRetrievalService, hybrid_retrieval_service
 from retrieval.vector_service import EmbedCallback
 from services.conversation_service import conversation_service
-from services.project_service import project_service
+from services.project_service import project_service, sanitize_indexable_content
 from services.web_search_service import WebSearchResultItem
 
 
@@ -99,40 +102,36 @@ class ContextAssembler:
             )
 
         # Tier 1B: Active Document Excerpt (when chatting with an open editor tab)
-        if (
-            active_document_excerpt
-            and active_document_excerpt.strip()
-            and (
-                not explicit_context
-                or active_document_excerpt.strip()[:120] not in explicit_context
-            )
-        ):
-            cleaned_excerpt = active_document_excerpt.strip()
-            exc_tokens = estimate_token_count(cleaned_excerpt)
-            max_exc_tokens = int(budget * 0.25)
-            if exc_tokens > max_exc_tokens:
-                cleaned_excerpt = (
-                    cleaned_excerpt[: max_exc_tokens * 4]
-                    + "\n[... active document excerpt truncated]"
-                )
+        if active_document_excerpt and active_document_excerpt.strip():
+            cleaned_excerpt = sanitize_indexable_content(active_document_excerpt).strip()
+            if cleaned_excerpt and (
+                not explicit_context or cleaned_excerpt not in explicit_context
+            ):
                 exc_tokens = estimate_token_count(cleaned_excerpt)
-
-            if used_tokens + exc_tokens <= budget:
-                doc_header = (
-                    f"=== ACTIVE EDITOR DOCUMENT ({active_doc_path or 'Untitled'}) ===\n"
-                    f"{cleaned_excerpt}"
-                )
-                sections.append(doc_header)
-                used_tokens += exc_tokens
-                sources.append(
-                    ContextSourceCitation(
-                        source_type="explicit",
-                        label=f"Active Document: {active_doc_path or 'Current Tab'}",
-                        relative_path=active_doc_path,
-                        token_count=exc_tokens,
-                        preview=cleaned_excerpt[:140],
+                max_exc_tokens = int(budget * 0.25)
+                if exc_tokens > max_exc_tokens:
+                    cleaned_excerpt = (
+                        cleaned_excerpt[: max_exc_tokens * 4]
+                        + "\n[... active document excerpt truncated]"
                     )
-                )
+                    exc_tokens = estimate_token_count(cleaned_excerpt)
+
+                if used_tokens + exc_tokens <= budget:
+                    doc_header = (
+                        f"=== ACTIVE EDITOR DOCUMENT ({active_doc_path or 'Untitled'}) ===\n"
+                        f"{cleaned_excerpt}"
+                    )
+                    sections.append(doc_header)
+                    used_tokens += exc_tokens
+                    sources.append(
+                        ContextSourceCitation(
+                            source_type="explicit",
+                            label=f"Active Document: {active_doc_path or 'Current Tab'}",
+                            relative_path=active_doc_path,
+                            token_count=exc_tokens,
+                            preview=cleaned_excerpt[:140],
+                        )
+                    )
 
         # Tier 1C: Persistent SQLite Project Context Pins
         if session is not None and project_id and project_id.strip():
@@ -167,7 +166,8 @@ class ContextAssembler:
         # Tier 2 & 3: Project-wide RAG Retrieval (Memories + Document Chunks + Past Chats)
         if session is not None and project_id and project_id.strip() and query.strip():
             clean_pid = project_id.strip()
-            # Check project-level system instructions
+            # Check project-level system instructions & workspace document inventory
+            workspace_docs: List[WorkspaceDocument] = []
             try:
                 proj_obj = await project_service.get_project(session, clean_pid)
                 if (
@@ -183,6 +183,27 @@ class ContextAssembler:
                     if used_tokens + inst_tokens <= budget:
                         sections.append(inst_block)
                         used_tokens += inst_tokens
+
+                docs_res = await session.execute(
+                    select(WorkspaceDocument)
+                    .where(WorkspaceDocument.project_id == clean_pid)
+                    .order_by(WorkspaceDocument.relative_path.asc())
+                )
+                workspace_docs = list(docs_res.scalars().all())
+                if workspace_docs:
+                    inv_lines = [
+                        f"- {d.relative_path} (filename: {d.filename}, format: {d.format_ext}, {d.word_count} words)"
+                        + (" [CURRENTLY OPEN TAB]" if d.relative_path == active_doc_path else "")
+                        for d in workspace_docs
+                    ]
+                    inv_block = (
+                        f"=== WORKSPACE DOCUMENT INVENTORY ({len(workspace_docs)} files indexed) ===\n"
+                        + "\n".join(inv_lines)
+                    )
+                    inv_tokens = estimate_token_count(inv_block)
+                    if used_tokens + inv_tokens <= budget:
+                        sections.append(inv_block)
+                        used_tokens += inv_tokens
             except Exception:
                 pass
 
@@ -197,6 +218,63 @@ class ContextAssembler:
                 exclude_conversation_id=conversation_id,
             )
             retrieval_mode = search_res.retrieval_mode
+
+            # Supplement retrieved chunks with representative passages from other workspace files
+            # so cross-document questions ("check other files", "what is in New Ch.md", etc.) always have cross-file context
+            candidate_chunks: List[RetrievedChunk] = list(search_res.chunks)
+            represented_paths = {c.relative_path for c in candidate_chunks}
+            if workspace_docs and len(candidate_chunks) < max(top_k, len(workspace_docs) + 2):
+                try:
+                    other_doc_ids = [
+                        d.id
+                        for d in workspace_docs
+                        if d.relative_path not in represented_paths
+                        and d.relative_path != active_doc_path
+                    ]
+                    if other_doc_ids:
+                        supp_stmt = (
+                            select(
+                                DocumentChunk,
+                                WorkspaceDocument.relative_path,
+                                WorkspaceDocument.filename,
+                            )
+                            .join(
+                                WorkspaceDocument,
+                                DocumentChunk.document_id == WorkspaceDocument.id,
+                            )
+                            .where(
+                                DocumentChunk.project_id == clean_pid,
+                                DocumentChunk.document_id.in_(other_doc_ids),
+                                DocumentChunk.chunk_index <= 1,
+                            )
+                            .order_by(
+                                WorkspaceDocument.relative_path.asc(),
+                                DocumentChunk.chunk_index.asc(),
+                            )
+                        )
+                        supp_rows = (await session.execute(supp_stmt)).all()
+                        for c_obj, rel_p, fname in supp_rows:
+                            breadcrumb = c_obj.heading_breadcrumb or fname or "Document"
+                            citation = f"[{rel_p} | {breadcrumb}]"
+                            candidate_chunks.append(
+                                RetrievedChunk(
+                                    chunk_id=c_obj.id,
+                                    project_id=c_obj.project_id,
+                                    document_id=c_obj.document_id,
+                                    relative_path=rel_p,
+                                    filename=fname,
+                                    chunk_index=c_obj.chunk_index,
+                                    heading_breadcrumb=breadcrumb,
+                                    content=c_obj.content,
+                                    start_char_offset=c_obj.start_char_offset,
+                                    end_char_offset=c_obj.end_char_offset,
+                                    token_count=c_obj.token_count,
+                                    bm25_score=0.0,
+                                    context_citation=citation,
+                                )
+                            )
+                except Exception:
+                    pass
 
             # Pack Tier 2: Project Memories (Canon)
             memory_lines: List[str] = []
@@ -224,16 +302,18 @@ class ContextAssembler:
 
             # Pack Tier 3A: Hybrid Retrieved Document Chunks
             chunk_blocks: List[str] = []
-            for chunk in search_res.chunks:
+            for chunk in candidate_chunks:
+                clean_chunk_text = sanitize_indexable_content(chunk.content).strip()
+                if not clean_chunk_text:
+                    continue
                 # Skip if exact content is already inside explicit_context
                 if (
                     explicit_context
-                    and chunk.content.strip()
-                    and chunk.content.strip() in explicit_context
+                    and clean_chunk_text in explicit_context
                 ):
                     continue
 
-                block = f"--- {chunk.context_citation} ---\n{chunk.content.strip()}"
+                block = f"--- {chunk.context_citation} ---\n{clean_chunk_text}"
                 chunk_tokens = estimate_token_count(block)
                 if used_tokens + chunk_tokens > budget:
                     remaining_tokens = budget - used_tokens
@@ -241,7 +321,7 @@ class ContextAssembler:
                         rem_chars = remaining_tokens * 4
                         truncated_block = (
                             f"--- {chunk.context_citation} ---\n"
-                            + chunk.content.strip()[:rem_chars]
+                            + clean_chunk_text[:rem_chars]
                             + "\n[... truncated]"
                         )
                         t_tokens = estimate_token_count(truncated_block)
@@ -255,7 +335,7 @@ class ContextAssembler:
                                 heading_breadcrumb=chunk.heading_breadcrumb,
                                 score=chunk.bm25_score,
                                 token_count=t_tokens,
-                                preview=chunk.content.strip()[:140],
+                                preview=clean_chunk_text[:140],
                             )
                         )
                     break
@@ -270,7 +350,7 @@ class ContextAssembler:
                         heading_breadcrumb=chunk.heading_breadcrumb,
                         score=chunk.bm25_score,
                         token_count=chunk_tokens,
-                        preview=chunk.content.strip()[:140],
+                        preview=clean_chunk_text[:140],
                     )
                 )
 
@@ -283,7 +363,7 @@ class ContextAssembler:
             # Pack Tier 3B: Relevant Past Conversation Messages (from messages_fts)
             past_msg_lines: List[str] = []
             for pm in getattr(search_res, "messages", []) or []:
-                pm_line = f"- [{pm.role.capitalize()} in prior thread]: {pm.content.strip()[:300]}"
+                pm_line = f"- [{pm.role.capitalize()} in prior thread]: {pm.content.strip()[:1500]}"
                 pm_tokens = estimate_token_count(pm_line)
                 if used_tokens + pm_tokens > budget:
                     break
@@ -340,7 +420,7 @@ class ContextAssembler:
                     session=session,
                     project_id=project_id,
                     conversation_id=conversation_id,
-                    limit=6,
+                    limit=8,
                 )
                 if conv:
                     resolved_conv_id = conv.id
@@ -357,7 +437,7 @@ class ContextAssembler:
                     if m.role == "user" and m.content.strip() == query.strip():
                         continue
                     chat_lines.append(
-                        f"{m.role.capitalize()}: {m.content.strip()[:500]}"
+                        f"{m.role.capitalize()}: {m.content.strip()[:1500]}"
                     )
                 if chat_lines:
                     chat_block = "=== RECENT PROJECT CONVERSATION MEMORY ===\n" + "\n".join(

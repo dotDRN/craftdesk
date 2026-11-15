@@ -7,6 +7,8 @@ import { ChatSidebar } from '../ChatSidebar';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { useProposalStore } from '../../../stores/useProposalStore';
+import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { workspaceIndexSync } from '../../../core/filesystem/WorkspaceIndexSync';
 import { aiClient } from '../../../api/aiClient';
 import type { StreamCallbacks } from '../../../api/aiClient';
 
@@ -396,6 +398,67 @@ describe('ChatContainer Component', () => {
     expect(useChatStore.getState().error).toBeNull();
     expect(useChatStore.getState().messages).toHaveLength(3);
     expect(useChatStore.getState().messages[2].content).toBe('Recovered response.');
+  });
+
+  it('sends clean prose active_document_excerpt from live canonicalContent for binary .docx tabs instead of raw JSON cleanSnapshot', async () => {
+    workspaceIndexSync.setCurrentProjectId('proj-docx-1');
+    useWorkspaceStore.setState({
+      activeTabPath: 'Novel.docx',
+      openTabs: [
+        {
+          path: 'Novel.docx',
+          name: 'Novel.docx',
+          handle: {} as any,
+          parentHandle: {} as any,
+          isDirty: true,
+          cleanSnapshot: '{"type":"document","children":[{"type":"paragraph","children":[{"type":"text","text":"Stale JSON AST"}]}]}',
+          canonicalContent: {
+            type: 'document',
+            children: [
+              {
+                type: 'heading',
+                level: 1,
+                children: [{ type: 'text', text: 'Prologue' }],
+              },
+              {
+                type: 'paragraph',
+                children: [{ type: 'text', text: 'Elena opened the brass locket.' }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    const streamSpy = vi
+      .spyOn(aiClient, 'streamChat')
+      .mockImplementation(async (_payload, callbacks) => {
+        callbacks.onDone?.('Read it.');
+      });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'What is Elena holding?');
+    });
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(streamSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        active_doc_path: 'Novel.docx',
+        active_document_excerpt: 'Prologue\n\nElena opened the brass locket.',
+      }),
+      expect.anything(),
+      expect.anything(),
+    );
+
+    workspaceIndexSync.setCurrentProjectId(null);
   });
 });
 

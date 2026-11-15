@@ -97,6 +97,11 @@ export interface ChatState {
   renameConversation: (id: string, title: string) => void;
   toggleChatSidebar: () => void;
   setChatSidebarOpen: (isOpen: boolean) => void;
+  recordInteractionTurn: (
+    userPrompt: string,
+    assistantReply: string,
+    serverConversationId?: string,
+  ) => void;
 }
 
 const initialStored = loadStoredConversations();
@@ -464,5 +469,83 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setStreaming: (isStreaming: boolean) => {
     set({ isStreaming });
+  },
+
+  recordInteractionTurn: (userPrompt, assistantReply, serverConversationId) => {
+    const trimmedPrompt = userPrompt.trim();
+    const trimmedReply = assistantReply.trim();
+    if (!trimmedPrompt && !trimmedReply) return;
+
+    const now = Date.now();
+    const newTurnMessages: ChatMessage[] = [];
+    if (trimmedPrompt) {
+      newTurnMessages.push({
+        id: generateId('chat'),
+        role: 'user',
+        content: trimmedPrompt,
+        timestamp: now,
+      });
+    }
+    if (trimmedReply) {
+      newTurnMessages.push({
+        id: generateId('chat'),
+        role: 'assistant',
+        content: trimmedReply,
+        timestamp: now + 1,
+      });
+    }
+
+    set((state) => {
+      let targetConvId = serverConversationId || state.activeConversationId;
+      let nextConversations = [...state.conversations];
+
+      let existingIdx = targetConvId
+        ? nextConversations.findIndex((c) => c.id === targetConvId)
+        : -1;
+      if (existingIdx < 0 && state.activeConversationId) {
+        existingIdx = nextConversations.findIndex((c) => c.id === state.activeConversationId);
+      }
+
+      if (existingIdx >= 0) {
+        const currentConv = nextConversations[existingIdx];
+        const finalId = serverConversationId || currentConv.id;
+        const nextTitle =
+          currentConv.title === 'New Conversation' && trimmedPrompt
+            ? deriveConversationTitle(trimmedPrompt)
+            : currentConv.title;
+        const nextMessages = [...currentConv.messages, ...newTurnMessages];
+        const updatedConv: ChatConversation = {
+          ...currentConv,
+          id: finalId,
+          title: nextTitle,
+          messages: nextMessages,
+          updatedAt: now,
+        };
+        nextConversations.splice(existingIdx, 1);
+        nextConversations = [updatedConv, ...nextConversations];
+        saveStoredConversations(nextConversations, finalId);
+        return {
+          conversations: nextConversations,
+          activeConversationId: finalId,
+          messages: nextMessages,
+        };
+      }
+
+      const newConvId = serverConversationId || generateId('conv');
+      const newConv: ChatConversation = {
+        id: newConvId,
+        title: trimmedPrompt ? deriveConversationTitle(trimmedPrompt) : 'New Conversation',
+        messages: newTurnMessages,
+        createdAt: now,
+        updatedAt: now,
+      };
+      nextConversations = [newConv, ...nextConversations];
+      saveStoredConversations(nextConversations, newConvId);
+      return {
+        conversations: nextConversations,
+        activeConversationId: newConvId,
+        messages: newTurnMessages,
+      };
+    });
   },
 }));

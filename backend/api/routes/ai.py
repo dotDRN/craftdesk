@@ -1,5 +1,6 @@
+import asyncio
 import json
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +27,7 @@ async def list_capabilities_endpoint():
 @ai_router.post("/interact")
 async def interact_endpoint(
     req: InteractRequest,
+    request: Request,
     ai_service: AIService = Depends(get_ai_service),
     db: AsyncSession = Depends(get_db),
 ):
@@ -43,8 +45,11 @@ async def interact_endpoint(
                 session=db,
                 req=req,
                 ai_service=ai_service,
+                is_disconnected=request.is_disconnected,
             ):
                 yield sse_chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            return
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
@@ -62,6 +67,7 @@ async def interact_endpoint(
 @ai_router.post("/rewrite")
 async def rewrite_endpoint(
     req: RewriteRequest,
+    request: Request,
     ai_service: AIService = Depends(get_ai_service),
     db: AsyncSession = Depends(get_db),
 ):
@@ -90,6 +96,7 @@ async def rewrite_endpoint(
             (req.active_selection_start, req.active_selection_end)
             if req.active_selection_start is not None
             and req.active_selection_end is not None
+            and req.active_selection_end > req.active_selection_start
             else None
         )
         rag_query = f"{req.instruction or ''} {req.selection[:300]}".strip()
@@ -136,14 +143,23 @@ async def rewrite_endpoint(
         if assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
         collected_tokens: list[str] = []
+        stream_iter = None
         try:
-            async for token in provider.generate_stream(
+            stream_iter = provider.generate_stream(
                 prompt,
                 options=AIRequestOptions(temperature=temperature, think=False),
-            ):
+            )
+            async for token in stream_iter:
+                if await request.is_disconnected():
+                    return
                 collected_tokens.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
 
+            if await request.is_disconnected():
+                return
+
+            resolved_conv_id = req.conversation_id
+            saved_msg_id = None
             if req.conversation_id or req.project_id:
                 conv = await conversation_service.get_or_create_conversation(
                     db,
@@ -151,6 +167,7 @@ async def rewrite_endpoint(
                     project_id=req.project_id,
                     title=f"Edit ({op_def.id})",
                 )
+                resolved_conv_id = conv.id
                 await conversation_service.append_message(
                     db,
                     conversation_id=conv.id,
@@ -160,7 +177,7 @@ async def rewrite_endpoint(
                     task_type="edit",
                     active_document_path=req.active_doc_path,
                 )
-                await conversation_service.append_message(
+                asst_msg = await conversation_service.append_message(
                     db,
                     conversation_id=conv.id,
                     project_id=req.project_id,
@@ -169,11 +186,25 @@ async def rewrite_endpoint(
                     task_type="edit",
                     active_document_path=req.active_doc_path,
                 )
+                saved_msg_id = asst_msg.id
                 await db.commit()
 
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            done_evt = {"type": "done"}
+            if resolved_conv_id:
+                done_evt["conversation_id"] = resolved_conv_id
+            if saved_msg_id:
+                done_evt["message_id"] = saved_msg_id
+            yield f"data: {json.dumps(done_evt)}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            return
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+        finally:
+            if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                try:
+                    await stream_iter.aclose()
+                except Exception:
+                    pass
 
     return StreamingResponse(
         event_generator(),
@@ -189,6 +220,7 @@ async def rewrite_endpoint(
 @ai_router.post("/chat")
 async def chat_endpoint(
     req: ChatRequest,
+    request: Request,
     ai_service: AIService = Depends(get_ai_service),
     db: AsyncSession = Depends(get_db),
 ):
@@ -214,6 +246,7 @@ async def chat_endpoint(
             (req.active_selection_start, req.active_selection_end)
             if req.active_selection_start is not None
             and req.active_selection_end is not None
+            and req.active_selection_end > req.active_selection_start
             else None
         )
         assembled = await context_assembler.assemble(
@@ -237,6 +270,14 @@ async def chat_endpoint(
             effective_context, max_chars=max_ctx_chars
         )
         if bounded_context:
+            if assembled is not None:
+                system_parts.append(
+                    "You are the Universal AI Creative Studio Assistant with full access to the user's entire workspace.\n"
+                    "You can read and analyze data from ALL workspace files and documents (including .docx, .md, .txt, and other files listed in the Workspace Document Inventory and Retrieved Workspace Passages), "
+                    "all AI Chat & Interaction Bar conversations (in Recent Conversation Memory and Relevant Past Discussions), "
+                    "Confirmed Story Canon, and Pinned Context.\n"
+                    "Use the provided workspace inventory, retrieved passages from other documents, and conversation history to answer directly and cite relevant file names or chapters."
+                )
             system_parts.append(f"Context:\n{bounded_context}")
     elif req.active_document_excerpt and req.active_document_excerpt.strip():
         doc_label = req.active_doc_path or "Active Document"
@@ -268,6 +309,7 @@ async def chat_endpoint(
         if assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
         collected_tokens: list[str] = []
+        stream_iter = None
         try:
             if hasattr(provider, "chat_stream"):
                 chat_messages = []
@@ -287,9 +329,16 @@ async def chat_endpoint(
                 )
 
             async for token in stream_iter:
+                if await request.is_disconnected():
+                    return
                 collected_tokens.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
 
+            if await request.is_disconnected():
+                return
+
+            resolved_conv_id = req.conversation_id
+            saved_msg_id = None
             if (req.conversation_id or req.project_id) and user_msgs:
                 conv = await conversation_service.get_or_create_conversation(
                     db,
@@ -297,6 +346,7 @@ async def chat_endpoint(
                     project_id=req.project_id,
                     title=user_msgs[-1][:60],
                 )
+                resolved_conv_id = conv.id
                 await conversation_service.append_message(
                     db,
                     conversation_id=conv.id,
@@ -306,7 +356,7 @@ async def chat_endpoint(
                     task_type="answer",
                     active_document_path=req.active_doc_path,
                 )
-                await conversation_service.append_message(
+                asst_msg = await conversation_service.append_message(
                     db,
                     conversation_id=conv.id,
                     project_id=req.project_id,
@@ -315,11 +365,25 @@ async def chat_endpoint(
                     task_type="answer",
                     active_document_path=req.active_doc_path,
                 )
+                saved_msg_id = asst_msg.id
                 await db.commit()
 
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            done_evt = {"type": "done"}
+            if resolved_conv_id:
+                done_evt["conversation_id"] = resolved_conv_id
+            if saved_msg_id:
+                done_evt["message_id"] = saved_msg_id
+            yield f"data: {json.dumps(done_evt)}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            return
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+        finally:
+            if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                try:
+                    await stream_iter.aclose()
+                except Exception:
+                    pass
 
     return StreamingResponse(
         event_generator(),

@@ -1,6 +1,7 @@
+import asyncio
 import json
 import re
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai.capabilities.registry import CapabilityPlan, capability_registry
@@ -43,6 +44,7 @@ class OrchestratorService:
         req: InteractRequest,
         ai_service: AIService,
         search_fn: Optional[WebSearchCallback] = None,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[str, None]:
         plan = self.classify(req)
 
@@ -109,6 +111,7 @@ class OrchestratorService:
                     task_type="remember",
                     authority_tier="user_confirmed",
                 )
+                await session.commit()
                 yield f"data: {json.dumps({'type': 'done', 'conversation_id': conv.id, 'message_id': saved_msg.id})}\n\n"
                 return
             except Exception as exc:
@@ -120,6 +123,13 @@ class OrchestratorService:
             provider = await ai_service.get_active_provider()
         except ValueError as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+
+        # Emit start & intent immediately so client stream opens before RAG / web search
+        yield f"data: {json.dumps({'type': 'start', 'task_type': plan.capability_id, 'tools_used': plan.tools_used})}\n\n"
+        yield f"data: {json.dumps({'type': 'intent', 'capability': plan.capability_id, 'emits_proposal': plan.emits_proposal, 'proposal_operation': plan.proposal_operation, 'needs_web_search': plan.needs_web_search, 'tools_used': plan.tools_used})}\n\n"
+
+        if is_disconnected is not None and await is_disconnected():
             return
 
         # 3. Execute Online Web Search tool if planned
@@ -134,6 +144,9 @@ class OrchestratorService:
                 distilled_q, max_results=4, search_fn=search_fn
             )
 
+        if is_disconnected is not None and await is_disconnected():
+            return
+
         # 4. Extract Editor Scope & Assemble 5-Tier Universal Context
         scope = req.editor_scope
         selected_text = (scope.selected_text or "").strip() if scope else ""
@@ -144,6 +157,7 @@ class OrchestratorService:
             if scope
             and scope.selection_start is not None
             and scope.selection_end is not None
+            and scope.selection_end > scope.selection_start
             else None
         )
 
@@ -188,6 +202,9 @@ class OrchestratorService:
             )
             effective_context = assembled.formatted_context
 
+        if is_disconnected is not None and await is_disconnected():
+            return
+
         # 5. Build prompt / structured messages based on capability
         prompt_str = ""
         system_prompt: Optional[str] = None
@@ -225,7 +242,7 @@ class OrchestratorService:
             system_prompt = (
                 "You are an expert fiction and creative writing co-author.\n"
                 "Draft the requested scene or passage grounded in the provided project canon, "
-                "surrounding manuscript context, and research notes.\n"
+                "workspace documents, surrounding manuscript context, and conversation history.\n"
                 "Output ONLY the newly drafted prose to be inserted at the cursor. "
                 "Do not include conversational filler or introductory commentary."
             )
@@ -239,10 +256,11 @@ class OrchestratorService:
         else:
             # Conversational / Research / Analyze / Retrieve capability
             sys_blocks = [
-                "You are the Universal AI Creative Studio Assistant. "
-                "Use the provided Project Canon, Retrieved Workspace Passages, Online Research, "
-                "and Recent Conversation Memory to give accurate, grounded responses. "
-                "Cite relevant chapters or sources when answering questions."
+                "You are the Universal AI Creative Studio Assistant with full access to the user's entire workspace.\n"
+                "You can read and analyze data from ALL workspace files and documents (including .docx, .md, .txt, and other files listed in the Workspace Document Inventory and Retrieved Workspace Passages), "
+                "all AI Chat conversations (in Recent Conversation Memory and Relevant Past Discussions), "
+                "Confirmed Story Canon, Pinned Context, and Online Research.\n"
+                "Never claim that you can only see the active document or cannot check other files or AI chat conversations—use the provided workspace inventory, retrieved passages from other documents, and conversation history to answer directly and cite relevant file names or chapters."
             ]
             if selected_text:
                 sys_blocks.append(
@@ -280,9 +298,6 @@ class OrchestratorService:
                 prompt_str = req.prompt
 
         # 6. Stream SSE response events
-        yield f"data: {json.dumps({'type': 'start', 'task_type': plan.capability_id, 'tools_used': plan.tools_used})}\n\n"
-        yield f"data: {json.dumps({'type': 'intent', 'capability': plan.capability_id, 'emits_proposal': plan.emits_proposal, 'proposal_operation': plan.proposal_operation, 'needs_web_search': plan.needs_web_search, 'tools_used': plan.tools_used})}\n\n"
-
         if assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
 
@@ -296,27 +311,39 @@ class OrchestratorService:
             think=False,
         )
 
+        stream_iter = None
         try:
             if (
                 chat_messages is not None
                 and plan.capability_id != "edit"
                 and hasattr(provider, "chat_stream")
             ):
-                async for token in provider.chat_stream(
-                    chat_messages, options=options
-                ):
-                    accumulated_tokens.append(token)
-                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                stream_iter = provider.chat_stream(chat_messages, options=options)
             else:
-                async for token in provider.generate_stream(
+                stream_iter = provider.generate_stream(
                     prompt_str,
                     system_prompt=system_prompt,
                     options=options,
-                ):
-                    accumulated_tokens.append(token)
-                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                )
+
+            async for token in stream_iter:
+                if is_disconnected is not None and await is_disconnected():
+                    return
+                accumulated_tokens.append(token)
+                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            return
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+        finally:
+            if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                try:
+                    await stream_iter.aclose()
+                except Exception:
+                    pass
+
+        if is_disconnected is not None and await is_disconnected():
             return
 
         full_output = "".join(accumulated_tokens).strip()
@@ -392,6 +419,7 @@ class OrchestratorService:
                     proposal=proposal_payload,
                 )
                 saved_msg_id = asst_msg.id
+                await session.commit()
             except Exception:
                 pass
 

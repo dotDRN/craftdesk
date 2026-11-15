@@ -69,7 +69,7 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
     <div
       ref={menuRef}
       onMouseDown={(e) => e.preventDefault()}
-      className="fixed z-50 flex items-center gap-1 bg-white border border-gray-200 rounded-lg shadow-lg p-1 select-none"
+      className="fixed z-50 flex items-center gap-1 bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg shadow-lg p-1 select-none"
       style={{
         top: `${Math.max(8, position.top)}px`,
         left: `${Math.max(60, Math.min(window.innerWidth - 60, position.left))}px`,
@@ -130,7 +130,7 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
         {isOverflowOpen && (
           <div
             role="menu"
-            className="absolute left-0 mt-1.5 w-44 bg-white border border-gray-200 rounded-lg shadow-xl py-1 z-50"
+            className="absolute left-0 mt-1.5 w-44 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg shadow-xl py-1 z-50"
           >
             <button
               type="button"

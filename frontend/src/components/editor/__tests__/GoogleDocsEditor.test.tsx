@@ -118,6 +118,10 @@ describe('Phase 2: Editor Canvas & Google Docs-Style Toolbar', () => {
   });
 
   it('renders Google Docs writing canvas with neutral desk container and centered paper sheet', async () => {
+    act(() => {
+      useUIStore.getState().setLayoutMode('continuous');
+    });
+
     const handleChange = vi.fn();
     await act(async () => {
       root.render(
@@ -332,5 +336,46 @@ describe('Phase 2: Editor Canvas & Google Docs-Style Toolbar', () => {
       linkBtn.click();
     });
     expect(window.prompt).toHaveBeenCalled();
+  });
+
+  it('keeps Page Size menu mutually exclusive with Styles and Alignment dropdowns', async () => {
+    act(() => {
+      useUIStore.getState().setLayoutMode('paginated');
+    });
+
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{ type: 'document', children: [] }}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const pageSizeBtn = container.querySelector(
+      '[data-testid="toolbar-page-size-dropdown"]',
+    ) as HTMLButtonElement;
+    const styleBtn = container.querySelector(
+      '[data-testid="toolbar-style-dropdown"]',
+    ) as HTMLButtonElement;
+
+    await act(async () => {
+      styleBtn.click();
+    });
+    expect(container.querySelectorAll('[role="menu"]')).toHaveLength(1);
+
+    await act(async () => {
+      pageSizeBtn.click();
+    });
+    const menusAfterPageClick = container.querySelectorAll('[role="menu"]');
+    expect(menusAfterPageClick).toHaveLength(1);
+    expect(menusAfterPageClick[0].textContent).toContain('A4');
+
+    await act(async () => {
+      styleBtn.click();
+    });
+    const menusAfterStyleClick = container.querySelectorAll('[role="menu"]');
+    expect(menusAfterStyleClick).toHaveLength(1);
+    expect(menusAfterStyleClick[0].textContent).toContain('Heading 1');
   });
 });

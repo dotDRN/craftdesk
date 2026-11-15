@@ -22,7 +22,24 @@ import { useProviderStore } from '../../store/useProviderStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
+import type { CanonicalDocument, ElementNode, TextNode } from '../../features/formats/CanonicalDocument';
 import { ChatMessageItem } from './ChatMessageItem';
+
+function extractCanonicalPlainText(doc: CanonicalDocument): string {
+  const collect = (node: ElementNode | TextNode): string => {
+    if (node.type === 'text') return node.text;
+    if (Array.isArray(node.children)) {
+      const inner = node.children.map(collect).join(node.type === 'list' ? '\n' : '');
+      return inner;
+    }
+    return '';
+  };
+
+  return (doc.children || [])
+    .map((child) => collect(child).trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
 
 export const ChatContainer: React.FC = () => {
   const {
@@ -105,7 +122,9 @@ export const ChatContainer: React.FC = () => {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const currentMessages = useChatStore.getState().messages;
+    const currentChatState = useChatStore.getState();
+    const currentMessages = currentChatState.messages;
+    const currentConvId = currentChatState.activeConversationId;
     const chatPayloadMessages = currentMessages.map((m) => ({
       role: m.role,
       content: m.content,
@@ -116,10 +135,16 @@ export const ChatContainer: React.FC = () => {
     const wsState = useWorkspaceStore.getState();
     const activeTabPath = wsState.activeTabPath;
     const activeTabObj = wsState.openTabs.find((t) => t.path === activeTabPath);
+    const liveDocText = activeTabObj?.canonicalContent
+      ? extractCanonicalPlainText(activeTabObj.canonicalContent)
+      : activeTabObj?.cleanSnapshot || '';
     const activeDocExcerpt =
-      activeProjectId && activeTabObj?.cleanSnapshot
-        ? activeTabObj.cleanSnapshot.slice(0, 6000)
+      activeProjectId && liveDocText.trim()
+        ? liveDocText.slice(0, 6000)
         : undefined;
+
+    const isStaleOrAborted = () =>
+      controller.signal.aborted || abortControllerRef.current !== controller;
 
     try {
       await aiClient.streamChat(
@@ -127,6 +152,9 @@ export const ChatContainer: React.FC = () => {
           messages: chatPayloadMessages,
           context: context || undefined,
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
+          ...(activeProjectId && currentConvId
+            ? { conversation_id: currentConvId }
+            : {}),
           ...(activeProjectId && activeTabPath
             ? { active_doc_path: activeTabPath }
             : {}),
@@ -138,22 +166,28 @@ export const ChatContainer: React.FC = () => {
         {
           onStart: () => {},
           onContextManifest: (manifest) => {
+            if (isStaleOrAborted()) return;
             setRagManifest(manifest);
           },
           onToken: (token) => {
+            if (isStaleOrAborted()) return;
             appendStreamToken(token);
           },
           onDone: () => {
+            if (isStaleOrAborted()) return;
             finishStream();
             abortControllerRef.current = null;
           },
           onError: (err) => {
+            if (isStaleOrAborted()) return;
             setError(err.message);
             abortControllerRef.current = null;
           },
           onAbort: () => {
             abortStream();
-            abortControllerRef.current = null;
+            if (abortControllerRef.current === controller) {
+              abortControllerRef.current = null;
+            }
           },
         },
         controller.signal,

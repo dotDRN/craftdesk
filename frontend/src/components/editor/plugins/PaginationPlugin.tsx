@@ -64,9 +64,20 @@ export const PaginationPlugin = (): null => {
 
     let currentPage = 1;
     let currentHeightOnPage = 0;
+    let prevMarginBottom = 0;
 
     // Minimum space required for a heading plus at least two lines of following content
     const HEADING_ORPHAN_THRESHOLD = 110;
+
+    const advanceTallBlock = (blockTotalHeight: number) => {
+      if (blockTotalHeight > usableHeight) {
+        const pagesSpanned = Math.ceil(blockTotalHeight / usableHeight);
+        currentPage += pagesSpanned - 1;
+        currentHeightOnPage = blockTotalHeight % usableHeight || usableHeight;
+      } else {
+        currentHeightOnPage = blockTotalHeight;
+      }
+    };
 
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
@@ -88,11 +99,13 @@ export const PaginationPlugin = (): null => {
       if (isHeading && currentHeightOnPage > 0) {
         const remainingOnPage = usableHeight - currentHeightOnPage;
         if (remainingOnPage < HEADING_ORPHAN_THRESHOLD) {
-          const shift = remainingOnPage + deadZone;
+          // Compensate for adjacent vertical margin collapse between previous marginBottom and this marginTop
+          const shift = Math.max(0, remainingOnPage) + deadZone + prevMarginBottom;
           child.style.marginTop = `${shift}px`;
           child.setAttribute('data-page-break', 'true');
           currentPage += 1;
-          currentHeightOnPage = blockTotalHeight;
+          advanceTallBlock(blockTotalHeight);
+          prevMarginBottom = marginBottom;
           continue;
         }
       }
@@ -101,25 +114,24 @@ export const PaginationPlugin = (): null => {
       if (currentHeightOnPage > 0 && currentHeightOnPage + naturalHeight > usableHeight) {
         // Does not fit on current page -> push to top of next page
         const remainingOnPage = Math.max(0, usableHeight - currentHeightOnPage);
-        const shift = remainingOnPage + deadZone;
+        const shift = remainingOnPage + deadZone + prevMarginBottom;
         child.style.marginTop = `${shift}px`;
         child.setAttribute('data-page-break', 'true');
         currentPage += 1;
-        currentHeightOnPage = blockTotalHeight;
+        advanceTallBlock(blockTotalHeight);
       } else {
-        // Fits on current page
+        // Fits on current page (or starts on empty page)
         child.style.marginTop = '';
         child.removeAttribute('data-page-break');
 
-        // Handle case where a single block is taller than an entire page
         if (blockTotalHeight > usableHeight && currentHeightOnPage === 0) {
-          const pagesSpanned = Math.ceil(blockTotalHeight / usableHeight);
-          currentPage += pagesSpanned - 1;
-          currentHeightOnPage = blockTotalHeight % usableHeight || usableHeight;
+          advanceTallBlock(blockTotalHeight);
         } else {
           currentHeightOnPage += blockTotalHeight;
         }
       }
+
+      prevMarginBottom = marginBottom;
     }
 
     const totalPages = Math.max(1, currentPage);

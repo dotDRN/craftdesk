@@ -2,12 +2,11 @@ import React, { useEffect } from 'react';
 import { useLexicalComposerContext } from '@lexical/react/LexicalComposerContext';
 import {
   COMMAND_PRIORITY_EDITOR,
-  $createTextNode,
-  $insertNodes,
 } from 'lexical';
 import {
   APPLY_PROPOSAL_COMMAND,
   restoreSnapshotSelection,
+  insertProposalText,
 } from './proposalCommands';
 export type { ApplyProposalPayload } from './proposalCommands';
 import { useProposalStore } from '../../../stores/useProposalStore';
@@ -57,7 +56,7 @@ export const ProposalPlugin: React.FC = () => {
               return;
             }
 
-            $insertNodes([$createTextNode(proposedText)]);
+            insertProposalText(proposedText, editor);
           },
           { tag: 'ai-proposal-apply' },
         );

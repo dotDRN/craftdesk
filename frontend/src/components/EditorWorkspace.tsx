@@ -19,6 +19,7 @@ import {
 import { FileConflictError } from '../core/filesystem/FileConflictError';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
 import { BottomAIBar } from './editor/BottomAIBar';
+import { extractCanonicalPlainText } from '../features/formats/CanonicalDocument';
 
 export const EditorWorkspace = () => {
     const { 
@@ -166,11 +167,12 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                     if (import.meta.env.MODE !== 'test') {
                         const activeProjId = workspaceIndexSync.getCurrentProjectId();
                         if (activeProjId) {
+                            const indexableText = extractCanonicalPlainText(currentTab.canonicalContent);
                             workspaceIndexSync.syncDocument(
                                 activeProjId,
                                 currentTab.path,
                                 currentTab.name,
-                                snapshot,
+                                indexableText,
                                 writeResult.newLastModified
                             ).catch(() => {});
                         }
@@ -205,11 +207,18 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 if (import.meta.env.MODE !== 'test') {
                     const activeProjId = workspaceIndexSync.getCurrentProjectId();
                     if (activeProjId) {
+                        const ext = currentTab.name.includes('.')
+                            ? currentTab.name.slice(currentTab.name.lastIndexOf('.')).toLowerCase()
+                            : '.md';
+                        const indexableText =
+                            ext === '.rtf' || ext === '.html' || ext === '.htm'
+                                ? extractCanonicalPlainText(currentTab.canonicalContent)
+                                : normalizedExport;
                         workspaceIndexSync.syncDocument(
                             activeProjId,
                             currentTab.path,
                             currentTab.name,
-                            normalizedExport,
+                            indexableText,
                             writeResult.newLastModified
                         ).catch(() => {});
                     }

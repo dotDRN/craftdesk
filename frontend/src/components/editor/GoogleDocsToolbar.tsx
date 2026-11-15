@@ -418,6 +418,7 @@ export const GoogleDocsToolbar: React.FC = () => {
               if (next) {
                 setIsFontMenuOpen(false);
                 setIsAlignMenuOpen(false);
+                setIsPageSizeMenuOpen(false);
               }
               return next;
             })
@@ -696,6 +697,7 @@ export const GoogleDocsToolbar: React.FC = () => {
               if (next) {
                 setIsStyleMenuOpen(false);
                 setIsFontMenuOpen(false);
+                setIsPageSizeMenuOpen(false);
               }
               return next;
             })
@@ -877,7 +879,17 @@ export const GoogleDocsToolbar: React.FC = () => {
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setIsPageSizeMenuOpen((prev) => !prev)}
+              onClick={() =>
+                setIsPageSizeMenuOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setIsStyleMenuOpen(false);
+                    setIsFontMenuOpen(false);
+                    setIsAlignMenuOpen(false);
+                  }
+                  return next;
+                })
+              }
               data-testid="toolbar-page-size-dropdown"
               className="flex items-center gap-1 px-1.5 py-1 rounded text-xs text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               title="Page Size"

@@ -393,3 +393,201 @@ async def test_ollama_provider_chat_payload_and_num_ctx():
     assert payload["options"]["temperature"] == 0.4
     assert payload["options"]["num_ctx"] == 16384
     assert payload["think"] is False
+
+
+@pytest.mark.asyncio
+async def test_cross_document_docx_and_cross_conversation_universal_memory(
+    fts_client: AsyncClient,
+):
+    """
+    Verifies that:
+    1. Syncing a .docx document (even if passed as CanonicalDocument JSON AST) extracts clean prose.
+    2. Drafting a scene in AI Chat (/api/ai/chat) is accessible from the Interaction Bar (/api/ai/interact)
+       even when the Interaction Bar passes a different/unpersisted conversation_id and cursor-at-zero (0, 0).
+    3. Asking about other documents in the workspace includes the Workspace Document Inventory and
+       passages from all other indexed files (Ch 1.docx, New Ch.md, Ch 1.md).
+    """
+    capturing_provider = UniversalCapturingProvider(
+        response_tokens=[
+            "The",
+            " dark",
+            " forest",
+            " scene",
+            " features",
+            " a",
+            " cloaked",
+            " figure",
+            " by",
+            " the",
+            " stream.",
+        ]
+    )
+
+    class MockAIService:
+        def __init__(self):
+            self.prompt_builder = PromptBuilder()
+
+        async def get_active_provider(self):
+            return capturing_provider
+
+    app.dependency_overrides[get_ai_service] = lambda: MockAIService()
+
+    # 1. Resolve project
+    proj_resp = await fts_client.post(
+        "/api/projects/resolve",
+        json={
+            "name": "AI app testing",
+            "root_folder_name": "AI app testing",
+            "workspace_path": "D:/AI app testing",
+        },
+    )
+    assert proj_resp.status_code == 200
+    project_id = proj_resp.json()["id"]
+
+    # 2. Index Ch 1.docx (passing CanonicalDocument JSON to verify automatic plain-text sanitization)
+    docx_json = json.dumps(
+        {
+            "type": "document",
+            "children": [
+                {
+                    "type": "heading",
+                    "level": 1,
+                    "children": [{"type": "text", "text": "Chapter One"}],
+                },
+                {
+                    "type": "paragraph",
+                    "children": [
+                        {
+                            "type": "text",
+                            "text": "Aria stood at the edge of the obsidian cliff in Ch 1 docx.",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    await fts_client.post(
+        f"/api/projects/{project_id}/index/sync-document",
+        json={
+            "relative_path": "Ch 1.docx",
+            "filename": "Ch 1.docx",
+            "format_ext": ".docx",
+            "content": docx_json,
+            "last_modified_ms": 1000,
+        },
+    )
+
+    # 3. Index New Ch.md and Ch 1.md
+    await fts_client.post(
+        f"/api/projects/{project_id}/index/sync-document",
+        json={
+            "relative_path": "New Ch.md",
+            "filename": "New Ch.md",
+            "format_ext": ".md",
+            "content": "The lanterns flickered along the misty canal in New Ch.",
+            "last_modified_ms": 1000,
+        },
+    )
+    await fts_client.post(
+        f"/api/projects/{project_id}/index/sync-document",
+        json={
+            "relative_path": "Ch 1.md",
+            "filename": "Ch 1.md",
+            "format_ext": ".md",
+            "content": "Opening notes for Chapter 1 markdown file.",
+            "last_modified_ms": 1000,
+        },
+    )
+
+    # 4. Simulate drafting a scene in AI Chat (/api/ai/chat) without passing conversation_id
+    chat_resp = await fts_client.post(
+        "/api/ai/chat",
+        json={
+            "project_id": project_id,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Write a sample scene for this novel in the dark forest.",
+                }
+            ],
+        },
+    )
+    assert chat_resp.status_code == 200
+
+    # 5. Now switch to the Interaction Bar (/api/ai/interact) on Ch 1.md with cursor at (0, 0)
+    # and an unpersisted frontend conversation_id, and ask about the other files and the AI Chat scene!
+    capturing_provider.chat_calls.clear()
+    interact_resp = await fts_client.post(
+        "/api/ai/interact",
+        json={
+            "project_id": project_id,
+            "conversation_id": "unpersisted-local-conv-id",
+            "prompt": "Check the other documents in my workspace and the scene we wrote in the AI chat.",
+            "mode": "auto",
+            "editor_scope": {
+                "document_path": "Ch 1.md",
+                "scope_type": "full_document",
+                "selection_start": 0,
+                "selection_end": 0,
+                "surrounding_after": "Opening notes for Chapter 1 markdown file.",
+                "active_document_excerpt": "Opening notes for Chapter 1 markdown file. Additional paragraph in active doc.",
+            },
+        },
+    )
+    assert interact_resp.status_code == 200
+    assert len(capturing_provider.chat_calls) == 1
+    sys_prompt = capturing_provider.chat_calls[0]["messages"][0]["content"]
+
+    # Verify Workspace Document Inventory lists all 3 files
+    assert "WORKSPACE DOCUMENT INVENTORY (3 files indexed)" in sys_prompt
+    assert "Ch 1.docx" in sys_prompt
+    assert "New Ch.md" in sys_prompt
+    assert "Ch 1.md" in sys_prompt
+
+    # Verify sanitized plain text from Ch 1.docx and New Ch.md are both present (and NOT raw JSON)
+    assert "Aria stood at the edge of the obsidian cliff in Ch 1 docx." in sys_prompt
+    assert '{"type":"document"' not in sys_prompt
+    assert "The lanterns flickered along the misty canal in New Ch." in sys_prompt
+
+    # Verify active_document_excerpt was NOT skipped despite selection_start=0, selection_end=0
+    assert "Additional paragraph in active doc." in sys_prompt
+
+    # Verify the scene drafted in AI Chat (/api/ai/chat) is present in the Interaction Bar context!
+    assert "cloaked figure by the stream" in sys_prompt
+
+
+@pytest.mark.asyncio
+async def test_stream_interaction_aborts_cleanly_on_disconnect():
+    """Verify stream_interaction halts immediately when is_disconnected returns True."""
+    capturing_provider = UniversalCapturingProvider(
+        response_tokens=["Token1 ", "Token2 ", "Token3 ", "Token4 "]
+    )
+
+    class MockAIService:
+        def __init__(self):
+            self.prompt_builder = PromptBuilder()
+
+        async def get_active_provider(self):
+            return capturing_provider
+
+    token_count = 0
+
+    async def disconnect_after_first_token() -> bool:
+        return token_count >= 1
+
+    req = InteractRequest(prompt="Write a long story")
+    emitted_events = []
+    async for chunk in orchestrator_service.stream_interaction(
+        session=None,
+        req=req,
+        ai_service=MockAIService(),
+        is_disconnected=disconnect_after_first_token,
+    ):
+        for evt in parse_sse_events(chunk):
+            if evt["type"] == "token":
+                token_count += 1
+            emitted_events.append(evt)
+
+    token_events = [e for e in emitted_events if e["type"] == "token"]
+    assert len(token_events) == 1
+    assert not any(e["type"] == "done" for e in emitted_events)

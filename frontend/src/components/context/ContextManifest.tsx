@@ -48,12 +48,12 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
   }
 
   return (
-    <div className={`flex flex-col h-full bg-white select-none ${className}`}>
+    <div className={`flex flex-col h-full bg-[var(--bg-surface)] text-[var(--text-primary)] select-none ${className}`}>
       {/* Header */}
-      <div className="p-3.5 border-b border-gray-200 flex items-center justify-between bg-gray-50/70">
+      <div className="p-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--bg-canvas)]/50">
         <div className="flex items-center gap-2">
-          <Paperclip className="w-4 h-4 text-purple-600" />
-          <h2 className="text-xs font-bold uppercase tracking-wider text-gray-700">
+          <Paperclip className="w-4 h-4 text-[var(--accent-primary)]" />
+          <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
             AI Context Manifest
           </h2>
         </div>
@@ -63,7 +63,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
             type="button"
             onClick={importExternalFiles}
             disabled={loading}
-            className="p-1 text-gray-500 hover:text-purple-600 hover:bg-gray-200/60 rounded transition-colors cursor-pointer"
+            className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-subtle)] rounded transition-colors cursor-pointer"
             title="Import external text/markdown file"
             aria-label="Import external file"
           >
@@ -74,7 +74,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
             <button
               type="button"
               onClick={clearContext}
-              className="p-1 text-gray-400 hover:text-red-600 hover:bg-gray-200/60 rounded transition-colors cursor-pointer"
+              className="p-1 text-[var(--text-muted)] hover:text-[var(--status-error)] hover:bg-[var(--accent-subtle)] rounded transition-colors cursor-pointer"
               title="Clear all attached files"
               aria-label="Clear all attached files"
             >
@@ -108,9 +108,9 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
         )}
 
         {/* Token Budget Indicator */}
-        <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg space-y-2">
+        <div className="p-3 bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] rounded-lg space-y-2">
           <div className="flex items-center justify-between text-2xs">
-            <span className="font-medium text-gray-600">Token Budget</span>
+            <span className="font-medium text-[var(--text-secondary)]">Token Budget</span>
             <span
               data-testid="token-budget-badge"
               className={`px-1.5 py-0.5 rounded border text-3xs font-mono font-semibold ${badgeColor}`}
@@ -124,7 +124,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
             aria-valuenow={totalTokens}
             aria-valuemin={0}
             aria-valuemax={maxTokenLimit}
-            className="w-full bg-gray-200 rounded-full h-1.5 overflow-hidden"
+            className="w-full bg-[var(--border-subtle)] rounded-full h-1.5 overflow-hidden"
           >
             <div
               className={`h-full rounded-full transition-all duration-300 ${progressColor}`}
@@ -135,9 +135,9 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
           {isOverBudget && (
             <div
               role="alert"
-              className="flex items-start gap-1.5 pt-1 text-3xs text-red-600 font-medium leading-tight"
+              className="flex items-start gap-1.5 pt-1 text-3xs text-[var(--status-error)] font-medium leading-tight"
             >
-              <AlertTriangle className="w-3 h-3 shrink-0 text-red-500 mt-0.5" />
+              <AlertTriangle className="w-3 h-3 shrink-0 text-[var(--status-error)] mt-0.5" />
               <span>Context budget exceeded. Distant content will be truncated by model.</span>
             </div>
           )}
@@ -146,16 +146,16 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
         {/* Attached Files List / Chips */}
         <div>
           <div className="flex items-center justify-between mb-2">
-            <span className="text-2xs font-semibold text-gray-500 uppercase tracking-wider">
+            <span className="text-2xs font-semibold text-[var(--text-secondary)] uppercase tracking-wider">
               Pinned References ({attachedFiles.length})
             </span>
           </div>
 
           {attachedFiles.length === 0 ? (
-            <div className="text-center py-8 px-2 border border-dashed border-gray-200 rounded-lg bg-gray-50/50">
-              <FileText className="w-6 h-6 text-gray-300 mx-auto mb-1.5" />
-              <p className="text-xs font-medium text-gray-500">No reference files pinned</p>
-              <p className="text-3xs text-gray-400 mt-1 leading-normal max-w-48 mx-auto">
+            <div className="text-center py-8 px-2 border border-dashed border-[var(--border-subtle)] rounded-lg bg-[var(--bg-canvas)]/40">
+              <FileText className="w-6 h-6 text-[var(--text-muted)] mx-auto mb-1.5 opacity-60" />
+              <p className="text-xs font-medium text-[var(--text-secondary)]">No reference files pinned</p>
+              <p className="text-3xs text-[var(--text-muted)] mt-1 leading-normal max-w-48 mx-auto">
                 Hover over notes in the file explorer and click the pin icon to attach them to AI prompts.
               </p>
             </div>
@@ -165,18 +165,18 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
                 <div
                   key={file.path}
                   data-testid={`context-chip-${file.name}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-purple-50 hover:bg-purple-100/70 text-purple-900 border border-purple-200 rounded-full text-2xs transition-colors"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[var(--accent-subtle)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-full text-2xs transition-colors"
                   title={`${file.path} (~${file.estimatedTokens} tokens)`}
                 >
-                  <FileText className="w-3 h-3 text-purple-600 shrink-0" />
+                  <FileText className="w-3 h-3 text-[var(--accent-primary)] shrink-0" />
                   <span className="font-medium truncate max-w-[120px]">{file.name}</span>
-                  <span className="text-3xs text-purple-500 font-mono">
+                  <span className="text-3xs text-[var(--text-secondary)] font-mono">
                     ~{file.estimatedTokens}t
                   </span>
                   <button
                     type="button"
                     onClick={() => detachFile(file.path)}
-                    className="p-0.5 text-purple-400 hover:text-purple-800 hover:bg-purple-200/60 rounded-full transition-colors cursor-pointer"
+                    className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]/50 rounded-full transition-colors cursor-pointer"
                     title={`Unpin ${file.name}`}
                     aria-label={`Unpin ${file.name}`}
                   >
@@ -190,13 +190,13 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
       </div>
 
       {/* Footer Controls */}
-      <div className="p-3 border-t border-gray-200 bg-gray-50">
+      <div className="p-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50">
         <button
           type="button"
           onClick={() => setIsPreviewOpen(true)}
-          className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 rounded-md shadow-2xs transition-colors cursor-pointer"
+          className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium text-[var(--text-primary)] bg-[var(--bg-surface)] hover:bg-[var(--accent-subtle)] border border-[var(--border-subtle)] rounded-md shadow-2xs transition-colors cursor-pointer"
         >
-          <Eye className="w-3.5 h-3.5 text-gray-500" />
+          <Eye className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
           <span>Inspect Context</span>
         </button>
       </div>

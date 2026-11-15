@@ -1,4 +1,21 @@
 import { apiClient } from '../../api/client';
+import { sanitizeSnapshotToPlainText } from '../../features/formats/CanonicalDocument';
+
+const INDEXABLE_EXTENSIONS = [
+    '.md',
+    '.markdown',
+    '.txt',
+    '.docx',
+    '.rtf',
+    '.html',
+    '.htm',
+    '.fountain',
+];
+
+export function isIndexableFilename(filename: string): boolean {
+    const lower = filename.toLowerCase();
+    return INDEXABLE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
 
 export interface ProjectInfo {
     id: string;
@@ -71,6 +88,24 @@ export async function computeSHA256(text: string): Promise<string> {
 
 export class WorkspaceIndexSync {
     private currentProjectId: string | null = null;
+    private listeners = new Set<() => void>();
+
+    subscribe(listener: () => void): () => void {
+        this.listeners.add(listener);
+        return () => {
+            this.listeners.delete(listener);
+        };
+    }
+
+    notifyChange(): void {
+        for (const listener of this.listeners) {
+            try {
+                listener();
+            } catch {
+                // Ignore subscriber callback errors
+            }
+        }
+    }
 
     getCurrentProjectId(): string | null {
         if (this.currentProjectId) return this.currentProjectId;
@@ -89,6 +124,7 @@ export class WorkspaceIndexSync {
                 window.localStorage.removeItem('writing-studio:active-project-id');
             }
         }
+        this.notifyChange();
     }
 
     async resolveProject(
@@ -134,12 +170,13 @@ export class WorkspaceIndexSync {
     ): Promise<{ success: boolean; document_id: string; chunk_count: number; word_count: number }> {
         const dotIndex = filename.lastIndexOf('.');
         const formatExt = dotIndex !== -1 ? filename.substring(dotIndex).toLowerCase() : '.md';
+        const cleanContent = sanitizeSnapshotToPlainText(content);
 
         return (await apiClient.post(`/projects/${projectId}/index/sync-document`, {
             relative_path: relativePath,
             filename,
             format_ext: formatExt,
-            content,
+            content: cleanContent,
             last_modified_ms: lastModifiedMs ?? Date.now(),
         })) as { success: boolean; document_id: string; chunk_count: number; word_count: number };
     }
@@ -190,12 +227,14 @@ export class WorkspaceIndexSync {
         content: string,
         authority = 'user_confirmed'
     ): Promise<RetrievedMemoryPayload> {
-        return (await apiClient.post(`/projects/${projectId}/memories`, {
+        const res = (await apiClient.post(`/projects/${projectId}/memories`, {
             category,
             subject,
             content,
             authority,
         })) as RetrievedMemoryPayload;
+        this.notifyChange();
+        return res;
     }
 
     async listMemories(
@@ -209,6 +248,7 @@ export class WorkspaceIndexSync {
     async deleteMemory(projectId: string, memoryId: string): Promise<boolean> {
         try {
             await apiClient.delete(`/projects/${projectId}/memories/${encodeURIComponent(memoryId)}`);
+            this.notifyChange();
             return true;
         } catch {
             return false;
@@ -264,47 +304,76 @@ export class WorkspaceIndexSync {
     ): Promise<void> {
         if (!projectId || !rootFolder || !Array.isArray(rootFolder.children)) return;
 
-        const textFiles: any[] = [];
+        const indexableFiles: any[] = [];
         const walk = (nodes: any[]) => {
             for (const node of nodes) {
                 if (node && Array.isArray(node.children)) {
                     walk(node.children);
                 } else if (node && typeof node.name === 'string') {
-                    const lower = node.name.toLowerCase();
-                    if (lower.endsWith('.md') || lower.endsWith('.txt') || lower.endsWith('.markdown')) {
-                        textFiles.push(node);
+                    if (isIndexableFilename(node.name)) {
+                        indexableFiles.push(node);
                     }
                 }
             }
         };
         walk(rootFolder.children);
-        if (textFiles.length === 0) return;
+        if (indexableFiles.length === 0) return;
 
         try {
-            const manifestEntries: FileManifestEntry[] = textFiles.map((f) => ({
-                relative_path: f.path,
-                last_modified_ms: f.loadedLastModified || 0,
-            }));
+            const readCache = new Map<string, { content: string; lastModified: number }>();
+            const manifestEntries: FileManifestEntry[] = [];
 
-            const checkRes = await this.checkManifest(projectId, manifestEntries, false);
-            const staleSet = new Set(checkRes.stale_or_missing_paths || []);
-            const filesToSync = textFiles.filter((f) => staleSet.has(f.path));
-
-            for (const file of filesToSync) {
+            for (const file of indexableFiles) {
                 try {
                     const readRes = await readFileFn(file);
-                    if (readRes && readRes.content && readRes.content.trim().length > 0) {
+                    if (readRes && typeof readRes.content === 'string') {
+                        const cleanText = sanitizeSnapshotToPlainText(readRes.content);
+                        readCache.set(file.path, {
+                            content: cleanText,
+                            lastModified: readRes.lastModified || file.loadedLastModified || Date.now(),
+                        });
+                        const contentHash = await computeSHA256(cleanText);
+                        manifestEntries.push({
+                            relative_path: file.path,
+                            last_modified_ms: readRes.lastModified || file.loadedLastModified || 0,
+                            content_hash: contentHash,
+                        });
+                        continue;
+                    }
+                } catch {
+                    // Fallback to metadata-only manifest entry if pre-read fails
+                }
+                manifestEntries.push({
+                    relative_path: file.path,
+                    last_modified_ms: file.loadedLastModified || 0,
+                });
+            }
+
+            const checkRes = await this.checkManifest(projectId, manifestEntries, true);
+            const staleSet = new Set(checkRes.stale_or_missing_paths || []);
+            const filesToSync = indexableFiles.filter((f) => staleSet.has(f.path));
+
+            let syncedAny = false;
+            for (const file of filesToSync) {
+                try {
+                    const cached = readCache.get(file.path) ?? (await readFileFn(file));
+                    if (cached && cached.content && cached.content.trim().length > 0) {
                         await this.syncDocument(
                             projectId,
                             file.path,
                             file.name,
-                            readRes.content,
-                            readRes.lastModified
+                            cached.content,
+                            cached.lastModified
                         );
+                        syncedAny = true;
                     }
                 } catch {
                     // Continue syncing remaining files on individual read failure
                 }
+            }
+
+            if (syncedAny) {
+                this.embedProject(projectId).catch(() => {});
             }
         } catch {
             // Ignore background manifest errors

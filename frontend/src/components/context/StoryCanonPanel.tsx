@@ -40,6 +40,9 @@ export const StoryCanonPanel: React.FC = () => {
 
   useEffect(() => {
     loadMemories();
+    return workspaceIndexSync.subscribe(() => {
+      loadMemories();
+    });
   }, [loadMemories]);
 
   const handleAddCanon = async (e: React.FormEvent) => {

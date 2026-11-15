@@ -174,6 +174,7 @@ class VectorSearchService:
             if (
                 active_doc_path
                 and active_range
+                and active_range[1] > active_range[0]
                 and rel_path == active_doc_path
             ):
                 sel_start, sel_end = active_range

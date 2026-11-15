@@ -139,6 +139,7 @@ export const SelectionMenuPlugin: React.FC = () => {
     return () => {
       unregisterCommand();
       unregisterUpdate();
+      useProposalStore.getState().setLiveSelection?.(null);
     };
   }, [editor, updateSelection]);
 

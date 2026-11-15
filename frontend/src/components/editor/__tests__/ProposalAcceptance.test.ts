@@ -17,7 +17,13 @@ import type { HistoryState } from '@lexical/history';
 import {
   APPLY_PROPOSAL_COMMAND,
   restoreSnapshotSelection,
+  insertProposalText,
 } from '../plugins/proposalCommands';
+import { HeadingNode, QuoteNode } from '@lexical/rich-text';
+import { ListNode, ListItemNode } from '@lexical/list';
+import { CodeNode, CodeHighlightNode } from '@lexical/code';
+import { lexicalToCanonical } from '../../../features/editor/CanonicalLexicalConverter';
+import { DocxFormatAdapter } from '../../../features/formats/adapters/DocxFormatAdapter';
 import { ProposalPanel } from '../../proposal/ProposalPanel';
 import { useProposalStore } from '../../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
@@ -340,6 +346,60 @@ describe('Proposal Acceptance & Stale Protection', () => {
       // Panel closed
       expect(useProposalStore.getState().isPanelOpen).toBe(false);
       expect(useProposalStore.getState().activeSnapshot).toBeNull();
+    });
+  });
+
+  describe('Multi-Paragraph & DOCX Proposal Insertion', () => {
+    it('expands multi-line Markdown proposals into separate Lexical block nodes and exports valid DOCX paragraphs', async () => {
+      const richEditor = createEditor({
+        nodes: [HeadingNode, ListNode, ListItemNode, QuoteNode, CodeNode, CodeHighlightNode],
+      });
+
+      richEditor.update(
+        () => {
+          const rootNode = $getRoot();
+          rootNode.clear();
+          const emptyP = $createParagraphNode();
+          rootNode.append(emptyP);
+          emptyP.selectEnd();
+        },
+        { discrete: true },
+      );
+
+      richEditor.update(
+        () => {
+          insertProposalText(
+            '## Scene Revision\n\n**Captain Vance** paused.\nThe bells echoed across Oakhaven.\n\n- Cloak fastened\n- Lantern lit',
+            richEditor,
+          );
+        },
+        { discrete: true },
+      );
+
+      const children = richEditor.getEditorState().read(() =>
+        $getRoot()
+          .getChildren()
+          .map((n) => ({ type: n.getType(), text: n.getTextContent() })),
+      );
+
+      // Should create HeadingNode, two distinct ParagraphNodes, and a ListNode (no giant single TextNode with \n)
+      expect(children.length).toBe(4);
+      expect(children[0]).toEqual({ type: 'heading', text: 'Scene Revision' });
+      expect(children[1]).toEqual({ type: 'paragraph', text: 'Captain Vance paused.' });
+      expect(children[2]).toEqual({ type: 'paragraph', text: 'The bells echoed across Oakhaven.' });
+      expect(children[3].type).toBe('list');
+
+      // Ensure DOCX round-trip preserves all distinct blocks cleanly
+      const canonical = lexicalToCanonical(richEditor);
+      const docxAdapter = new DocxFormatAdapter();
+      const buffer = await docxAdapter.export(canonical);
+      const reimported = await docxAdapter.import(buffer);
+      const flatTexts = reimported.children.map((c) =>
+        'children' in c ? c.children.map((t) => ('text' in t ? t.text : '')).join('') : '',
+      );
+      expect(flatTexts.join(' ')).toContain('Scene Revision');
+      expect(flatTexts.join(' ')).toContain('Captain Vance paused.');
+      expect(flatTexts.join(' ')).toContain('The bells echoed across Oakhaven.');
     });
   });
 });

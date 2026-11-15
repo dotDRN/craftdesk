@@ -124,20 +124,21 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
         {/* Google Docs-Style Writing Canvas: Neutral desk background */}
         <div
           data-testid="editor-scroll-container"
-          className="flex-1 w-full flex justify-center overflow-y-auto p-6 sm:p-8 bg-[var(--bg-canvas)] relative transition-colors duration-150"
+          className="flex-1 w-full overflow-auto p-6 sm:p-8 pb-32 bg-[var(--bg-canvas)] relative transition-colors duration-150"
         >
+          <div className="min-w-full w-fit mx-auto flex justify-center">
           {layoutMode === 'continuous' ? (
             /* Mode A: Continuous writing mode — vertically expanding single page */
             <div
               data-testid="paper-sheet"
               style={{ zoom: `${zoomLevel}%` }}
-              className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out h-fit"
+              className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out h-fit overflow-x-hidden"
             >
               <RichTextPlugin
                 contentEditable={
                   <ContentEditable
                     data-testid="lexical-content-editable"
-                    className="min-h-[750px] outline-none text-[var(--text-primary)] text-base leading-relaxed break-words"
+                    className="min-h-[750px] outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] text-base leading-relaxed break-words [overflow-wrap:anywhere] lexical-prose-content"
                   />
                 }
                 placeholder={
@@ -175,14 +176,18 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
             /* Mode B: Paginated writing mode — discrete visual pages with margins, headers, and footers */
             <div
               data-testid="paginated-canvas-container"
-              style={{ zoom: `${zoomLevel}%`, width: `${pageConfig.width}px` }}
-              className="w-full max-w-3xl relative mx-auto transition-[max-width,background-color] duration-200 ease-in-out flex flex-col items-center"
+              style={{
+                zoom: `${zoomLevel}%`,
+                width: `${pageConfig.width}px`,
+                minHeight: `${pageCount * pageConfig.height + Math.max(0, pageCount - 1) * pageConfig.pageGap}px`,
+              }}
+              className="relative mx-auto shrink-0 overflow-x-hidden transition-[width,background-color] duration-200 ease-in-out flex flex-col items-center"
             >
               {/* Background Multi-Page Sheets Layer */}
               <div
                 data-testid="page-sheets-layer"
-                className="absolute top-0 left-0 w-full pointer-events-none flex flex-col z-0 select-none"
-                style={{ gap: `${pageConfig.pageGap}px` }}
+                className="absolute top-0 left-0 pointer-events-none flex flex-col z-0 select-none"
+                style={{ width: `${pageConfig.width}px`, gap: `${pageConfig.pageGap}px` }}
               >
                 {Array.from({ length: pageCount }).map((_, index) => {
                   const pageNum = index + 1;
@@ -195,7 +200,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                         width: `${pageConfig.width}px`,
                         height: `${pageConfig.height}px`,
                       }}
-                      className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs relative shrink-0 transition-colors duration-150"
+                      className="bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs relative shrink-0 overflow-hidden transition-colors duration-150"
                     >
                       {/* Page Header */}
                       <div
@@ -232,7 +237,8 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
 
               {/* Foreground Content Layer */}
               <div
-                className="relative z-10 w-full"
+                data-testid="paginated-foreground-layer"
+                className="relative z-10 box-border overflow-x-hidden"
                 style={{
                   width: `${pageConfig.width}px`,
                   paddingTop: `${pageConfig.marginTop}px`,
@@ -248,7 +254,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                       style={{
                         minHeight: `${usableHeight}px`,
                       }}
-                      className="outline-none text-[var(--text-primary)] text-base leading-relaxed break-words"
+                      className="outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] text-base leading-relaxed break-words [overflow-wrap:anywhere] lexical-prose-content"
                     />
                   }
                   placeholder={
@@ -290,6 +296,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
               </div>
             </div>
           )}
+          </div>
         </div>
       </div>
     </LexicalComposer>

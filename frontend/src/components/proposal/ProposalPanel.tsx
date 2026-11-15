@@ -18,6 +18,7 @@ import {
 import { useProposalStore } from '../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
+import { useChatStore } from '../../stores/useChatStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { APPLY_PROPOSAL_COMMAND } from '../editor/plugins/proposalCommands';
 import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
@@ -115,7 +116,8 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         'Improve phrasing, prose rhythm, and sensory details.';
 
       abortControllerRef.current?.abort();
-      abortControllerRef.current = new AbortController();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       setGenerating(true);
       setProposedText('');
@@ -139,7 +141,11 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         .join('\n\n');
 
       const activeProjectId = workspaceIndexSync.getCurrentProjectId();
-      const activeTabPath = useWorkspaceStore.getState().activeTabPath;
+      const activeTabPath =
+        activeSnapshot.documentPath || useWorkspaceStore.getState().activeTabPath;
+      const activeConvId = useChatStore.getState().activeConversationId;
+      const isStaleOrAborted = () =>
+        controller.signal.aborted || abortControllerRef.current !== controller;
 
       aiClient.streamRewrite(
         {
@@ -148,25 +154,42 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
           instruction: effectiveInstruction,
           context: fullContext || undefined,
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
+          ...(activeProjectId && activeConvId
+            ? { conversation_id: activeConvId }
+            : {}),
           ...(activeProjectId && activeTabPath
             ? { active_doc_path: activeTabPath }
+            : {}),
+          ...(activeProjectId &&
+          activeSnapshot.startOffset !== undefined &&
+          activeSnapshot.endOffset !== undefined &&
+          activeSnapshot.endOffset > activeSnapshot.startOffset
+            ? {
+                active_selection_start: activeSnapshot.startOffset,
+                active_selection_end: activeSnapshot.endOffset,
+              }
             : {}),
         },
         {
           onStart: () => {
+            if (isStaleOrAborted()) return;
             setGenerating(true);
           },
           onContextManifest: (manifest) => {
+            if (isStaleOrAborted()) return;
             setRagManifest(manifest);
           },
           onToken: (token) => {
+            if (isStaleOrAborted()) return;
             appendToken(token);
           },
           onDone: (fullText) => {
+            if (isStaleOrAborted()) return;
             setGenerating(false);
             setProposedText(fullText);
           },
           onError: (err) => {
+            if (isStaleOrAborted()) return;
             setError(err.message);
             setGenerating(false);
           },
@@ -174,7 +197,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
             setGenerating(false);
           },
         },
-        abortControllerRef.current.signal,
+        controller.signal,
       );
     },
     [activeSnapshot, activeOperationId, customInstruction, setGenerating, setProposedText, setError, appendToken],
@@ -329,35 +352,35 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
         <div
           role="dialog"
           aria-label="AI Proposal Review"
-          className={`fixed bottom-8 right-8 w-120 max-w-[calc(100vw-2rem)] max-h-[85vh] flex flex-col bg-white border border-gray-200 rounded-xl shadow-2xl z-40 overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-200 ${className}`}
+          className={`fixed bottom-8 right-8 w-120 max-w-[calc(100vw-2rem)] max-h-[85vh] flex flex-col bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-xl shadow-2xl z-40 overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-200 ${className}`}
         >
           {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3 bg-gray-50 border-b border-gray-200">
+          <div className="flex items-center justify-between px-4 py-3 bg-[var(--bg-canvas)]/60 border-b border-[var(--border-subtle)]">
             <div className="flex items-center gap-2.5">
-              <div className="p-1.5 bg-purple-100 text-purple-700 rounded-md">
+              <div className="p-1.5 bg-[var(--accent-subtle)] text-[var(--accent-primary)] rounded-md">
                 <OpIcon className="w-4 h-4" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-gray-800">
+                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                     AI Proposal Review
                   </h3>
                   <span
                     data-testid="operation-badge"
-                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-100 text-purple-700 border border-purple-200"
+                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--accent-subtle)] text-[var(--accent-text)] border border-[var(--border-subtle)]"
                   >
                     {currentOp.label}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 mt-0.5">
-                  <span className="text-2xs text-gray-400">
+                  <span className="text-2xs text-[var(--text-muted)]">
                     {isGenerating ? 'Streaming proposal...' : 'Review changes'}
                   </span>
-                  <span className="text-gray-300 text-2xs">•</span>
+                  <span className="text-[var(--border-subtle)] text-2xs">•</span>
                   <div className="flex items-center gap-1">
                     <label
                       htmlFor="operation-selector"
-                      className="text-[10px] text-gray-400 font-medium"
+                      className="text-[10px] text-[var(--text-muted)] font-medium"
                     >
                       Op:
                     </label>
@@ -369,7 +392,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
                       onChange={(e) =>
                         handleOperationChange(e.target.value as OperationId)
                       }
-                      className="text-[11px] bg-white border border-gray-200 rounded px-1.5 py-0.5 text-gray-700 font-medium hover:border-gray-300 focus:outline-none focus:ring-1 focus:ring-purple-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="text-[11px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded px-1.5 py-0.5 text-[var(--text-primary)] font-medium hover:border-[var(--accent-primary)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-primary)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {EDITING_OPERATIONS.map((op) => (
                         <option key={op.id} value={op.id}>
@@ -385,7 +408,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
             <button
               type="button"
               onClick={handleReject}
-              className="text-gray-400 hover:text-gray-600 p-1 rounded-md hover:bg-gray-100 transition-colors"
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1 rounded-md hover:bg-[var(--accent-subtle)] transition-colors cursor-pointer"
               title="Close (Escape)"
             >
               <X className="w-4 h-4" />
@@ -585,24 +608,24 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
                     <WordDiffView
                       original={activeSnapshot.originalText}
                       proposed={proposedText}
-                      className="bg-gray-50/50 p-3 rounded-lg border border-gray-100"
+                      className="bg-[var(--bg-canvas)]/50 text-[var(--text-primary)] p-3 rounded-lg border border-[var(--border-subtle)]"
                     />
                   )
                 ) : (
-                  <div className="font-serif text-sm text-gray-800 leading-relaxed whitespace-pre-wrap bg-gray-50/50 p-3 rounded-lg border border-gray-100">
+                  <div className="font-serif text-sm text-[var(--text-primary)] leading-relaxed whitespace-pre-wrap bg-[var(--bg-canvas)]/50 p-3 rounded-lg border border-[var(--border-subtle)]">
                     {hunks.length > 1 ? assembleAcceptedHunks(hunks) : proposedText}
                   </div>
                 )}
               </div>
             ) : (
-              <div className="text-center py-6 text-gray-400 text-xs">
+              <div className="text-center py-6 text-[var(--text-muted)] text-xs">
                 No proposal text available.
               </div>
             )}
           </div>
 
           {/* Footer Controls */}
-          <div className="flex items-center justify-between px-4 py-3 bg-gray-50 border-t border-gray-200">
+          <div className="flex items-center justify-between px-4 py-3 bg-[var(--bg-canvas)]/60 border-t border-[var(--border-subtle)]">
             <div>
               {isGenerating ? (
                 <button
@@ -617,10 +640,10 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleRetry}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:text-gray-900 hover:bg-gray-200/60 rounded-md transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] rounded-md transition-colors cursor-pointer"
                   title="Regenerate proposal"
                 >
-                  <RotateCcw className="w-3.5 h-3.5 text-gray-500" />
+                  <RotateCcw className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                   <span>Retry</span>
                 </button>
               )}
@@ -630,9 +653,9 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
               <button
                 type="button"
                 onClick={handleReject}
-                className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 hover:bg-gray-100 rounded-md transition-colors cursor-pointer"
+                className="px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:bg-[var(--accent-subtle)] rounded-md transition-colors cursor-pointer"
               >
-                Reject <span className="text-gray-400 font-mono text-2xs">(Esc)</span>
+                Reject <span className="text-[var(--text-muted)] font-mono text-2xs">(Esc)</span>
               </button>
 
               <button

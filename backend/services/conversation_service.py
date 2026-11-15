@@ -99,16 +99,16 @@ class ConversationService:
         session: AsyncSession,
         project_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
-        limit: int = 6,
+        limit: int = 8,
     ) -> Tuple[Optional[Conversation], List[Message]]:
-        """Retrieves the active conversation and its most recent verbatim turns for episodic memory."""
+        """Retrieves the active conversation and recent verbatim turns across the project for universal episodic memory."""
         conv: Optional[Conversation] = None
         if conversation_id and conversation_id.strip():
             res = await session.execute(
                 select(Conversation).where(Conversation.id == conversation_id.strip())
             )
             conv = res.scalars().first()
-        elif project_id and project_id.strip():
+        if not conv and project_id and project_id.strip():
             res = await session.execute(
                 select(Conversation)
                 .where(Conversation.project_id == project_id.strip())
@@ -116,18 +116,41 @@ class ConversationService:
             )
             conv = res.scalars().first()
 
-        if not conv:
+        recent_desc: List[Message] = []
+        seen_msg_ids: set[str] = set()
+
+        if conv:
+            res = await session.execute(
+                select(Message)
+                .where(Message.conversation_id == conv.id)
+                .order_by(Message.seq_num.desc())
+                .limit(limit)
+            )
+            for m in res.scalars().all():
+                recent_desc.append(m)
+                seen_msg_ids.add(m.id)
+
+        # Also include recent project-wide messages from other threads if budget allows
+        if project_id and project_id.strip() and len(recent_desc) < limit:
+            remaining = limit - len(recent_desc)
+            proj_msgs_res = await session.execute(
+                select(Message)
+                .where(Message.project_id == project_id.strip())
+                .order_by(Message.created_at.desc(), Message.seq_num.desc())
+                .limit(limit * 2)
+            )
+            for pm in proj_msgs_res.scalars().all():
+                if pm.id not in seen_msg_ids:
+                    recent_desc.append(pm)
+                    seen_msg_ids.add(pm.id)
+                    if len(recent_desc) >= limit + remaining:
+                        break
+
+        if not conv and not recent_desc:
             return None, []
 
-        res = await session.execute(
-            select(Message)
-            .where(Message.conversation_id == conv.id)
-            .order_by(Message.seq_num.desc())
-            .limit(limit)
-        )
-        recent_desc = list(res.scalars().all())
-        recent_desc.reverse()
-        return conv, recent_desc
+        recent_desc.sort(key=lambda m: (m.created_at or 0, m.seq_num or 0))
+        return conv, recent_desc[-limit:]
 
     async def append_message(
         self,

@@ -320,4 +320,41 @@ describe('aiClient - SSE Streaming & Abort Handling', () => {
     expect(onDone).toHaveBeenCalledWith('Fallback succeeded');
     expect(onError).not.toHaveBeenCalled();
   });
+
+  it('cancels active reader mid-stream when AbortSignal aborts after response headers arrive', async () => {
+    const controller = new AbortController();
+    const sseChunks = [
+      'data: {"type": "start"}\n\n',
+      'data: {"type": "token", "content": "First token "}\n\n',
+      'data: {"type": "token", "content": "Should not appear"}\n\n',
+      'data: {"type": "done"}\n\n',
+    ];
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(createMockStream(sseChunks), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+
+    const onToken = vi.fn(() => {
+      // Abort mid-stream as soon as the first token arrives
+      controller.abort();
+    });
+    const onDone = vi.fn();
+    const onAbort = vi.fn();
+    const onError = vi.fn();
+
+    await streamRewrite(
+      { selection: 'Mid-stream abort' },
+      { onToken, onDone, onAbort, onError },
+      controller.signal,
+    );
+
+    expect(onToken).toHaveBeenCalledTimes(1);
+    expect(onToken).toHaveBeenCalledWith('First token ');
+    expect(onAbort).toHaveBeenCalledTimes(1);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

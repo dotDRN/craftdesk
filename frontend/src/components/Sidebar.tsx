@@ -312,7 +312,7 @@ export const Sidebar = () => {
                     onClick={closeDialog}
                 >
                     <div 
-                        className="bg-white rounded-lg shadow-xl w-full max-w-sm p-4"
+                        className="bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg shadow-xl w-full max-w-sm p-4"
                         onClick={(e) => e.stopPropagation()}
                     >
                         <h3 className="font-semibold text-lg mb-4">
@@ -326,7 +326,7 @@ export const Sidebar = () => {
                         
                         <form onSubmit={handleDialogSubmit}>
                             {dialog.type.startsWith('delete') ? (
-                                <p className="text-gray-600 text-sm mb-4">
+                                <p className="text-[var(--text-secondary)] text-sm mb-4">
                                     Are you sure you want to delete <span className="font-semibold">"{dialog.target.name}"</span>?
                                     {dialog.type === 'deleteFolder' && ' This will permanently delete all contents.'}
                                     {hasUnsavedChanges(dialog.target) && ' WARNING: There are unsaved changes!'}

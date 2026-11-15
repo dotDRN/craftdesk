@@ -1,7 +1,11 @@
 import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
 import { get as idbGet, set as idbSet } from 'idb-keyval';
 import { formatRegistry } from '../features/formats/FormatRegistry';
-import { createEmptyDocument, type CanonicalDocument } from '../features/formats/CanonicalDocument';
+import {
+    createEmptyDocument,
+    extractCanonicalPlainText,
+    type CanonicalDocument,
+} from '../features/formats/CanonicalDocument';
 import { draftManager, type DraftRecord } from '../core/recovery/DraftManager';
 import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../core/filesystem/NativeFileSystemAdapter';
@@ -171,17 +175,41 @@ const buildNativeTree = async (rootPath: string): Promise<WorkspaceFolder> => {
     return convertEntryNodeToWorkspaceFolder(entryTree, null);
 };
 
+const readIndexableFileText = async (
+    file: WorkspaceFile
+): Promise<{ content: string; lastModified: number } | null> => {
+    if (!hasReadableFileTarget(file)) return null;
+    const adapter = formatRegistry.getAdapterForExtension(file.name);
+    const isBinaryFormat = Boolean(adapter?.isBinary);
+    const fsAdapter = getFileSystemAdapter(file);
+    const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: isBinaryFormat });
+    if (isBinaryFormat && adapter) {
+        if (res.binaryContent && res.binaryContent.byteLength > 0) {
+            const canonical = await adapter.import(res.binaryContent);
+            return {
+                content: extractCanonicalPlainText(canonical),
+                lastModified: res.lastModified,
+            };
+        }
+        return { content: '', lastModified: res.lastModified };
+    }
+    const lower = file.name.toLowerCase();
+    if ((lower.endsWith('.rtf') || lower.endsWith('.html') || lower.endsWith('.htm')) && adapter) {
+        const canonical = await adapter.import(res.content);
+        return {
+            content: extractCanonicalPlainText(canonical),
+            lastModified: res.lastModified,
+        };
+    }
+    return { content: res.content, lastModified: res.lastModified };
+};
+
 const triggerBackgroundWorkspaceSync = (rootFolder: WorkspaceFolder, workspacePath: string | null) => {
     if (import.meta.env.MODE === 'test') return;
     workspaceIndexSync
         .resolveProject(rootFolder.name, rootFolder.name, workspacePath)
         .then((proj) => {
-            return workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, async (file: WorkspaceFile) => {
-                if (!hasReadableFileTarget(file)) return null;
-                const fsAdapter = getFileSystemAdapter(file);
-                const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: false });
-                return { content: res.content, lastModified: res.lastModified };
-            });
+            return workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, readIndexableFileText);
         })
         .catch(() => {});
 };
@@ -340,7 +368,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         const { rootHandle, rootPath } = get();
         if (rootPath || typeof rootHandle === 'string') {
             try {
-                const rootFolder = await buildNativeTree(rootPath || rootHandle);
+                const targetPath = rootPath || rootHandle;
+                const rootFolder = await buildNativeTree(targetPath);
+                triggerBackgroundWorkspaceSync(rootFolder, targetPath);
                 set({ rootFolder });
             } catch (err) {
                 console.error("Failed to refresh native workspace", err);
@@ -350,6 +380,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         if (!rootHandle) return;
         try {
             const rootFolder = await buildTree(rootHandle);
+            triggerBackgroundWorkspaceSync(rootFolder, null);
             set({ rootFolder });
         } catch (err) {
             console.error("Failed to refresh workspace", err);
@@ -430,6 +461,16 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 ],
                 activeTabPath: file.path
             });
+
+            if (import.meta.env.MODE !== 'test') {
+                const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                const plainText = extractCanonicalPlainText(canonicalContent);
+                if (activeProjId && plainText.trim()) {
+                    workspaceIndexSync
+                        .syncDocument(activeProjId, file.path, file.name, plainText, diskTimestamp)
+                        .catch(() => {});
+                }
+            }
             return;
         }
 
@@ -471,6 +512,20 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             ],
             activeTabPath: file.path
         });
+
+        if (import.meta.env.MODE !== 'test') {
+            const activeProjId = workspaceIndexSync.getCurrentProjectId();
+            const lower = file.name.toLowerCase();
+            const indexableText =
+                lower.endsWith('.rtf') || lower.endsWith('.html') || lower.endsWith('.htm')
+                    ? extractCanonicalPlainText(canonicalContent)
+                    : normalizedDiskContent;
+            if (activeProjId && indexableText.trim()) {
+                workspaceIndexSync
+                    .syncDocument(activeProjId, file.path, file.name, indexableText, diskTimestamp)
+                    .catch(() => {});
+            }
+        }
     },
 
     resolveDraftRecovery: async (restore: boolean) => {
@@ -942,6 +997,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath,
                 }));
 
+                if (import.meta.env.MODE !== 'test') {
+                    const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                    if (activeProjId) {
+                        workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+                    }
+                }
                 await get().refreshWorkspace();
                 return;
             }
@@ -981,6 +1042,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath
             }));
             
+            if (import.meta.env.MODE !== 'test') {
+                const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                if (activeProjId) {
+                    workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+                }
+            }
             get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to rename file: " + e.message);
@@ -1126,6 +1193,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, false);
                 await draftManager.clearDraft(file.path);
                 get().closeTab(file.path);
+                if (import.meta.env.MODE !== 'test') {
+                    const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                    if (activeProjId) {
+                        workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+                    }
+                }
                 await get().refreshWorkspace();
                 return;
             }
@@ -1133,6 +1206,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             await file.parentHandle.removeEntry(file.name);
             await draftManager.clearDraft(file.path);
             get().closeTab(file.path);
+            if (import.meta.env.MODE !== 'test') {
+                const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                if (activeProjId) {
+                    workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+                }
+            }
             get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to delete file: " + e.message);

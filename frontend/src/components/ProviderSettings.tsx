@@ -193,8 +193,8 @@ export const ProviderSettings: React.FC = () => {
                                         data-testid={`provider-test-status-${provider.id}`}
                                         className={`mt-3 px-3 py-2 rounded-md text-xs flex items-center gap-2 border ${
                                             testResult.status === 'ok'
-                                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700'
-                                                : 'bg-red-500/10 border-red-500/30 text-red-700'
+                                                ? 'bg-emerald-500/10 border-emerald-500/30 text-[var(--status-success)]'
+                                                : 'bg-red-500/10 border-red-500/30 text-[var(--status-error)]'
                                         }`}
                                     >
                                         {testResult.status === 'ok' ? (

@@ -13,6 +13,41 @@ from retrieval.hybrid_retriever import HybridSearchResult, hybrid_retrieval_serv
 from retrieval.vector_service import EmbedCallback, vector_search_service
 
 
+def _extract_canonical_node_text(node: Dict[str, Any]) -> str:
+    if node.get("type") == "text":
+        return str(node.get("text", ""))
+    children = node.get("children") or []
+    parts = [_extract_canonical_node_text(c) for c in children if isinstance(c, dict)]
+    if node.get("type") == "list":
+        return "\n".join(parts)
+    return "".join(parts)
+
+
+def sanitize_indexable_content(raw: str) -> str:
+    """If content is a serialized CanonicalDocument JSON AST, extracts clean plain text."""
+    trimmed = raw.strip()
+    if trimmed.startswith('{"type":"document"') or trimmed.startswith('{"type": "document"'):
+        try:
+            parsed = json.loads(trimmed)
+            if isinstance(parsed, dict) and parsed.get("type") == "document":
+                blocks: List[str] = []
+                for el in parsed.get("children") or []:
+                    if not isinstance(el, dict):
+                        continue
+                    text = _extract_canonical_node_text(el)
+                    if not text.strip():
+                        continue
+                    if el.get("type") == "heading" and el.get("level"):
+                        lvl = max(1, min(6, int(el["level"])))
+                        blocks.append(f"{'#' * lvl} {text}")
+                    else:
+                        blocks.append(text)
+                return "\n\n".join(blocks)
+        except Exception:
+            pass
+    return raw
+
+
 class ProjectService:
     def __init__(self):
         self.chunker = StructuralChunker(target_tokens=350, max_tokens=500)
@@ -143,11 +178,12 @@ class ProjectService:
         """
         now_ms = int(time.time() * 1000)
         mtime = last_modified_ms if last_modified_ms is not None else now_ms
-        content_hash = compute_sha256(content)
+        clean_content = sanitize_indexable_content(content)
+        content_hash = compute_sha256(clean_content)
 
         # 1. Run StructuralChunker
         chunk_res = self.chunker.chunk_document(
-            text=content, filename=filename, relative_path=relative_path
+            text=clean_content, filename=filename, relative_path=relative_path
         )
         outline_json = json.dumps([vars(o) for o in chunk_res.outline])
 
@@ -191,11 +227,16 @@ class ProjectService:
 
         # 3. Insert new DocumentChunks (FTS5 trigger automatically synchronizes insert)
         for chunk in chunk_res.chunks:
+            breadcrumb = (
+                filename
+                if chunk.heading_breadcrumb == "Document"
+                else f"{filename} > {chunk.heading_breadcrumb}"
+            )
             c_row = DocumentChunk(
                 project_id=project_id,
                 document_id=doc.id,
                 chunk_index=chunk.chunk_index,
-                heading_breadcrumb=chunk.heading_breadcrumb,
+                heading_breadcrumb=breadcrumb,
                 content=chunk.content,
                 content_hash=chunk.content_hash,
                 start_char_offset=chunk.start_char_offset,

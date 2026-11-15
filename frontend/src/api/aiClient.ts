@@ -153,7 +153,14 @@ export type SSEEvent =
 export async function readEventStream(
   response: Response,
   callbacks: StreamCallbacks,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
   if (!response.ok) {
     let errorMsg = `HTTP ${response.status}: ${response.statusText}`;
     try {
@@ -185,14 +192,21 @@ export async function readEventStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
 
+  const onSignalAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onSignalAbort, { once: true });
+
   let buffer = '';
   let accumulatedText = '';
   let errorEmitted = false;
   let doneEmitted = false;
 
   const processRawEvent = (rawBlock: string): boolean => {
+    if (signal?.aborted) return true;
     const lines = rawBlock.split(/\r?\n/);
     for (const line of lines) {
+      if (signal?.aborted) return true;
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) continue;
 
@@ -257,21 +271,50 @@ export async function readEventStream(
 
   try {
     while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
       const { done, value } = await reader.read();
+
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
 
       while (buffer.includes('\n\n')) {
+        if (signal?.aborted) {
+          const abortErr = new Error('The operation was aborted.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         const boundary = buffer.indexOf('\n\n');
         const rawEvent = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
 
         const stop = processRawEvent(rawEvent);
         if (stop) {
+          if (signal?.aborted) {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
           return accumulatedText;
         }
       }
+    }
+
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
 
     // Flush any remaining buffered content
@@ -280,11 +323,12 @@ export async function readEventStream(
       processRawEvent(buffer);
     }
 
-    if (!doneEmitted && !errorEmitted) {
+    if (!doneEmitted && !errorEmitted && !signal?.aborted) {
       doneEmitted = true;
       callbacks.onDone?.(accumulatedText);
     }
   } finally {
+    signal?.removeEventListener('abort', onSignalAbort);
     try {
       reader.releaseLock();
     } catch {
@@ -343,7 +387,7 @@ export async function streamRewrite(
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
-    await readEventStream(response, callbacks);
+    await readEventStream(response, callbacks, signal);
   } catch (err: any) {
     if (err?.name === 'AbortError' || signal?.aborted) {
       callbacks.onAbort?.();
@@ -389,7 +433,7 @@ export async function streamChat(
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
-    await readEventStream(response, callbacks);
+    await readEventStream(response, callbacks, signal);
   } catch (err: any) {
     if (err?.name === 'AbortError' || signal?.aborted) {
       callbacks.onAbort?.();
@@ -436,7 +480,7 @@ export async function streamInteract(
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
-    await readEventStream(response, callbacks);
+    await readEventStream(response, callbacks, signal);
   } catch (err: any) {
     if (err?.name === 'AbortError' || signal?.aborted) {
       callbacks.onAbort?.();

@@ -370,4 +370,82 @@ describe('Editor Layout & Pagination Subsystem', () => {
       expect(useUIStore.getState().pageCount).toBe(2);
     }
   });
+
+  it('keeps paginated canvas, paper sheets, and foreground content layer at exact page width with overflow wrapping', async () => {
+    act(() => {
+      useUIStore.getState().setLayoutMode('paginated');
+      useUIStore.getState().setPageSize('A4');
+    });
+
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{
+            type: 'document',
+            children: [
+              {
+                type: 'paragraph',
+                children: [{ type: 'text', text: 'A'.repeat(200) }],
+              },
+            ],
+          }}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const canvas = container.querySelector('[data-testid="paginated-canvas-container"]') as HTMLElement;
+    const sheet = container.querySelector('[data-testid="paper-sheet"]') as HTMLElement;
+    const foreground = container.querySelector('[data-testid="paginated-foreground-layer"]') as HTMLElement;
+    const editable = container.querySelector('[data-testid="lexical-content-editable"]') as HTMLElement;
+
+    expect(canvas.style.width).toBe('794px');
+    expect(sheet.style.width).toBe('794px');
+    expect(foreground.style.width).toBe('794px');
+    expect(sheet.className).not.toContain('max-w-3xl');
+    expect(canvas.className).not.toContain('max-w-3xl');
+    expect(sheet.className).toContain('overflow-hidden');
+    expect(foreground.className).toContain('overflow-x-hidden');
+    expect(editable.className).toContain('[overflow-wrap:anywhere]');
+    expect(editable.className).toContain('lexical-prose-content');
+  });
+
+  it('calculates total pages accurately when a pushed block spans multiple pages', async () => {
+    act(() => {
+      useUIStore.getState().setLayoutMode('paginated');
+      useUIStore.getState().setPageSize('A4'); // usableHeight = 979
+    });
+
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{
+            type: 'document',
+            children: [
+              { type: 'paragraph', children: [{ type: 'text', text: 'Intro' }] },
+              { type: 'paragraph', children: [{ type: 'text', text: 'Massive pasted block' }] },
+            ],
+          }}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const contentEditable = container.querySelector('[data-testid="lexical-content-editable"]');
+    const children = contentEditable?.children;
+    expect(children?.length).toBe(2);
+
+    if (children && children.length === 2) {
+      // Child 0 leaves 679px on page 1; child 1 (1400px > 979px usableHeight) pushes to page 2 and spans onto page 3
+      Object.defineProperty(children[0], 'offsetHeight', { value: 300, configurable: true });
+      Object.defineProperty(children[1], 'offsetHeight', { value: 1400, configurable: true });
+
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(r));
+      });
+
+      expect(useUIStore.getState().pageCount).toBe(3);
+    }
+  });
 });
