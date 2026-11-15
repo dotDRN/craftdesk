@@ -1,0 +1,500 @@
+export interface ContextSourceCitation {
+  source_type: 'chunk' | 'memory' | 'explicit' | 'conversation' | 'web' | 'pin';
+  label: string;
+  relative_path?: string | null;
+  heading_breadcrumb?: string | null;
+  score?: number;
+  token_count?: number;
+  preview?: string;
+}
+
+export interface ContextManifestPayload {
+  sources: ContextSourceCitation[];
+  retrieval_mode: string;
+  total_tokens: number;
+}
+
+export interface WebSourceItem {
+  title: string;
+  url: string;
+  snippet: string;
+  source?: string;
+}
+
+export interface ProposalEventPayload {
+  operation_type: 'replace_selection' | 'insert_at_cursor';
+  original_text: string;
+  proposed_text: string;
+  rationale?: string;
+  document_path?: string | null;
+}
+
+export interface IntentEventPayload {
+  capability: string;
+  emits_proposal: boolean;
+  proposal_operation?: string | null;
+  needs_web_search?: boolean;
+  tools_used?: string[];
+}
+
+export interface SavedMemoryPayload {
+  id: string;
+  project_id: string;
+  category: string;
+  subject: string;
+  content: string;
+  authority: string;
+  status: string;
+  supersedes_id?: string | null;
+}
+
+export interface StreamCallbacks {
+  onStart?: () => void;
+  onIntent?: (intent: IntentEventPayload) => void;
+  onContextManifest?: (manifest: ContextManifestPayload) => void;
+  onWebSources?: (sources: WebSourceItem[]) => void;
+  onMemorySaved?: (memory: SavedMemoryPayload) => void;
+  onProposal?: (proposal: ProposalEventPayload) => void;
+  onToken?: (token: string) => void;
+  onDone?: (fullText: string, meta?: { conversation_id?: string; message_id?: string }) => void;
+  onError?: (error: Error) => void;
+  onAbort?: () => void;
+}
+
+export interface RewriteRequestPayload {
+  selection: string;
+  operation?: string;
+  instruction?: string;
+  context?: string;
+  temperature?: number;
+  project_id?: string;
+  conversation_id?: string;
+  active_doc_path?: string;
+  active_selection_start?: number;
+  active_selection_end?: number;
+  allow_web_search?: boolean;
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface ChatRequestPayload {
+  messages: ChatMessage[];
+  context?: string;
+  temperature?: number;
+  project_id?: string;
+  conversation_id?: string;
+  active_doc_path?: string;
+  active_document_excerpt?: string;
+  active_selection_start?: number;
+  active_selection_end?: number;
+  allow_web_search?: boolean;
+}
+
+export interface EditorScopePayload {
+  document_path?: string | null;
+  scope_type?: 'selection' | 'block_range' | 'insert_at_cursor' | 'full_document' | 'none';
+  selected_text?: string | null;
+  surrounding_before?: string | null;
+  surrounding_after?: string | null;
+  selection_start?: number | null;
+  selection_end?: number | null;
+  section_heading?: string | null;
+  active_document_excerpt?: string | null;
+  buffer_version?: number | null;
+}
+
+export type InteractMode =
+  | 'auto'
+  | 'edit'
+  | 'create'
+  | 'ask'
+  | 'brainstorm'
+  | 'analyze'
+  | 'retrieve'
+  | 'research'
+  | 'remember';
+
+export interface InteractRequestPayload {
+  prompt: string;
+  project_id?: string | null;
+  conversation_id?: string | null;
+  mode?: InteractMode;
+  operation_id?: string | null;
+  editor_scope?: EditorScopePayload | null;
+  explicit_context?: string | null;
+  messages?: ChatMessage[] | null;
+  allow_web_search?: boolean;
+  temperature?: number | null;
+}
+
+export type SSEEvent =
+  | { type: 'start'; task_type?: string; tools_used?: string[] }
+  | ({ type: 'intent' } & IntentEventPayload)
+  | {
+      type: 'context_manifest';
+      sources: ContextSourceCitation[];
+      retrieval_mode: string;
+      total_tokens: number;
+    }
+  | { type: 'web_sources'; results: WebSourceItem[] }
+  | { type: 'memory_saved'; memory: SavedMemoryPayload }
+  | ({ type: 'proposal' } & ProposalEventPayload)
+  | { type: 'token'; content: string }
+  | { type: 'done'; conversation_id?: string; message_id?: string }
+  | { type: 'error'; message: string };
+
+/**
+ * Reads a Server-Sent Events (SSE) stream from a fetch Response, invoking lifecycle callbacks.
+ * Handles boundary splitting, JSON event decoding, and error propagation.
+ */
+export async function readEventStream(
+  response: Response,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  if (!response.ok) {
+    let errorMsg = `HTTP ${response.status}: ${response.statusText}`;
+    try {
+      const errorBody = await response.text();
+      try {
+        const errorJson = JSON.parse(errorBody);
+        errorMsg = errorJson.detail || errorJson.message || errorBody;
+      } catch {
+        if (errorBody) errorMsg = errorBody;
+      }
+    } catch {
+      // Ignore text decoding failure on error response
+    }
+    const err = new Error(errorMsg) as Error & { _emitted?: boolean };
+    err._emitted = true;
+    callbacks.onError?.(err);
+    throw err;
+  }
+
+  if (!response.body) {
+    const err = new Error('Response body is null or not readable') as Error & {
+      _emitted?: boolean;
+    };
+    err._emitted = true;
+    callbacks.onError?.(err);
+    throw err;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+
+  const onSignalAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onSignalAbort, { once: true });
+
+  let buffer = '';
+  let accumulatedText = '';
+  let errorEmitted = false;
+  let doneEmitted = false;
+
+  const processRawEvent = (rawBlock: string): boolean => {
+    if (signal?.aborted) return true;
+    const lines = rawBlock.split(/\r?\n/);
+    for (const line of lines) {
+      if (signal?.aborted) return true;
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+
+      const jsonStr = trimmed.slice(5).trim();
+      if (!jsonStr) continue;
+
+      try {
+        const data: SSEEvent = JSON.parse(jsonStr);
+        if (data.type === 'start') {
+          callbacks.onStart?.();
+        } else if (data.type === 'intent') {
+          callbacks.onIntent?.({
+            capability: data.capability,
+            emits_proposal: data.emits_proposal,
+            proposal_operation: data.proposal_operation,
+            needs_web_search: data.needs_web_search,
+            tools_used: data.tools_used,
+          });
+        } else if (data.type === 'context_manifest') {
+          callbacks.onContextManifest?.({
+            sources: data.sources || [],
+            retrieval_mode: data.retrieval_mode || 'fts5',
+            total_tokens: data.total_tokens || 0,
+          });
+        } else if (data.type === 'web_sources') {
+          callbacks.onWebSources?.(data.results || []);
+        } else if (data.type === 'memory_saved') {
+          callbacks.onMemorySaved?.(data.memory);
+        } else if (data.type === 'proposal') {
+          callbacks.onProposal?.({
+            operation_type: data.operation_type || 'replace_selection',
+            original_text: data.original_text || '',
+            proposed_text: data.proposed_text || '',
+            rationale: data.rationale,
+            document_path: data.document_path,
+          });
+        } else if (data.type === 'token') {
+          accumulatedText += data.content;
+          callbacks.onToken?.(data.content);
+        } else if (data.type === 'done') {
+          doneEmitted = true;
+          if (data.conversation_id || data.message_id) {
+            callbacks.onDone?.(accumulatedText, {
+              conversation_id: data.conversation_id,
+              message_id: data.message_id,
+            });
+          } else {
+            callbacks.onDone?.(accumulatedText);
+          }
+        } else if (data.type === 'error') {
+          errorEmitted = true;
+          const err = new Error(data.message || 'AI streaming error');
+          callbacks.onError?.(err);
+          return true; // Stop processing further events
+        }
+      } catch {
+        // Ignore unparseable or non-JSON SSE heartbeat data
+      }
+    }
+    return false;
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const { done, value } = await reader.read();
+
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+
+      while (buffer.includes('\n\n')) {
+        if (signal?.aborted) {
+          const abortErr = new Error('The operation was aborted.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        const boundary = buffer.indexOf('\n\n');
+        const rawEvent = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+
+        const stop = processRawEvent(rawEvent);
+        if (stop) {
+          if (signal?.aborted) {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          return accumulatedText;
+        }
+      }
+    }
+
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    // Flush any remaining buffered content
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processRawEvent(buffer);
+    }
+
+    if (!doneEmitted && !errorEmitted && !signal?.aborted) {
+      doneEmitted = true;
+      callbacks.onDone?.(accumulatedText);
+    }
+  } finally {
+    signal?.removeEventListener('abort', onSignalAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader may already be closed or released
+    }
+  }
+
+  return accumulatedText;
+}
+
+const DEFAULT_BACKEND_ORIGIN =
+  (typeof import.meta !== 'undefined' &&
+    (import.meta as { env?: Record<string, string> }).env?.VITE_API_ORIGIN) ||
+  'http://localhost:8000';
+
+function shouldFallbackToBackendOrigin(
+  baseUrl: string | undefined,
+  response: Response,
+): boolean {
+  if (baseUrl || response.status !== 404) return false;
+  const contentType = response.headers?.get('content-type') || '';
+  return !contentType.includes('application/json');
+}
+
+/**
+ * Initiates an AI rewrite request and streams SSE tokens with lifecycle callbacks.
+ */
+export async function streamRewrite(
+  payload: RewriteRequestPayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = baseUrl
+    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/rewrite`
+    : '/api/ai/rewrite';
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/rewrite`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks, signal);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
+/**
+ * Initiates an AI chat request and streams SSE tokens with lifecycle callbacks.
+ */
+export async function streamChat(
+  payload: ChatRequestPayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = baseUrl
+    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/chat`
+    : '/api/ai/chat';
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/chat`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks, signal);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
+/**
+ * Initiates a Universal AI Orchestrator interaction request (POST /api/ai/interact)
+ * supporting all workspace intents, 5-tier memory, online web search, and proposals.
+ */
+export async function streamInteract(
+  payload: InteractRequestPayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = baseUrl
+    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact`
+    : '/api/ai/interact';
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks, signal);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
+export const aiClient = {
+  streamRewrite,
+  streamChat,
+  streamInteract,
+  readEventStream,
+};

@@ -1,0 +1,52 @@
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from database.database import init_db
+from api.routes import providers, projects, conversations
+from api.routes.ai import ai_router
+from config.settings import settings
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: Initialize the database tables
+    await init_db()
+    yield
+    # Shutdown
+
+
+app = FastAPI(
+    title="Local AI Writing Studio",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# Configure CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include API routes
+app.include_router(providers.router, prefix="/api")
+app.include_router(projects.router, prefix="/api")
+app.include_router(conversations.router, prefix="/api")
+app.include_router(ai_router)
+
+
+@app.get("/api/hello")
+async def hello():
+    return {"message": "Backend is running"}
+
+
+@app.get("/health")
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "version": app.version,
+        "environment": settings.environment,
+    }

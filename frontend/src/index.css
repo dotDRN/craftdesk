@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+/* Constrain pasted blocks, code, URLs, and tables strictly within editor page margins */
+.lexical-prose-content,
+.lexical-prose-content > * {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.lexical-prose-content pre,
+.lexical-prose-content code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.lexical-prose-content img,
+.lexical-prose-content table {
+  max-width: 100%;
+}
+
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #F8F9FA;
+  --bg-surface: #FFFFFF;
+  --bg-canvas: #F1F3F4;
+  --bg-page: #FFFFFF;
+  --text-primary: #202124;
+  --text-secondary: #5F6368;
+  --text-muted: #80868B;
+  --border-subtle: #DADCE0;
+  --border-focus: #1A73E8;
+  --accent-primary: #1A73E8;
+  --accent-hover: #1557B0;
+  --accent-subtle: #E8F0FE;
+  --accent-text: #1967D2;
+  --status-success: #1E8E3E;
+  --status-warning: #F9AB00;
+  --status-error: #D93025;
+  --scrollbar-thumb: rgba(95, 99, 104, 0.28);
+  --scrollbar-thumb-hover: rgba(95, 99, 104, 0.48);
+  --shadow-page: 0 1px 3px rgba(60,64,67,0.15), 0 1px 2px rgba(60,64,67,0.06);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #121316;
+  --bg-surface: #1A1D21;
+  --bg-canvas: #16181C;
+  --bg-page: #1E2227;
+  --text-primary: #E8EAED;
+  --text-secondary: #9AA0A6;
+  --text-muted: #5F6368;
+  --border-subtle: #2D3139;
+  --border-focus: #8AB4F8;
+  --accent-primary: #8AB4F8;
+  --accent-hover: #AECBFA;
+  --accent-subtle: #1E2E4A;
+  --accent-text: #D2E3FC;
+  --status-success: #81C995;
+  --status-warning: #FDD663;
+  --status-error: #F28B82;
+  --scrollbar-thumb: rgba(154, 160, 166, 0.25);
+  --scrollbar-thumb-hover: rgba(154, 160, 166, 0.46);
+  --shadow-page: 0 2px 6px rgba(0,0,0,0.4);
+}
+
+[data-theme="sepia"] {
+  color-scheme: light;
+  --bg-app: #F2ECE4;
+  --bg-surface: #E8E0D5;
+  --bg-canvas: #EDE4D8;
+  --bg-page: #FAF7F2;
+  --text-primary: #2C241E;
+  --text-secondary: #6B5E55;
+  --text-muted: #94877D;
+  --border-subtle: #D9CEBF;
+  --border-focus: #A05A2C;
+  --accent-primary: #A05A2C;
+  --accent-hover: #7D441F;
+  --accent-subtle: #F5EBE1;
+  --accent-text: #82441D;
+  --status-success: #43734A;
+  --status-warning: #BA7D18;
+  --status-error: #B03A2E;
+  --scrollbar-thumb: rgba(107, 94, 85, 0.28);
+  --scrollbar-thumb-hover: rgba(107, 94, 85, 0.48);
+  --shadow-page: 0 1px 3px rgba(44,36,30,0.1);
+}
+
+[data-theme="sage"] {
+  color-scheme: light;
+  --bg-app: #EBF0EC;
+  --bg-surface: #DFE7E0;
+  --bg-canvas: #E5ECE6;
+  --bg-page: #F6F9F6;
+  --text-primary: #1D2E24;
+  --text-secondary: #55685B;
+  --text-muted: #7E9484;
+  --border-subtle: #C8D6CA;
+  --border-focus: #2E6E4D;
+  --accent-primary: #2E6E4D;
+  --accent-hover: #225139;
+  --accent-subtle: #E2EFE6;
+  --accent-text: #24573D;
+  --status-success: #2E6E4D;
+  --status-warning: #B38600;
+  --status-error: #A83232;
+  --scrollbar-thumb: rgba(85, 104, 91, 0.28);
+  --scrollbar-thumb-hover: rgba(85, 104, 91, 0.48);
+  --shadow-page: 0 1px 3px rgba(29,46,36,0.1);
+}
+
+/* Global theme color transitions */
+html, body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+/* Theme-matched custom scrollbars across all scrollable containers */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 150ms ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--accent-primary);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Native Print / Vector PDF Stylesheet */
+@media print {
+  @page {
+    margin: 20mm;
+  }
+
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    color: #000000 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Hide all application chrome, toolbars, sidebars, tabs, status bar, and page gap dividers */
+  [data-testid="left-sidebar"],
+  [data-testid="document-tab-bar"],
+  [data-testid="google-docs-toolbar"],
+  [data-testid="status-bar"],
+  [data-testid="page-break-gap"],
+  .no-print {
+    display: none !important;
+  }
+
+  /* Allow the editor workspace and scroll container to expand across all printed pages */
+  [data-testid="editor-workspace"],
+  [data-testid="editor-scroll-container"] {
+    background: #ffffff !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Render paper sheet cleanly for print without shadows or artificial minimum height */
+  [data-testid="paper-sheet"] {
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  [data-testid="lexical-content-editable"] {
+    color: #000000 !important;
+  }
+
+  [data-testid="lexical-content-editable"] h1,
+  [data-testid="lexical-content-editable"] h2,
+  [data-testid="lexical-content-editable"] h3,
+  [data-testid="lexical-content-editable"] h4,
+  [data-testid="lexical-content-editable"] h5,
+  [data-testid="lexical-content-editable"] h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  [data-testid="lexical-content-editable"] blockquote,
+  [data-testid="lexical-content-editable"] pre {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+

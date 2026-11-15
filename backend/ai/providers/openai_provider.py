@@ -1,0 +1,430 @@
+import json
+from typing import AsyncGenerator, Optional, Any, Dict
+import httpx
+
+from .base import BaseAIProvider
+from .options import AIRequestOptions
+from .exceptions import (
+    AIProviderError,
+    AIProviderConnectionError,
+    AIProviderTimeoutError,
+)
+
+DEFAULT_OPENAI_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+
+
+class OpenAICompatibleProvider(BaseAIProvider):
+    """Hardened OpenAI-compatible provider with typed request options and resource cleanup."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: Optional[httpx.Timeout] = None,
+    ):
+        self.base_url = (
+            base_url.rstrip("/") if base_url else "https://api.openai.com/v1"
+        )
+        self.api_key = api_key or ""
+        self.model = model
+        self.timeout = timeout or DEFAULT_OPENAI_TIMEOUT
+        self.headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _build_payload(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        options: Optional[AIRequestOptions] = None,
+        stream: bool = False,
+    ) -> Dict[str, Any]:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": stream,
+        }
+
+        if options:
+            if options.temperature is not None:
+                payload["temperature"] = options.temperature
+            if options.top_p is not None:
+                payload["top_p"] = options.top_p
+            if options.max_tokens is not None:
+                payload["max_tokens"] = options.max_tokens
+            if options.stop_sequences:
+                payload["stop"] = options.stop_sequences
+
+        return payload
+
+    def _build_chat_payload(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+        stream: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": stream,
+        }
+        if options:
+            if options.temperature is not None:
+                payload["temperature"] = options.temperature
+            if options.top_p is not None:
+                payload["top_p"] = options.top_p
+            if options.max_tokens is not None:
+                payload["max_tokens"] = options.max_tokens
+            if options.stop_sequences:
+                payload["stop"] = options.stop_sequences
+        return payload
+
+    async def chat(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> str:
+        payload = self._build_chat_payload(messages, options=options, stream=False)
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers,
+                    json=payload,
+                )
+                response.raise_for_status()
+                try:
+                    data = response.json()
+                    return str(data["choices"][0]["message"]["content"])
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise AIProviderError(
+                        f"Malformed response from OpenAI-compatible endpoint: {exc}"
+                    ) from exc
+        except httpx.ConnectError as exc:
+            raise AIProviderConnectionError(
+                f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise AIProviderTimeoutError(
+                f"OpenAI request timed out: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"OpenAI HTTP error: {exc}") from exc
+
+    async def chat_stream(
+        self,
+        messages: list[Dict[str, str]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[str, None]:
+        payload = self._build_chat_payload(messages, options=options, stream=True)
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        headers=self.headers,
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict):
+                                    err_obj = err_data.get("error")
+                                    if isinstance(err_obj, dict):
+                                        detail = str(err_obj.get("message", ""))
+                                    elif err_obj:
+                                        detail = str(err_obj)
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            if detail:
+                                raise AIProviderError(
+                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                )
+                        response.raise_for_status()
+                        try:
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("data: "):
+                                    json_str = line[6:]
+                                    if json_str.strip() == "[DONE]":
+                                        break
+                                    try:
+                                        data = json.loads(json_str)
+                                        delta = data["choices"][0].get("delta", {})
+                                        content = delta.get("content", "")
+                                        if content:
+                                            yield content
+                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                        continue
+                        finally:
+                            await response.aclose()
+                except httpx.ConnectError as exc:
+                    raise AIProviderConnectionError(
+                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise AIProviderTimeoutError(
+                        f"OpenAI stream timed out: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise AIProviderError(
+                        f"OpenAI HTTP error during streaming: {exc}"
+                    ) from exc
+        except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
+            raise
+        except Exception as exc:
+            raise AIProviderError(f"Unexpected error in OpenAI stream: {exc}") from exc
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        options: Optional[AIRequestOptions] = None,
+    ) -> str:
+        payload = self._build_payload(
+            prompt, system_prompt=system_prompt, options=options, stream=False
+        )
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers,
+                    json=payload,
+                )
+                response.raise_for_status()
+                try:
+                    data = response.json()
+                    return str(data["choices"][0]["message"]["content"])
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise AIProviderError(
+                        f"Malformed response from OpenAI-compatible endpoint: {exc}"
+                    ) from exc
+        except httpx.ConnectError as exc:
+            raise AIProviderConnectionError(
+                f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise AIProviderTimeoutError(
+                f"OpenAI request timed out: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"OpenAI HTTP error: {exc}") from exc
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[str, None]:
+        payload = self._build_payload(
+            prompt, system_prompt=system_prompt, options=options, stream=True
+        )
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        headers=self.headers,
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict):
+                                    err_obj = err_data.get("error")
+                                    if isinstance(err_obj, dict):
+                                        detail = str(err_obj.get("message", ""))
+                                    elif err_obj:
+                                        detail = str(err_obj)
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            if detail:
+                                raise AIProviderError(
+                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                )
+                        response.raise_for_status()
+                        try:
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("data: "):
+                                    json_str = line[6:]
+                                    if json_str.strip() == "[DONE]":
+                                        break
+                                    try:
+                                        data = json.loads(json_str)
+                                        delta = data["choices"][0].get("delta", {})
+                                        content = delta.get("content", "")
+                                        if content:
+                                            yield content
+                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                        continue
+                        finally:
+                            await response.aclose()
+                except httpx.ConnectError as exc:
+                    raise AIProviderConnectionError(
+                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise AIProviderTimeoutError(
+                        f"OpenAI stream timed out: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise AIProviderError(
+                        f"OpenAI HTTP error during streaming: {exc}"
+                    ) from exc
+        except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
+            raise
+        except Exception as exc:
+            raise AIProviderError(f"Unexpected error in OpenAI stream: {exc}") from exc
+
+    async def stream(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[str, None]:
+        async for chunk in self.generate_stream(
+            prompt, system_prompt=system_prompt, options=options
+        ):
+            yield chunk
+
+    async def check_health(self) -> Dict[str, Any]:
+        if not self.base_url.startswith(("http://", "https://")) or not (
+            self.model and self.model.strip()
+        ):
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "invalid_configuration",
+                "message": "Invalid base URL or missing default model.",
+            }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self.base_url}/models", headers=self.headers
+                )
+                if response.status_code in (401, 403):
+                    return {
+                        "connected": False,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "invalid_configuration",
+                        "message": f"Authentication failed (HTTP {response.status_code}). Check your API key.",
+                    }
+                if response.status_code >= 400:
+                    return {
+                        "connected": False,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "network_failure",
+                        "message": f"Endpoint returned HTTP {response.status_code}.",
+                    }
+                try:
+                    data = response.json()
+                except Exception:
+                    return {
+                        "connected": True,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "malformed_response",
+                        "message": "Malformed JSON response from /models endpoint.",
+                    }
+                if not isinstance(data, dict) or (
+                    "data" in data and not isinstance(data["data"], list)
+                ):
+                    return {
+                        "connected": True,
+                        "model_available": False,
+                        "status": "error",
+                        "error_type": "malformed_response",
+                        "message": "Malformed response structure from /models endpoint.",
+                    }
+                target = self.model.strip()
+                if isinstance(data.get("data"), list) and data["data"]:
+                    model_ids = [
+                        str(m.get("id", ""))
+                        for m in data["data"]
+                        if isinstance(m, dict)
+                    ]
+                    if model_ids and target not in model_ids:
+                        return {
+                            "connected": True,
+                            "model_available": False,
+                            "status": "error",
+                            "error_type": "model_unavailable",
+                            "message": f"Connected to endpoint, but model '{target}' was not found.",
+                        }
+                return {
+                    "connected": True,
+                    "model_available": True,
+                    "status": "ok",
+                    "error_type": None,
+                    "message": f"Connected to OpenAI-compatible endpoint ({target} ready).",
+                }
+        except httpx.TimeoutException:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "timeout",
+                "message": f"Timed out connecting to endpoint at {self.base_url}.",
+            }
+        except httpx.HTTPError as exc:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "network_failure",
+                "message": f"Failed to connect to endpoint at {self.base_url}: {exc}",
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "model_available": False,
+                "status": "error",
+                "error_type": "network_failure",
+                "message": f"Connection check failed: {exc}",
+            }
+
+    async def validate_connection(self) -> bool:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self.base_url}/models", headers=self.headers
+                )
+                return response.status_code == 200
+        except Exception:
+            return False
+

@@ -1,5 +1,11 @@
 # Architecture
 
+Version: 2.0
+
+> **ARCHITECTURAL CHANGE NOTICE**
+> The application architecture has shifted from a database-backed document model to a local filesystem-backed workspace model. The backend no longer handles CRUD for documents. Instead, the frontend uses the File System Access API to act as a local writing IDE. Please refer to docs/ADR-001-FILESYSTEM_WORKSPACE.md for the authoritative architecture.
+# Architecture
+
 > This document describes the overall architecture of the Local AI Writing Studio.
 
 Rather than documenting only the implementation, this document explains the reasoning behind each architectural decision, the responsibilities of every component, and how the system is expected to evolve over time.
