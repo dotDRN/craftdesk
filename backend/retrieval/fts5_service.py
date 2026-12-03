@@ -205,6 +205,7 @@ class FTS5SearchService:
             """
         )
         doc_rows = (await session.execute(doc_sql, {"project_id": project_id})).fetchall()
+        filename_matched: List[RetrievedChunk] = []
         for r in doc_rows:
             if r[0] in seen_chunk_ids:
                 continue
@@ -219,8 +220,7 @@ class FTS5SearchService:
                 breadcrumb = r[4] or "Document"
                 citation = f"[{rel_path} | {breadcrumb}]"
                 seen_chunk_ids.add(r[0])
-                retrieved.insert(
-                    0,
+                filename_matched.append(
                     RetrievedChunk(
                         chunk_id=r[0],
                         project_id=r[1],
@@ -235,8 +235,11 @@ class FTS5SearchService:
                         token_count=r[8],
                         bm25_score=-10.0,
                         context_citation=citation,
-                    ),
+                    )
                 )
+
+        if filename_matched:
+            retrieved = filename_matched + retrieved
 
         # Merge adjacent chunks from the same document section
         merged = self._merge_adjacent_chunks(retrieved)

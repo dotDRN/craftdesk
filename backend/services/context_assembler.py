@@ -1,3 +1,4 @@
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 from sqlalchemy import select
@@ -11,6 +12,100 @@ from retrieval.vector_service import EmbedCallback
 from services.conversation_service import conversation_service
 from services.project_service import project_service, sanitize_indexable_content
 from services.web_search_service import WebSearchResultItem
+
+
+STALE_FILE_REFUSAL_REGEX = re.compile(
+    r"(?:"
+    r"(?:unable to|cannot|can't|do not have access to|don't have the ability to|not able to)\s+"
+    r"(?:directly\s+)?"
+    r"(?:access|read|open|view|see|retrieve|inspect)"
+    r"(?:\s*(?:,|or|and)\s*(?:access|read|open|view|see|retrieve|inspect))*\s+"
+    r"(?:external\s+|attached\s+|uploaded\s+|pinned\s+|local\s+|the\s+|your\s+|any\s+|this\s+){0,3}"
+    r"(?:files?|documents?|context(?:\s+file)?|attachments?)"
+    r"|"
+    r"(?:do not|don't)\s+have\s+(?:the\s+)?(?:capability|ability|access)\s+to\s+"
+    r"(?:directly\s+)?"
+    r"(?:access|read|open|view|inspect)"
+    r"(?:\s*(?:,|or|and)\s*(?:access|read|open|view|inspect))*\s+"
+    r"(?:files?|documents?|attachments?)"
+    r")",
+    re.IGNORECASE,
+)
+
+ATTACHED_FILE_HEADER_REGEX = re.compile(
+    r"^=== (?:FILE|PINNED FILE|OPEN WORKSPACE TAB): (.+?) ===$",
+    re.MULTILINE,
+)
+
+FILE_SECTION_START_REGEX = re.compile(
+    r"=== (?:ATTACHED & PINNED CONTEXT FILES|FILE:|PINNED FILE:|OPEN WORKSPACE TAB:)"
+)
+
+
+def is_stale_file_refusal(text: Optional[str]) -> bool:
+    """Returns True if an assistant message contains boilerplate refusing to read attached/context files."""
+    if not text or not text.strip():
+        return False
+    return bool(STALE_FILE_REFUSAL_REGEX.search(text))
+
+
+def sanitize_chat_history_for_attachments(
+    messages: List[Dict[str, str]],
+    has_attachments: bool,
+) -> List[Dict[str, str]]:
+    """Neutralizes stale assistant file-refusal turns so the LLM does not mirror prior refusals."""
+    if not has_attachments:
+        return [dict(m) for m in messages]
+
+    sanitized: List[Dict[str, str]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if role == "assistant" and is_stale_file_refusal(content):
+            sanitized.append(
+                {
+                    "role": "assistant",
+                    "content": (
+                        "[Earlier assistant reply omitted because the requested files "
+                        "are now directly attached in the current turn.]"
+                    ),
+                }
+            )
+        else:
+            sanitized.append({"role": role, "content": content})
+    return sanitized
+
+
+def format_user_message_with_attachments(
+    user_text: str,
+    attached_files_block: str,
+    attached_filenames: Optional[List[str]] = None,
+) -> str:
+    """Wraps attached/pinned context files directly into the final user turn for maximum LLM salience."""
+    block = (attached_files_block or "").strip()
+    if not block:
+        return user_text
+
+    names = [n.strip() for n in (attached_filenames or []) if n and n.strip()]
+    names_attr = f' names="{", ".join(names)}"' if names else ""
+    return (
+        f"<attached_context_files{names_attr}>\n"
+        f"{block}\n"
+        "</attached_context_files>\n\n"
+        "[Instruction: The files above are the user's currently attached, uploaded, or pinned context files, "
+        "already extracted to plain text. Answer the user's request below directly from these files first.]\n\n"
+        f"{user_text}"
+    )
+
+
+def _extract_attached_filenames(text: str) -> List[str]:
+    names: List[str] = []
+    for match in ATTACHED_FILE_HEADER_REGEX.finditer(text):
+        raw_name = match.group(1).strip()
+        short_name = raw_name.replace("external://", "").rsplit("/", 1)[-1]
+        if short_name and short_name not in names:
+            names.append(short_name)
+    return names
 
 
 @dataclass
@@ -34,6 +129,8 @@ class AssembledContext:
     total_tokens: int = 0
     retrieval_mode: str = "explicit_only"
     conversation_id: Optional[str] = None
+    attached_files_block: str = ""
+    attached_filenames: List[str] = field(default_factory=list)
 
 
 class ContextAssembler:
@@ -49,7 +146,7 @@ class ContextAssembler:
     def __init__(
         self,
         retriever: Optional[HybridRetrievalService] = None,
-        default_token_budget: int = 8000,
+        default_token_budget: int = 9000,
     ):
         self.retriever = retriever or hybrid_retrieval_service
         self.default_token_budget = default_token_budget
@@ -76,14 +173,29 @@ class ContextAssembler:
         sources: List[ContextSourceCitation] = []
         retrieval_mode = "explicit_only"
         resolved_conv_id = conversation_id
+        attached_parts: List[str] = []
+        attached_filenames: List[str] = []
+
+        def _append_attached_names(text: str) -> None:
+            for fname in _extract_attached_filenames(text):
+                if fname not in attached_filenames:
+                    attached_filenames.append(fname)
 
         # Tier 1A: Explicit Context (surrounding text or manually attached files)
         if explicit_context and explicit_context.strip():
-            cleaned_explicit = explicit_context.strip()
+            cleaned_explicit = sanitize_indexable_content(explicit_context).strip()
+            if (
+                "=== FILE:" in cleaned_explicit
+                and "=== ATTACHED & PINNED CONTEXT FILES" not in cleaned_explicit
+            ):
+                cleaned_explicit = (
+                    "=== ATTACHED & PINNED CONTEXT FILES (EXTRACTED FULL TEXT) ===\n"
+                    + cleaned_explicit
+                )
             exp_tokens = estimate_token_count(cleaned_explicit)
-            if exp_tokens > int(budget * 0.5):
-                # Cap explicit context to 50% of budget so RAG, Canon & Memory have room
-                max_chars = int(budget * 0.5) * 4
+            if exp_tokens > int(budget * 0.6):
+                # Cap explicit context to 60% of budget so RAG, Canon & Memory have room
+                max_chars = int(budget * 0.6) * 4
                 cleaned_explicit = (
                     cleaned_explicit[:max_chars] + "\n[... explicit context truncated]"
                 )
@@ -100,6 +212,17 @@ class ContextAssembler:
                     preview=cleaned_explicit[:140],
                 )
             )
+
+            # Separate file attachments / open workspace tabs from pure editor surrounding text
+            file_match = FILE_SECTION_START_REGEX.search(cleaned_explicit)
+            if file_match:
+                file_slice = cleaned_explicit[file_match.start() :].strip()
+                if file_slice:
+                    attached_parts.append(file_slice)
+                    _append_attached_names(file_slice)
+            elif not cleaned_explicit.startswith("[Surrounding"):
+                attached_parts.append(cleaned_explicit)
+                _append_attached_names(cleaned_explicit)
 
         # Tier 1B: Active Document Excerpt (when chatting with an open editor tab)
         if active_document_excerpt and active_document_excerpt.strip():
@@ -135,18 +258,56 @@ class ContextAssembler:
 
         # Tier 1C: Persistent SQLite Project Context Pins
         if session is not None and project_id and project_id.strip():
+            clean_pin_pid = project_id.strip()
             try:
-                pins = await project_service.list_pins(session, project_id.strip())
+                pins = await project_service.list_pins(session, clean_pin_pid)
                 pin_blocks: List[str] = []
                 for p in pins:
-                    if not p.external_content or not p.external_content.strip():
+                    stripped_rel = p.relative_path.replace("external://", "")
+                    pin_basename = stripped_rel.rsplit("/", 1)[-1]
+                    if explicit_context and (
+                        p.relative_path in explicit_context
+                        or f"=== FILE: {pin_basename} ===" in explicit_context
+                    ):
                         continue
-                    if explicit_context and p.relative_path in explicit_context:
+
+                    raw_pin_content = (p.external_content or "").strip()
+                    if not raw_pin_content and not p.is_external:
+                        chunk_stmt = (
+                            select(DocumentChunk.content)
+                            .join(
+                                WorkspaceDocument,
+                                DocumentChunk.document_id == WorkspaceDocument.id,
+                            )
+                            .where(
+                                WorkspaceDocument.project_id == clean_pin_pid,
+                                WorkspaceDocument.relative_path == p.relative_path,
+                            )
+                            .order_by(DocumentChunk.chunk_index.asc())
+                        )
+                        chunk_rows = (await session.execute(chunk_stmt)).scalars().all()
+                        raw_pin_content = "\n\n".join(
+                            c.strip() for c in chunk_rows if c and c.strip()
+                        )
+
+                    pin_content = sanitize_indexable_content(raw_pin_content).strip()
+                    if not pin_content:
                         continue
-                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{p.external_content.strip()}"
+
+                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{pin_content}"
                     p_tokens = estimate_token_count(p_text)
                     if used_tokens + p_tokens > budget:
-                        break
+                        remaining_tokens = budget - used_tokens
+                        if remaining_tokens <= 80:
+                            break
+                        rem_chars = max(120, remaining_tokens * 4 - 80)
+                        p_text = (
+                            f"=== PINNED FILE: {p.relative_path} ===\n"
+                            + pin_content[:rem_chars]
+                            + "\n[... truncated]"
+                        )
+                        p_tokens = estimate_token_count(p_text)
+
                     pin_blocks.append(p_text)
                     used_tokens += p_tokens
                     sources.append(
@@ -155,11 +316,14 @@ class ContextAssembler:
                             label=f"Pinned: {p.relative_path}",
                             relative_path=p.relative_path,
                             token_count=p_tokens,
-                            preview=p.external_content.strip()[:140],
+                            preview=pin_content[:140],
                         )
                     )
                 if pin_blocks:
-                    sections.append("\n\n".join(pin_blocks))
+                    joined_pins = "\n\n".join(pin_blocks)
+                    sections.append(joined_pins)
+                    attached_parts.append(joined_pins)
+                    _append_attached_names(joined_pins)
             except Exception:
                 pass
 
@@ -363,6 +527,8 @@ class ContextAssembler:
             # Pack Tier 3B: Relevant Past Conversation Messages (from messages_fts)
             past_msg_lines: List[str] = []
             for pm in getattr(search_res, "messages", []) or []:
+                if pm.role == "assistant" and is_stale_file_refusal(pm.content):
+                    continue
                 pm_line = f"- [{pm.role.capitalize()} in prior thread]: {pm.content.strip()[:1500]}"
                 pm_tokens = estimate_token_count(pm_line)
                 if used_tokens + pm_tokens > budget:
@@ -433,6 +599,9 @@ class ContextAssembler:
                     # Skip raw remember commands since active canon is governed in Tier 2
                     if m.task_type == "remember":
                         continue
+                    # Skip stale file-refusal boilerplate so it never poisons future threads
+                    if m.role == "assistant" and is_stale_file_refusal(m.content):
+                        continue
                     # Avoid duplicating the exact query currently being asked
                     if m.role == "user" and m.content.strip() == query.strip():
                         continue
@@ -459,12 +628,15 @@ class ContextAssembler:
                 pass
 
         formatted = "\n\n".join(sections)
+        attached_files_block = "\n\n".join(p for p in attached_parts if p.strip()).strip()
         return AssembledContext(
             formatted_context=formatted,
             sources=sources,
             total_tokens=used_tokens,
             retrieval_mode=retrieval_mode,
             conversation_id=resolved_conv_id,
+            attached_files_block=attached_files_block,
+            attached_filenames=attached_filenames,
         )
 
 

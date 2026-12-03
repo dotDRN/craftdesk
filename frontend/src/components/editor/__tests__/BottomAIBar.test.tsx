@@ -7,6 +7,7 @@ import { useProposalStore } from '../../../stores/useProposalStore';
 import { useUIStore } from '../../../stores/useUIStore';
 import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
 import { useChatStore } from '../../../stores/useChatStore';
+import { useContextStore } from '../../../stores/useContextStore';
 import { computeSelectionCharOffsets } from '../../../types/selection';
 import { workspaceIndexSync } from '../../../core/filesystem/WorkspaceIndexSync';
 
@@ -401,17 +402,35 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     });
 
     expect(container.querySelector('[data-testid="bottom-ai-input"]')).toBeNull();
+    const wrapper = container.querySelector('[data-testid="bottom-ai-bar"]') as HTMLDivElement;
+    expect(wrapper.className).toContain('items-center');
+    expect(wrapper.className).toContain('left-0');
+    expect(wrapper.className).toContain('right-0');
+    expect(wrapper.className).not.toContain('right-5');
+
     const pill = container.querySelector('[data-testid="bottom-ai-minimized-pill"]') as HTMLButtonElement;
     expect(pill).not.toBeNull();
-    expect(pill.textContent).toContain('Ask AI');
+    expect(pill.textContent).not.toContain('Ask AI');
+    expect(pill.textContent).toContain('Ctrl+K');
+    expect(pill.querySelector('svg')).not.toBeNull();
+    expect(pill.className).toContain('animate-gemini-pill-enter');
+    const collapseGhost = container.querySelector(
+      '[data-testid="bottom-ai-collapse-ghost"]',
+    ) as HTMLDivElement;
+    expect(collapseGhost).not.toBeNull();
+    expect(collapseGhost.className).toContain('animate-gemini-bar-collapse');
 
-    // Restore via pill click -> focuses input and preserves response drawer
+    // Restore via pill click -> triggers expand animation, focuses input, and preserves response drawer
     act(() => {
       pill.click();
     });
     const restoredInput = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
     expect(restoredInput).not.toBeNull();
     expect(document.activeElement).toBe(restoredInput);
+    const expandedCard = container.querySelector(
+      '[data-testid="bottom-ai-container"]',
+    ) as HTMLDivElement;
+    expect(expandedCard.className).toContain('animate-gemini-bar-expand');
     expect(container.querySelector('[data-testid="bottom-ai-response-text"]')?.textContent).toBe(
       'Drafted prose snippet',
     );
@@ -428,6 +447,9 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     const restoredViaKey = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
     expect(restoredViaKey).not.toBeNull();
     expect(document.activeElement).toBe(restoredViaKey);
+    expect(
+      (container.querySelector('[data-testid="bottom-ai-container"]') as HTMLDivElement).className,
+    ).toContain('animate-gemini-bar-expand');
   });
 
   it('maximizes container width and drawer height, and restores default on toggle or Escape', async () => {
@@ -692,5 +714,69 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     expect(chatState.messages).toHaveLength(2);
     expect(chatState.messages[0].content).toBe('Compare Ch 1.docx with New Ch.md');
     expect(chatState.messages[1].content).toBe('Cross-document analysis complete.');
+  });
+
+  it('renders attach button & context pill, opens preview, and sends fallback chat messages to /api/ai/interact', async () => {
+    let capturedBody: any = null;
+    globalThis.fetch = vi.fn().mockImplementation((_url, init?: RequestInit) => {
+      if (init?.body) {
+        capturedBody = JSON.parse(String(init.body));
+      }
+      return Promise.resolve(
+        new Response(
+          createMockStream([
+            'data: {"type": "start"}\n\n',
+            'data: {"type": "token", "content": "Done."}\n\n',
+            'data: {"type": "done"}\n\n',
+          ]),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      );
+    });
+
+    useContextStore.getState().clearContext();
+    useContextStore.getState().attachFile('external://Notes.docx', 'Notes.docx', 'Clockwork spire lore.');
+    useChatStore.setState({
+      conversations: [],
+      activeConversationId: null,
+      messages: [
+        { id: 'm1', role: 'user', content: 'Remember secret code Emerald-4.', timestamp: 1000 },
+        { id: 'm2', role: 'assistant', content: 'Noted Emerald-4.', timestamp: 1001 },
+      ],
+    });
+
+    act(() => {
+      root.render(<BottomAIBar />);
+    });
+
+    expect(container.querySelector('[data-testid="bottom-ai-attach-btn"]')).not.toBeNull();
+    const ctxPill = container.querySelector('[data-testid="bottom-ai-context-pill"]') as HTMLButtonElement;
+    expect(ctxPill).not.toBeNull();
+    expect(ctxPill.textContent).toContain('1 file');
+
+    act(() => {
+      ctxPill.click();
+    });
+    expect(document.querySelector('[data-testid="compiled-context-preview"]')?.textContent).toContain(
+      'Clockwork spire lore.',
+    );
+
+    const input = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
+    act(() => {
+      setReactInputValue(input, 'Use the spire lore and secret code');
+    });
+    const submitBtn = container.querySelector(
+      '[data-testid="bottom-ai-submit-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(capturedBody.explicit_context).toContain('Clockwork spire lore.');
+    expect(capturedBody.messages).toEqual([
+      { role: 'user', content: 'Remember secret code Emerald-4.' },
+      { role: 'assistant', content: 'Noted Emerald-4.' },
+    ]);
+    useContextStore.getState().clearContext();
   });
 });

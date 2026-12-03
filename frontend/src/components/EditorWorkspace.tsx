@@ -18,6 +18,7 @@ import {
 } from '../core/filesystem/fileSystemProvider';
 import { FileConflictError } from '../core/filesystem/FileConflictError';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
+import { useContextStore } from '../stores/useContextStore';
 import { BottomAIBar } from './editor/BottomAIBar';
 import { extractCanonicalPlainText } from '../features/formats/CanonicalDocument';
 
@@ -166,8 +167,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
                     if (import.meta.env.MODE !== 'test') {
                         const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                        const indexableText = extractCanonicalPlainText(currentTab.canonicalContent);
                         if (activeProjId) {
-                            const indexableText = extractCanonicalPlainText(currentTab.canonicalContent);
                             workspaceIndexSync.syncDocument(
                                 activeProjId,
                                 currentTab.path,
@@ -175,6 +176,9 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                                 indexableText,
                                 writeResult.newLastModified
                             ).catch(() => {});
+                        }
+                        if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
+                            useContextStore.getState().attachFile(currentTab.path, currentTab.name, indexableText);
                         }
                     }
                     return;
@@ -206,14 +210,14 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 // Background FTS5 index sync
                 if (import.meta.env.MODE !== 'test') {
                     const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                    const ext = currentTab.name.includes('.')
+                        ? currentTab.name.slice(currentTab.name.lastIndexOf('.')).toLowerCase()
+                        : '.md';
+                    const indexableText =
+                        ext === '.rtf' || ext === '.html' || ext === '.htm'
+                            ? extractCanonicalPlainText(currentTab.canonicalContent)
+                            : normalizedExport;
                     if (activeProjId) {
-                        const ext = currentTab.name.includes('.')
-                            ? currentTab.name.slice(currentTab.name.lastIndexOf('.')).toLowerCase()
-                            : '.md';
-                        const indexableText =
-                            ext === '.rtf' || ext === '.html' || ext === '.htm'
-                                ? extractCanonicalPlainText(currentTab.canonicalContent)
-                                : normalizedExport;
                         workspaceIndexSync.syncDocument(
                             activeProjId,
                             currentTab.path,
@@ -221,6 +225,9 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                             indexableText,
                             writeResult.newLastModified
                         ).catch(() => {});
+                    }
+                    if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
+                        useContextStore.getState().attachFile(currentTab.path, currentTab.name, indexableText);
                     }
                 }
             } catch (err: any) {

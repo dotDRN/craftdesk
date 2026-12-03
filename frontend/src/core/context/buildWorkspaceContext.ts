@@ -1,0 +1,94 @@
+import type { LexicalEditor } from 'lexical';
+import {
+  extractCanonicalPlainText,
+  extractCanonicalProseText,
+  sanitizeSnapshotToPlainText,
+} from '../../features/formats/CanonicalDocument';
+import { useContextStore } from '../../stores/useContextStore';
+import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+
+export interface WorkspaceContextSnapshot {
+  pinnedContext: string;
+  activeTabPath: string | null;
+  activeDocumentExcerpt: string;
+  otherOpenTabsContext: string;
+  combinedExplicitContext: string;
+}
+
+export function buildWorkspaceContext(options?: {
+  activeEditor?: LexicalEditor | null;
+  proseMode?: 'markdown' | 'prose';
+}): WorkspaceContextSnapshot {
+  const proseMode = options?.proseMode ?? 'prose';
+  const activeEditor = options?.activeEditor ?? null;
+
+  const pinnedContext = useContextStore.getState().getCompiledContext();
+  const wsState = useWorkspaceStore.getState();
+  const activeTabPath = wsState.activeTabPath;
+  const openTabs = wsState.openTabs;
+  const activeTab = openTabs.find((t) => t.path === activeTabPath);
+
+  const extractDoc = (doc: NonNullable<typeof activeTab>['canonicalContent']) =>
+    proseMode === 'markdown'
+      ? extractCanonicalPlainText(doc)
+      : extractCanonicalProseText(doc);
+
+  let activeDocumentExcerpt = '';
+  if (activeEditor) {
+    let editorText = '';
+    try {
+      activeEditor.getEditorState().read(() => {
+        const rootEl = activeEditor.getRootElement();
+        editorText = rootEl?.innerText || '';
+      });
+    } catch {
+      // Fallback to store tab content
+    }
+    if (editorText.trim()) {
+      activeDocumentExcerpt = editorText.slice(0, 6000);
+    }
+  }
+
+  if (!activeDocumentExcerpt && activeTab) {
+    if (activeTab.canonicalContent) {
+      const text = extractDoc(activeTab.canonicalContent);
+      if (text.trim()) {
+        activeDocumentExcerpt = text.slice(0, 6000);
+      }
+    } else if (activeTab.cleanSnapshot) {
+      const text = sanitizeSnapshotToPlainText(activeTab.cleanSnapshot);
+      if (text.trim()) {
+        activeDocumentExcerpt = text.slice(0, 6000);
+      }
+    }
+  }
+
+  const otherOpenTabBlocks: string[] = [];
+  for (const tab of openTabs) {
+    if (tab.path === activeTabPath) continue;
+    let tabText = '';
+    if (tab.canonicalContent) {
+      tabText = extractDoc(tab.canonicalContent);
+    } else if (tab.cleanSnapshot) {
+      tabText = sanitizeSnapshotToPlainText(tab.cleanSnapshot);
+    }
+    if (tabText.trim()) {
+      otherOpenTabBlocks.push(
+        `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, 2500)}`,
+      );
+    }
+  }
+
+  const otherOpenTabsContext = otherOpenTabBlocks.join('\n\n');
+  const combinedExplicitContext = [pinnedContext, otherOpenTabsContext]
+    .filter((s) => s && s.trim().length > 0)
+    .join('\n\n');
+
+  return {
+    pinnedContext,
+    activeTabPath,
+    activeDocumentExcerpt,
+    otherOpenTabsContext,
+    combinedExplicitContext,
+  };
+}

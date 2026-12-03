@@ -14,32 +14,17 @@ import {
   ChevronDown,
   RotateCcw,
   Globe,
+  ExternalLink,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { useChatStore } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useProviderStore } from '../../store/useProviderStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
-import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
-import type { CanonicalDocument, ElementNode, TextNode } from '../../features/formats/CanonicalDocument';
+import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
+import { aiClient, type WebSourceItem } from '../../api/aiClient';
+import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
 import { ChatMessageItem } from './ChatMessageItem';
-
-function extractCanonicalPlainText(doc: CanonicalDocument): string {
-  const collect = (node: ElementNode | TextNode): string => {
-    if (node.type === 'text') return node.text;
-    if (Array.isArray(node.children)) {
-      const inner = node.children.map(collect).join(node.type === 'list' ? '\n' : '');
-      return inner;
-    }
-    return '';
-  };
-
-  return (doc.children || [])
-    .map((child) => collect(child).trim())
-    .filter(Boolean)
-    .join('\n\n');
-}
 
 export const ChatContainer: React.FC = () => {
   const {
@@ -63,6 +48,8 @@ export const ChatContainer: React.FC = () => {
   } = useChatStore();
 
   const attachedFiles = useContextStore((s) => s.attachedFiles);
+  const contextError = useContextStore((s) => s.error);
+  const clearContextError = useContextStore((s) => s.clearError);
   const detachFile = useContextStore((s) => s.detachFile);
   const importExternalFiles = useContextStore((s) => s.importExternalFiles);
 
@@ -72,7 +59,8 @@ export const ChatContainer: React.FC = () => {
   const [input, setInput] = useState('');
   const [allowWebSearch, setAllowWebSearch] = useState(false);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
-  const [ragManifest, setRagManifest] = useState<ContextManifestPayload | null>(null);
+  const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
+  const [webSources, setWebSources] = useState<WebSourceItem[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -118,6 +106,7 @@ export const ChatContainer: React.FC = () => {
   const streamCurrentMessages = async () => {
     setStreaming(true);
     setError(null);
+    setWebSources([]);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -130,18 +119,8 @@ export const ChatContainer: React.FC = () => {
       content: m.content,
     }));
 
-    const context = useContextStore.getState().getCompiledContext();
+    const wsCtx = buildWorkspaceContext({ proseMode: 'prose' });
     const activeProjectId = workspaceIndexSync.getCurrentProjectId();
-    const wsState = useWorkspaceStore.getState();
-    const activeTabPath = wsState.activeTabPath;
-    const activeTabObj = wsState.openTabs.find((t) => t.path === activeTabPath);
-    const liveDocText = activeTabObj?.canonicalContent
-      ? extractCanonicalPlainText(activeTabObj.canonicalContent)
-      : activeTabObj?.cleanSnapshot || '';
-    const activeDocExcerpt =
-      activeProjectId && liveDocText.trim()
-        ? liveDocText.slice(0, 6000)
-        : undefined;
 
     const isStaleOrAborted = () =>
       controller.signal.aborted || abortControllerRef.current !== controller;
@@ -150,32 +129,35 @@ export const ChatContainer: React.FC = () => {
       await aiClient.streamChat(
         {
           messages: chatPayloadMessages,
-          context: context || undefined,
+          context: wsCtx.combinedExplicitContext || undefined,
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
-          ...(activeProjectId && currentConvId
-            ? { conversation_id: currentConvId }
-            : {}),
-          ...(activeProjectId && activeTabPath
-            ? { active_doc_path: activeTabPath }
-            : {}),
-          ...(activeDocExcerpt
-            ? { active_document_excerpt: activeDocExcerpt }
+          ...(currentConvId ? { conversation_id: currentConvId } : {}),
+          ...(wsCtx.activeTabPath ? { active_doc_path: wsCtx.activeTabPath } : {}),
+          ...(wsCtx.activeDocumentExcerpt
+            ? { active_document_excerpt: wsCtx.activeDocumentExcerpt }
             : {}),
           ...(allowWebSearch ? { allow_web_search: true } : {}),
         },
         {
           onStart: () => {},
-          onContextManifest: (manifest) => {
+          onWebSources: (sources) => {
             if (isStaleOrAborted()) return;
-            setRagManifest(manifest);
+            setWebSources(sources);
+          },
+          onMemorySaved: () => {
+            if (isStaleOrAborted()) return;
+            workspaceIndexSync.notifyChange();
           },
           onToken: (token) => {
             if (isStaleOrAborted()) return;
             appendStreamToken(token);
           },
-          onDone: () => {
+          onDone: (_fullText, meta) => {
             if (isStaleOrAborted()) return;
             finishStream();
+            if (meta?.conversation_id) {
+              useChatStore.getState().syncActiveConversationId(meta.conversation_id);
+            }
             abortControllerRef.current = null;
           },
           onError: (err) => {
@@ -378,14 +360,17 @@ export const ChatContainer: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setActiveRightTab('context')}
+            onClick={() => {
+              setIsContextPreviewOpen(true);
+              setActiveRightTab('context');
+            }}
             data-testid="context-indicator"
             className={`flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full border transition cursor-pointer ${
               attachedFiles.length > 0
                 ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] border-[var(--accent-primary)]/30 hover:opacity-90'
                 : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]'
             }`}
-            title="Manage attached context files"
+            title="Inspect attached context files"
           >
             <Paperclip className="w-3 h-3 shrink-0" />
             <span>
@@ -540,26 +525,53 @@ export const ChatContainer: React.FC = () => {
         </div>
       </div>
 
-      {/* Full-Featured Composer Footer */}
-      <div className="p-3.5 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] shrink-0">
+      {/* Streamlined Composer Footer */}
+      <div className="px-3.5 py-2.5 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] shrink-0">
         <div className="max-w-3xl w-full mx-auto space-y-2">
-          {/* RAG Context Receipt Bar */}
-          {ragManifest && ragManifest.sources.length > 0 && (
+          {/* Context Ingestion Error Banner */}
+          {contextError && (
             <div
-              data-testid="rag-context-receipt"
-              className="flex items-center flex-wrap gap-1.5 px-1 text-[11px]"
+              role="alert"
+              data-testid="chat-context-error"
+              className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[var(--status-error)]/10 border border-[var(--status-error)]/30 text-[var(--status-error)] text-xs"
             >
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-primary)] mr-1">
-                Context Used ({ragManifest.retrieval_mode}):
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{contextError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={clearContextError}
+                aria-label="Dismiss context error"
+                className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          {/* Web Citations */}
+          {webSources.length > 0 && (
+            <div
+              data-testid="chat-web-sources"
+              className="flex items-center flex-wrap gap-1.5 px-1"
+            >
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mr-1">
+                Web:
               </span>
-              {ragManifest.sources.map((src, idx) => (
-                <span
-                  key={`${src.label}-${idx}`}
-                  title={src.preview || src.label}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-subtle)] text-[var(--accent-text)] border border-[var(--accent-primary)]/20 text-[10px] font-medium"
+              {webSources.map((src, idx) => (
+                <a
+                  key={`${src.url}-${idx}`}
+                  href={src.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-page)] border border-[var(--border-subtle)] text-[11px] text-[var(--accent-primary)] hover:bg-[var(--accent-subtle)] transition-colors"
+                  title={src.snippet}
                 >
-                  {src.label}
-                </span>
+                  <Globe className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[160px]">{src.title}</span>
+                  <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                </a>
               ))}
             </div>
           )}
@@ -601,7 +613,7 @@ export const ChatContainer: React.FC = () => {
           )}
 
           {/* Composer Input Box */}
-          <div className="flex flex-col bg-[var(--bg-page)] border border-[var(--border-subtle)] focus-within:border-[var(--border-focus)] rounded-xl p-2.5 shadow-2xs transition">
+          <div className="flex flex-col bg-[var(--bg-page)] border border-[var(--border-subtle)] focus-within:border-[var(--border-focus)] rounded-xl p-2 shadow-2xs transition">
             <textarea
               ref={textareaRef}
               rows={1}
@@ -680,6 +692,11 @@ export const ChatContainer: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <ContextPreviewDialog
+        isOpen={isContextPreviewOpen}
+        onClose={() => setIsContextPreviewOpen(false)}
+      />
     </div>
   );
 };

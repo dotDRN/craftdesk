@@ -6,6 +6,7 @@ import {
     extractCanonicalPlainText,
     type CanonicalDocument,
 } from '../features/formats/CanonicalDocument';
+import { extractDocxPlainText } from '../features/formats/extractContextFileText';
 import { draftManager, type DraftRecord } from '../core/recovery/DraftManager';
 import { browserFileSystemAdapter } from '../core/filesystem/BrowserFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../core/filesystem/NativeFileSystemAdapter';
@@ -21,6 +22,7 @@ import {
     type FileEntryNode,
 } from '../core/filesystem/IFileSystemAdapter';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
+import { useContextStore } from '../stores/useContextStore';
 import { create } from 'zustand';
 
 export interface WorkspaceFile {
@@ -180,9 +182,20 @@ const readIndexableFileText = async (
 ): Promise<{ content: string; lastModified: number } | null> => {
     if (!hasReadableFileTarget(file)) return null;
     const adapter = formatRegistry.getAdapterForExtension(file.name);
-    const isBinaryFormat = Boolean(adapter?.isBinary);
+    const lower = file.name.toLowerCase();
+    const isDocx = lower.endsWith('.docx');
+    const isBinaryFormat = Boolean(adapter?.isBinary) || isDocx;
     const fsAdapter = getFileSystemAdapter(file);
     const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: isBinaryFormat });
+    if (isDocx) {
+        if (res.binaryContent && res.binaryContent.byteLength > 0) {
+            return {
+                content: await extractDocxPlainText(res.binaryContent, file.name),
+                lastModified: res.lastModified,
+            };
+        }
+        return { content: '', lastModified: res.lastModified };
+    }
     if (isBinaryFormat && adapter) {
         if (res.binaryContent && res.binaryContent.byteLength > 0) {
             const canonical = await adapter.import(res.binaryContent);
@@ -193,7 +206,6 @@ const readIndexableFileText = async (
         }
         return { content: '', lastModified: res.lastModified };
     }
-    const lower = file.name.toLowerCase();
     if ((lower.endsWith('.rtf') || lower.endsWith('.html') || lower.endsWith('.htm')) && adapter) {
         const canonical = await adapter.import(res.content);
         return {
@@ -209,7 +221,10 @@ const triggerBackgroundWorkspaceSync = (rootFolder: WorkspaceFolder, workspacePa
     workspaceIndexSync
         .resolveProject(rootFolder.name, rootFolder.name, workspacePath)
         .then((proj) => {
-            return workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, readIndexableFileText);
+            return Promise.all([
+                useContextStore.getState().hydrateProjectPins(proj.id),
+                workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, readIndexableFileText),
+            ]);
         })
         .catch(() => {});
 };
@@ -345,6 +360,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             const targetPath = rootPath || rootHandle;
             try {
                 const rootFolder = await buildNativeTree(targetPath);
+                triggerBackgroundWorkspaceSync(rootFolder, targetPath);
                 set({ rootFolder, error: null });
             } catch (err: any) {
                 set({ error: err.message });
@@ -357,6 +373,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             const permission = await rootHandle.requestPermission({ mode: 'readwrite' });
             if (permission === 'granted') {
                 const rootFolder = await buildTree(rootHandle);
+                triggerBackgroundWorkspaceSync(rootFolder, null);
                 set({ rootFolder, error: null });
             }
         } catch (err: any) {
@@ -470,6 +487,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                         .syncDocument(activeProjId, file.path, file.name, plainText, diskTimestamp)
                         .catch(() => {});
                 }
+                if (plainText.trim() && useContextStore.getState().isAttached(file.path)) {
+                    useContextStore.getState().attachFile(file.path, file.name, plainText);
+                }
             }
             return;
         }
@@ -524,6 +544,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 workspaceIndexSync
                     .syncDocument(activeProjId, file.path, file.name, indexableText, diskTimestamp)
                     .catch(() => {});
+            }
+            if (indexableText.trim() && useContextStore.getState().isAttached(file.path)) {
+                useContextStore.getState().attachFile(file.path, file.name, indexableText);
             }
         }
     },
@@ -768,6 +791,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         });
 
         await draftManager.clearDraft(file.path);
+
+        if (import.meta.env.MODE !== 'test' && useContextStore.getState().isAttached(file.path)) {
+            const lower = file.name.toLowerCase();
+            const refreshedText =
+                isBinaryFormat || lower.endsWith('.rtf') || lower.endsWith('.html') || lower.endsWith('.htm')
+                    ? extractCanonicalPlainText(canonicalContent)
+                    : cleanSnapshot;
+            if (refreshedText.trim()) {
+                useContextStore.getState().attachFile(file.path, file.name, refreshedText);
+            }
+        }
     },
 
     resolveConflictOverwrite: async () => {

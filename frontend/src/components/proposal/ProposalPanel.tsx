@@ -17,9 +17,9 @@ import {
 } from 'lucide-react';
 import { useProposalStore } from '../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
-import { useContextStore } from '../../stores/useContextStore';
 import { useChatStore } from '../../stores/useChatStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
+import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
 import { APPLY_PROPOSAL_COMMAND } from '../editor/plugins/proposalCommands';
 import { aiClient, type ContextManifestPayload } from '../../api/aiClient';
 import { WordDiffView } from './WordDiffView';
@@ -124,7 +124,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
       setError(null);
       setRagManifest(null);
 
-      const compiledContext = useContextStore.getState().getCompiledContext();
+      const wsCtx = buildWorkspaceContext({ proseMode: 'prose' });
 
       const hasSurrounding = Boolean(
         activeSnapshot.contextBefore || activeSnapshot.contextAfter,
@@ -135,14 +135,16 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
 
       const fullContext = [
         surroundingText,
-        compiledContext ? `[Attached Reference Notes]:\n${compiledContext}` : '',
+        wsCtx.combinedExplicitContext
+          ? `[Attached Reference Notes]:\n${wsCtx.combinedExplicitContext}`
+          : '',
       ]
         .filter(Boolean)
         .join('\n\n');
 
       const activeProjectId = workspaceIndexSync.getCurrentProjectId();
       const activeTabPath =
-        activeSnapshot.documentPath || useWorkspaceStore.getState().activeTabPath;
+        activeSnapshot.documentPath || wsCtx.activeTabPath;
       const activeConvId = useChatStore.getState().activeConversationId;
       const isStaleOrAborted = () =>
         controller.signal.aborted || abortControllerRef.current !== controller;
@@ -154,9 +156,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
           instruction: effectiveInstruction,
           context: fullContext || undefined,
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
-          ...(activeProjectId && activeConvId
-            ? { conversation_id: activeConvId }
-            : {}),
+          ...(activeConvId ? { conversation_id: activeConvId } : {}),
           ...(activeProjectId && activeTabPath
             ? { active_doc_path: activeTabPath }
             : {}),
@@ -183,10 +183,13 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
             if (isStaleOrAborted()) return;
             appendToken(token);
           },
-          onDone: (fullText) => {
+          onDone: (fullText, meta) => {
             if (isStaleOrAborted()) return;
             setGenerating(false);
             setProposedText(fullText);
+            if (meta?.conversation_id) {
+              useChatStore.getState().syncActiveConversationId(meta.conversation_id);
+            }
           },
           onError: (err) => {
             if (isStaleOrAborted()) return;

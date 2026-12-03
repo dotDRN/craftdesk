@@ -64,7 +64,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
             onClick={importExternalFiles}
             disabled={loading}
             className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-subtle)] rounded transition-colors cursor-pointer"
-            title="Import external text/markdown file"
+            title="Upload context file (.docx, .md, .txt, .rtf, .html)"
             aria-label="Import external file"
           >
             <Upload className="w-3.5 h-3.5" />
@@ -156,7 +156,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
               <FileText className="w-6 h-6 text-[var(--text-muted)] mx-auto mb-1.5 opacity-60" />
               <p className="text-xs font-medium text-[var(--text-secondary)]">No reference files pinned</p>
               <p className="text-3xs text-[var(--text-muted)] mt-1 leading-normal max-w-48 mx-auto">
-                Hover over notes in the file explorer and click the pin icon to attach them to AI prompts.
+                Pin files from the explorer or upload .docx, .md, .txt, .rtf, or .html files above.
               </p>
             </div>
           ) : (

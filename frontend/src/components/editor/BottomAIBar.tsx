@@ -18,6 +18,8 @@ import {
   Minimize2,
   Minus,
   Copy,
+  Paperclip,
+  AlertCircle,
 } from 'lucide-react';
 import {
   streamInteract,
@@ -32,11 +34,9 @@ import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useChatStore } from '../../stores/useChatStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
+import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
+import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
 import { captureEditorSnapshot } from '../../types/selection';
-import {
-  extractCanonicalProseText,
-  sanitizeSnapshotToPlainText,
-} from '../../features/formats/CanonicalDocument';
 
 const MODE_OPTIONS: Array<{ value: InteractMode; label: string; hint: string }> = [
   { value: 'auto', label: 'Auto', hint: 'Universal AI decides whether to edit, draft, research, or answer' },
@@ -47,6 +47,7 @@ const MODE_OPTIONS: Array<{ value: InteractMode; label: string; hint: string }> 
 ];
 
 type BarSizeMode = 'minimized' | 'default' | 'maximized';
+type TransitionAnim = 'minimized-to-expanded' | 'expanded-to-minimized' | null;
 
 const DEFAULT_DRAWER_HEIGHT = 260;
 const MAXIMIZED_DRAWER_HEIGHT = 460;
@@ -62,15 +63,29 @@ export const BottomAIBar: React.FC = () => {
   const [errorText, setErrorText] = useState<string | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [barSize, setBarSize] = useState<BarSizeMode>('default');
+  const [transitionAnim, setTransitionAnim] = useState<TransitionAnim>(null);
+  const [collapseSnapshot, setCollapseSnapshot] = useState<{
+    width?: number;
+    height?: number;
+    wasMaximized: boolean;
+  } | null>(null);
   const [customDrawerHeight, setCustomDrawerHeight] = useState<number | null>(null);
+  const [isResizing, setIsResizing] = useState(false);
   const [copiedAck, setCopiedAck] = useState(false);
   const [intentInfo, setIntentInfo] = useState<IntentEventPayload | null>(null);
   const [manifest, setManifest] = useState<ContextManifestPayload | null>(null);
   const [webSources, setWebSources] = useState<WebSourceItem[]>([]);
   const [savedMemory, setSavedMemory] = useState<SavedMemoryPayload | null>(null);
   const [canonSavedAck, setCanonSavedAck] = useState(false);
+  const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
+
+  const attachedFiles = useContextStore((state) => state.attachedFiles);
+  const contextError = useContextStore((state) => state.error);
+  const clearContextError = useContextStore((state) => state.clearError);
+  const importExternalFiles = useContextStore((state) => state.importExternalFiles);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const previousExpandedSizeRef = useRef<'default' | 'maximized'>('default');
   const pendingFocusRef = useRef(false);
@@ -103,14 +118,21 @@ export const BottomAIBar: React.FC = () => {
     setIsStreaming(false);
   }, []);
 
+  const restoreFromMinimized = useCallback(() => {
+    if (barSize !== 'minimized') return;
+    pendingFocusRef.current = true;
+    setCollapseSnapshot(null);
+    setTransitionAnim('minimized-to-expanded');
+    setBarSize(previousExpandedSizeRef.current);
+  }, [barSize]);
+
   // Global Ctrl+K / Cmd+K shortcut to restore & focus the Universal AI Bar
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (barSize === 'minimized') {
-          pendingFocusRef.current = true;
-          setBarSize(previousExpandedSizeRef.current);
+          restoreFromMinimized();
         } else {
           inputRef.current?.focus();
         }
@@ -127,7 +149,7 @@ export const BottomAIBar: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [barSize, isDrawerOpen, isStreaming, handleStop]);
+  }, [barSize, isDrawerOpen, isStreaming, handleStop, restoreFromMinimized]);
 
   useEffect(() => {
     return () => {
@@ -138,23 +160,27 @@ export const BottomAIBar: React.FC = () => {
 
   const handleMinimize = () => {
     if (barSize !== 'minimized') {
+      const rect = containerRef.current?.getBoundingClientRect();
+      setCollapseSnapshot({
+        width: rect && rect.width > 0 ? rect.width : undefined,
+        height: rect && rect.height > 0 ? rect.height : undefined,
+        wasMaximized: barSize === 'maximized',
+      });
       previousExpandedSizeRef.current = barSize;
+      setTransitionAnim('expanded-to-minimized');
       setBarSize('minimized');
     }
   };
 
-  const handleRestore = () => {
-    pendingFocusRef.current = true;
-    setBarSize(previousExpandedSizeRef.current);
-  };
-
   const handleToggleMaximize = () => {
     setCustomDrawerHeight(null);
+    setTransitionAnim(null);
     setBarSize((prev) => (prev === 'maximized' ? 'default' : 'maximized'));
   };
 
   const handleResizeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
+    setIsResizing(true);
     const startY = e.clientY;
     const baseHeight =
       customDrawerHeight ??
@@ -170,6 +196,7 @@ export const BottomAIBar: React.FC = () => {
     };
 
     const onMouseUp = () => {
+      setIsResizing(false);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
@@ -198,29 +225,6 @@ export const BottomAIBar: React.FC = () => {
     ? liveSelection!.originalText.trim().split(/\s+/).filter(Boolean).length
     : 0;
 
-  const getActiveDocumentExcerpt = useCallback((): string => {
-    if (activeEditor) {
-      let text = '';
-      try {
-        activeEditor.getEditorState().read(() => {
-          const rootEl = activeEditor.getRootElement();
-          text = rootEl?.innerText || '';
-        });
-      } catch {
-        // fallback below
-      }
-      if (text.trim()) return text.slice(0, 6000);
-    }
-    if (activeTab?.canonicalContent) {
-      const canonicalProse = extractCanonicalProseText(activeTab.canonicalContent);
-      if (canonicalProse.trim()) return canonicalProse.slice(0, 6000);
-    }
-    if (activeTab?.cleanSnapshot) {
-      return sanitizeSnapshotToPlainText(activeTab.cleanSnapshot).slice(0, 6000);
-    }
-    return '';
-  }, [activeEditor, activeTab]);
-
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = prompt.trim();
@@ -239,28 +243,11 @@ export const BottomAIBar: React.FC = () => {
       captureEditorSnapshot(activeEditor, currentBufferVersion, activeTabPath || undefined);
 
     const projectId = workspaceIndexSync.getCurrentProjectId() || undefined;
-    const pinnedContext = useContextStore.getState().getCompiledContext();
-    const docExcerpt = getActiveDocumentExcerpt();
-
-    // Include excerpts of any other open tabs so unsaved/open documents are always visible
-    const otherOpenTabBlocks: string[] = [];
-    for (const tab of openTabs) {
-      if (tab.path === activeTabPath) continue;
-      let tabText = '';
-      if (tab.canonicalContent) {
-        tabText = extractCanonicalProseText(tab.canonicalContent);
-      } else if (tab.cleanSnapshot) {
-        tabText = sanitizeSnapshotToPlainText(tab.cleanSnapshot);
-      }
-      if (tabText.trim()) {
-        otherOpenTabBlocks.push(
-          `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, 2500)}`,
-        );
-      }
-    }
-    const combinedExplicitContext = [pinnedContext, ...otherOpenTabBlocks]
-      .filter((s) => s && s.trim().length > 0)
-      .join('\n\n');
+    const wsCtx = buildWorkspaceContext({ activeEditor, proseMode: 'prose' });
+    const recentMessages = useChatStore
+      .getState()
+      .messages.slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
 
     setIsStreaming(true);
     setIsDrawerOpen(true);
@@ -285,7 +272,8 @@ export const BottomAIBar: React.FC = () => {
         conversation_id: activeConversationId,
         mode,
         allow_web_search: allowWebSearch,
-        explicit_context: combinedExplicitContext || undefined,
+        explicit_context: wsCtx.combinedExplicitContext || undefined,
+        messages: recentMessages.length > 0 ? recentMessages : undefined,
         editor_scope: {
           document_path: activeTabPath || undefined,
           scope_type: hasSelection ? 'selection' : 'full_document',
@@ -294,7 +282,7 @@ export const BottomAIBar: React.FC = () => {
           surrounding_after: snapshot.contextAfter || undefined,
           selection_start: snapshot.startOffset,
           selection_end: snapshot.endOffset,
-          active_document_excerpt: docExcerpt || undefined,
+          active_document_excerpt: wsCtx.activeDocumentExcerpt || undefined,
           buffer_version: currentBufferVersion,
         },
       },
@@ -404,20 +392,48 @@ export const BottomAIBar: React.FC = () => {
     (barSize === 'maximized' ? MAXIMIZED_DRAWER_HEIGHT : DEFAULT_DRAWER_HEIGHT);
 
   if (barSize === 'minimized') {
+    const collapseSizeStyle =
+      collapseSnapshot?.width && collapseSnapshot?.height
+        ? {
+            width: `${collapseSnapshot.width}px`,
+            height: `${collapseSnapshot.height}px`,
+          }
+        : undefined;
+
     return (
       <div
         data-testid="bottom-ai-bar"
-        className="no-print pointer-events-none absolute bottom-4 right-5 z-30 flex justify-end"
+        className="no-print pointer-events-none absolute bottom-3 left-0 right-0 z-30 flex flex-col items-center px-4"
       >
+        {transitionAnim === 'expanded-to-minimized' && (
+          <div
+            aria-hidden="true"
+            data-testid="bottom-ai-collapse-ghost"
+            style={collapseSizeStyle}
+            onAnimationEnd={() => {
+              setCollapseSnapshot(null);
+              setTransitionAnim((prev) => (prev === 'expanded-to-minimized' ? null : prev));
+            }}
+            className={`pointer-events-none absolute bottom-0 ${
+              collapseSizeStyle
+                ? ''
+                : `w-full ${collapseSnapshot?.wasMaximized ? 'max-w-5xl' : 'max-w-3xl'} h-24`
+            } rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 shadow-xl backdrop-blur-md animate-gemini-bar-collapse`}
+          />
+        )}
         <button
           type="button"
           data-testid="bottom-ai-minimized-pill"
-          onClick={handleRestore}
+          onClick={restoreFromMinimized}
+          aria-label="Restore AI Interaction Bar (Ctrl+K)"
           title="Restore AI Interaction Bar (Ctrl+K)"
-          className="pointer-events-auto cursor-pointer inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 py-2 text-xs font-medium text-[var(--text-primary)] shadow-lg backdrop-blur-md transition-all hover:border-[var(--accent-primary)]/50 hover:shadow-xl"
+          className={`pointer-events-auto cursor-pointer relative inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-lg backdrop-blur-md transition-[border-color,box-shadow,transform] duration-200 hover:border-[var(--accent-primary)]/50 hover:shadow-xl hover:scale-[1.03] active:scale-[0.97] ${
+            transitionAnim === 'expanded-to-minimized' ? 'animate-gemini-pill-enter' : ''
+          }`}
         >
-          <Sparkles size={15} className="text-[var(--accent-primary)]" />
-          <span>Ask AI</span>
+          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-subtle)] text-[var(--accent-primary)]">
+            <Sparkles size={14} aria-hidden="true" />
+          </span>
           {isStreaming ? (
             <span
               className="h-2 w-2 rounded-full bg-[var(--accent-primary)] animate-pulse"
@@ -429,7 +445,7 @@ export const BottomAIBar: React.FC = () => {
               title="Response ready"
             />
           ) : null}
-          <kbd className="ml-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-primary)]/60 px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-muted)]">
+          <kbd className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-muted)]">
             Ctrl+K
           </kbd>
         </button>
@@ -443,10 +459,16 @@ export const BottomAIBar: React.FC = () => {
       className="no-print pointer-events-none absolute bottom-3 left-0 right-0 z-30 flex flex-col items-center px-4"
     >
       <div
+        ref={containerRef}
         data-testid="bottom-ai-container"
+        onAnimationEnd={() =>
+          setTransitionAnim((prev) => (prev === 'minimized-to-expanded' ? null : prev))
+        }
         className={`pointer-events-auto w-full ${
           barSize === 'maximized' ? 'max-w-5xl' : 'max-w-3xl'
-        } flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 shadow-xl backdrop-blur-md transition-[max-width] duration-200`}
+        } flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 shadow-xl backdrop-blur-md transition-[max-width,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          transitionAnim === 'minimized-to-expanded' ? 'animate-gemini-bar-expand' : ''
+        }`}
       >
         {/* Expandable Response & Citation Drawer */}
         {isDrawerOpen && hasDrawerContent && (
@@ -464,7 +486,9 @@ export const BottomAIBar: React.FC = () => {
             <div
               data-testid="bottom-ai-drawer"
               style={{ maxHeight: `${resolvedDrawerMaxHeight}px` }}
-              className="border-b border-[var(--border-subtle)] px-4 pb-3 pt-1 overflow-y-auto text-xs text-[var(--text-primary)] space-y-2.5"
+              className={`border-b border-[var(--border-subtle)] px-4 pb-3 pt-1 overflow-y-auto text-xs text-[var(--text-primary)] space-y-2.5 ${
+                isResizing ? '' : 'transition-[max-height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+              }`}
             >
               {/* Header bar: Intent + Context Manifest badges + Maximize/Close */}
               <div className="flex items-center justify-between gap-2">
@@ -607,6 +631,27 @@ export const BottomAIBar: React.FC = () => {
 
         {/* Two-Row Gemini-Style Composer */}
         <form onSubmit={handleSubmit} className="flex flex-col gap-2 px-3.5 py-2.5">
+          {contextError && (
+            <div
+              role="alert"
+              data-testid="bottom-ai-context-error"
+              className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-md bg-red-500/10 border border-red-500/20 text-red-400 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <AlertCircle size={12} className="shrink-0" />
+                <span className="truncate">{contextError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={clearContextError}
+                aria-label="Dismiss context error"
+                className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+
           {/* Row 1: Sparkle + Spacious Prompt Input + Window Controls */}
           <div className="flex items-center gap-2.5">
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-subtle)] text-[var(--accent-primary)]">
@@ -731,6 +776,34 @@ export const BottomAIBar: React.FC = () => {
                 <Globe size={12} />
                 <span>{allowWebSearch ? 'Web On' : 'Web'}</span>
               </button>
+
+              {/* Attach File to Universal Context */}
+              <button
+                type="button"
+                data-testid="bottom-ai-attach-btn"
+                onClick={() => importExternalFiles()}
+                title="Attach file (.docx, .md, .txt, .rtf, .html) to AI context"
+                className="cursor-pointer inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11px] font-medium border bg-[var(--bg-surface)] text-[var(--text-muted)] border-[var(--border-subtle)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] transition-colors shrink-0"
+              >
+                <Paperclip size={12} />
+                <span>Attach</span>
+              </button>
+
+              {/* Attached Context Files Indicator */}
+              {attachedFiles.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="bottom-ai-context-pill"
+                  onClick={() => setIsContextPreviewOpen(true)}
+                  title="Inspect attached & pinned context files"
+                  className="cursor-pointer inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11px] font-medium border bg-[var(--accent-subtle)] text-[var(--accent-primary)] border-[var(--accent-primary)]/30 hover:opacity-90 transition-opacity shrink-0"
+                >
+                  <FileText size={11} />
+                  <span>
+                    {attachedFiles.length} {attachedFiles.length === 1 ? 'file' : 'files'}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -774,6 +847,11 @@ export const BottomAIBar: React.FC = () => {
           </div>
         </form>
       </div>
+
+      <ContextPreviewDialog
+        isOpen={isContextPreviewOpen}
+        onClose={() => setIsContextPreviewOpen(false)}
+      />
     </div>
   );
 };

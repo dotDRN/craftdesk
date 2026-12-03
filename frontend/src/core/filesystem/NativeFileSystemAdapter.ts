@@ -43,6 +43,7 @@ export interface NativeDirEntry {
 
 export interface NativeFsDriver {
     pickDirectory(title?: string): Promise<string | null>;
+    pickFiles?(title?: string, filters?: SaveDialogFilter[]): Promise<string[]>;
     pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null>;
     readTextFile(path: string): Promise<string>;
     readBinaryFile(path: string): Promise<Uint8Array>;
@@ -93,6 +94,23 @@ export function createDefaultNativeFsDriver(): NativeFsDriver {
                 title,
             });
             return typeof result === 'string' ? normalizeSlashes(result) : null;
+        },
+
+        async pickFiles(title = 'Select Files', filters?: SaveDialogFilter[]): Promise<string[]> {
+            const custom = getCustomDriver();
+            if (custom?.pickFiles) return custom.pickFiles(title, filters);
+            const result = await tauriOpen({
+                directory: false,
+                multiple: true,
+                title,
+                filters,
+            });
+            if (Array.isArray(result)) {
+                return result
+                    .filter((item): item is string => typeof item === 'string')
+                    .map(normalizeSlashes);
+            }
+            return typeof result === 'string' ? [normalizeSlashes(result)] : [];
         },
 
         async pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null> {
@@ -229,6 +247,13 @@ export class NativeFileSystemAdapter implements IFileSystemAdapter {
 
     async pickDirectory(title?: string): Promise<string | null> {
         return this.driver.pickDirectory(title);
+    }
+
+    async pickFiles(title?: string, filters?: SaveDialogFilter[]): Promise<string[]> {
+        if (typeof this.driver.pickFiles === 'function') {
+            return this.driver.pickFiles(title, filters);
+        }
+        return [];
     }
 
     async pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null> {

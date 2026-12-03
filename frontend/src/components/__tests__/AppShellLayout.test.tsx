@@ -130,6 +130,14 @@ describe('Phase 1: Application Shell & Layout Architecture', () => {
     expect(useUIStore.getState().isRightPanelOpen).toBe(true);
     expect(leftSidebar?.className).toContain('w-60');
     expect(rightPanel?.className).toContain('w-70');
+    expect(rightPanel?.querySelector('[data-testid="open-ai-chat-destination-btn"]')).toBeNull();
+    expect(rightPanel?.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(
+      rightPanel?.querySelector('[data-testid="right-panel-tab-context"]')?.textContent,
+    ).toContain('Context');
+    expect(
+      rightPanel?.querySelector('[data-testid="right-panel-tab-canon"]')?.textContent,
+    ).toContain('Canon');
 
     // State 3: Left Closed (w-0), Right Open (w-70)
     act(() => {

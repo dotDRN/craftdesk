@@ -16,12 +16,8 @@ import {
 } from 'lucide-react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
+import { extractTextFromWorkspaceFile } from '../features/formats/extractContextFileText';
 import { useUIStore } from '../stores/useUIStore';
-import {
-    getFileSystemAdapter,
-    hasReadableFileTarget,
-    resolveFileTarget,
-} from '../core/filesystem/fileSystemProvider';
 
 export const Sidebar = () => {
     const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
@@ -147,7 +143,9 @@ export const Sidebar = () => {
 
     const handleTogglePin = async (file: WorkspaceFile) => {
         if (!isContextSupportedFile(file.name)) {
-            alert(`Cannot attach binary or unsupported file: ${file.name}. Only text and markdown files are supported.`);
+            useContextStore
+                .getState()
+                .setError(`Cannot attach unsupported file "${file.name}".`);
             return;
         }
 
@@ -156,15 +154,8 @@ export const Sidebar = () => {
             contextStore.detachFile(file.path);
         } else {
             try {
-                const openTab = useWorkspaceStore.getState().openTabs.find((t) => t.path === file.path);
-                let content = '';
-                if (openTab?.cleanSnapshot) {
-                    content = openTab.cleanSnapshot;
-                } else if (hasReadableFileTarget(file)) {
-                    const fsAdapter = getFileSystemAdapter(file);
-                    const result = await fsAdapter.readFile(resolveFileTarget(file));
-                    content = result.content;
-                }
+                const openTabs = useWorkspaceStore.getState().openTabs;
+                const content = await extractTextFromWorkspaceFile(file, openTabs);
                 contextStore.attachFile(file.path, file.name, content);
             } catch (err: any) {
                 console.error('Failed to attach file to context:', err);

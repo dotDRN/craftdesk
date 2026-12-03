@@ -163,7 +163,7 @@ export class HtmlFormatAdapter implements DocumentFormatAdapter {
             el.childNodes.forEach(child => {
                 const parsed = this.parseBlockNode(child);
                 if (parsed) {
-                    if (Array.isArray(parsed)) nested.push(...nested, ...parsed);
+                    if (Array.isArray(parsed)) nested.push(...parsed);
                     else nested.push(parsed);
                 }
             });

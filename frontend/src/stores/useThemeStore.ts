@@ -33,7 +33,7 @@ export const THEMES: Record<ThemeMode, ThemeInfo> = {
     deskBg: '#16181C',
     paperBg: '#1E2227',
     textColor: '#E8EAED',
-    accentColor: '#8AB4F8',
+    accentColor: '#2563EB',
   },
   sepia: {
     id: 'sepia',

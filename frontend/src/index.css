@@ -54,11 +54,11 @@
   --text-secondary: #9AA0A6;
   --text-muted: #5F6368;
   --border-subtle: #2D3139;
-  --border-focus: #8AB4F8;
-  --accent-primary: #8AB4F8;
-  --accent-hover: #AECBFA;
-  --accent-subtle: #1E2E4A;
-  --accent-text: #D2E3FC;
+  --border-focus: #3B82F6;
+  --accent-primary: #2563EB;
+  --accent-hover: #1D4ED8;
+  --accent-subtle: #17233B;
+  --accent-text: #93C5FD;
   --status-success: #81C995;
   --status-warning: #FDD663;
   --status-error: #F28B82;
@@ -118,6 +118,71 @@ html, body {
   background-color: var(--bg-app);
   color: var(--text-primary);
   transition: background-color 150ms ease, color 150ms ease;
+}
+
+/* Gemini-style Bottom AI Interaction Bar minimize/maximize animations */
+@keyframes gemini-bar-expand {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.32, 0.56);
+    border-radius: 9999px;
+  }
+  55% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1, 1);
+    border-radius: 1rem;
+  }
+}
+
+@keyframes gemini-bar-collapse {
+  0% {
+    opacity: 0.92;
+    transform: translateY(0) scale(1, 1);
+    border-radius: 1rem;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.24, 0.48);
+    border-radius: 9999px;
+  }
+}
+
+@keyframes gemini-pill-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-gemini-bar-expand {
+  transform-origin: bottom center;
+  animation: gemini-bar-expand 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-gemini-bar-collapse {
+  transform-origin: bottom center;
+  animation: gemini-bar-collapse 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.animate-gemini-pill-enter {
+  transform-origin: bottom center;
+  animation: gemini-pill-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-gemini-bar-expand,
+  .animate-gemini-bar-collapse,
+  .animate-gemini-pill-enter {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+  }
 }
 
 /* Theme-matched custom scrollbars across all scrollable containers */

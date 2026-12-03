@@ -457,8 +457,86 @@ describe('ChatContainer Component', () => {
       expect.anything(),
       expect.anything(),
     );
+    expect(container.querySelector('[data-testid="rag-context-receipt"]')).toBeNull();
 
     workspaceIndexSync.setCurrentProjectId(null);
+    useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
+  });
+
+  it('sends active_document_excerpt and other open tabs even without project_id, opens context preview, and shows context errors', async () => {
+    workspaceIndexSync.setCurrentProjectId(null);
+    useWorkspaceStore.setState({
+      activeTabPath: 'DocA.md',
+      openTabs: [
+        {
+          path: 'DocA.md',
+          name: 'DocA.md',
+          isDirty: false,
+          cleanSnapshot: 'Active tab content in DocA.',
+        },
+        {
+          path: 'DocB.docx',
+          name: 'DocB.docx',
+          isDirty: false,
+          canonicalContent: {
+            type: 'document',
+            children: [
+              {
+                type: 'paragraph',
+                children: [{ type: 'text', text: 'Second tab prose in DocB.' }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    useContextStore.getState().attachFile('external://Guide.docx', 'Guide.docx', 'Guide rules.');
+    useContextStore.getState().setError('Unsupported file test error');
+
+    const streamSpy = vi
+      .spyOn(aiClient, 'streamChat')
+      .mockImplementation(async (_payload, callbacks) => {
+        callbacks.onDone?.('Read both tabs.', { conversation_id: 'server-conv-55' });
+      });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    // Context error banner is visible
+    expect(container.querySelector('[data-testid="chat-context-error"]')?.textContent).toContain(
+      'Unsupported file test error',
+    );
+
+    // Clicking context-indicator opens ContextPreviewDialog
+    const indicator = container.querySelector('[data-testid="context-indicator"]') as HTMLButtonElement;
+    act(() => {
+      indicator.click();
+    });
+    const preview = document.querySelector('[data-testid="compiled-context-preview"]');
+    expect(preview?.textContent).toContain('=== FILE: Guide.docx ===');
+    expect(preview?.textContent).toContain('Guide rules.');
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Compare DocA and DocB');
+    });
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(streamSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        active_doc_path: 'DocA.md',
+        active_document_excerpt: 'Active tab content in DocA.',
+        context: expect.stringContaining('=== OPEN WORKSPACE TAB: DocB.docx ==='),
+      }),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(useChatStore.getState().activeConversationId).toBe('server-conv-55');
+    useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
   });
 });
 

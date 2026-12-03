@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from database.database import init_db
-from api.routes import providers, projects, conversations
+from api.routes import providers, projects, conversations, context
 from api.routes.ai import ai_router
 from config.settings import settings
 
@@ -34,6 +34,7 @@ app.add_middleware(
 app.include_router(providers.router, prefix="/api")
 app.include_router(projects.router, prefix="/api")
 app.include_router(conversations.router, prefix="/api")
+app.include_router(context.router, prefix="/api")
 app.include_router(ai_router)
 
 

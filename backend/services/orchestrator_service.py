@@ -9,7 +9,12 @@ from ai.operations import get_operation
 from ai.options import AIRequestOptions
 from api.schemas.ai import InteractRequest
 from services.ai_service import AIService
-from services.context_assembler import AssembledContext, context_assembler
+from services.context_assembler import (
+    AssembledContext,
+    context_assembler,
+    format_user_message_with_attachments,
+    sanitize_chat_history_for_attachments,
+)
 from services.conversation_service import conversation_service
 from services.project_service import project_service
 from services.web_search_service import (
@@ -20,6 +25,28 @@ from services.web_search_service import (
 
 PROPOSAL_TAG_REGEX = re.compile(
     r"<proposal(?:\s+[^>]*)?>(.*?)</proposal>", re.IGNORECASE | re.DOTALL
+)
+
+UNIVERSAL_SYSTEM_PROMPT = (
+    "You are the Universal AI Creative Studio Assistant with full, direct access to the user's entire workspace, "
+    "attached/uploaded context files, pinned files, open editor documents, Story Canon, and all AI Chat & Interaction Bar conversations.\n"
+    "All files attached in chat, uploaded to the Context Window, or pinned from the workspace have ALREADY been extracted to plain text "
+    "(including .docx, .md, .txt, .rtf, and .html) and are provided directly below under sections such as "
+    "\"=== ATTACHED & PINNED CONTEXT FILES (EXTRACTED FULL TEXT) ===\", \"=== FILE: ... ===\", \"=== PINNED FILE: ... ===\", "
+    "\"=== OPEN WORKSPACE TAB: ... ===\", \"=== ACTIVE EDITOR DOCUMENT ... ===\", and \"=== RETRIEVED WORKSPACE PASSAGES ===\", "
+    "as well as inside <attached_context_files> in the user message when present.\n"
+    "When <attached_context_files> is present in the user message, phrases like \"the attached file\", \"the context file\", "
+    "\"the uploaded file\", or \"the pinned file\" refer FIRST AND FOREMOST to the files inside <attached_context_files>.\n"
+    "NEVER claim you cannot access, open, or read attached files, context files, external files, workspace files, or past AI chat conversations "
+    "when their content is provided. Read the provided text directly, answer thoroughly, and cite exact filenames or sections."
+)
+
+EDIT_SYSTEM_PROMPT = (
+    "You are an expert fiction editor and writing assistant. "
+    "Rewrite ONLY the provided selection according to the instruction. "
+    "Actively use facts, Story Canon, pinned files, workspace passages, and prior conversation memory "
+    "from the Additional Context when relevant to the instruction; do NOT invent facts outside the selection or context. "
+    "Output ONLY the rewritten text without introductory phrases or commentary."
 )
 
 
@@ -211,6 +238,7 @@ class OrchestratorService:
         chat_messages: Optional[List[Dict[str, str]]] = None
 
         if plan.capability_id == "edit" and selected_text:
+            system_prompt = EDIT_SYSTEM_PROMPT
             op_id = plan.operation_id or "rewrite"
             op_def = get_operation(op_id) or get_operation("rewrite")
             template_name = op_def.template_name if op_def else "rewrite"
@@ -249,19 +277,19 @@ class OrchestratorService:
             if effective_context:
                 system_prompt += f"\n\n<workspace_context>\n{effective_context}\n</workspace_context>"
             prompt_str = req.prompt.strip()
+            if assembled and assembled.attached_files_block:
+                prompt_str = format_user_message_with_attachments(
+                    prompt_str,
+                    assembled.attached_files_block,
+                    assembled.attached_filenames,
+                )
             chat_messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt_str},
             ]
         else:
             # Conversational / Research / Analyze / Retrieve capability
-            sys_blocks = [
-                "You are the Universal AI Creative Studio Assistant with full access to the user's entire workspace.\n"
-                "You can read and analyze data from ALL workspace files and documents (including .docx, .md, .txt, and other files listed in the Workspace Document Inventory and Retrieved Workspace Passages), "
-                "all AI Chat conversations (in Recent Conversation Memory and Relevant Past Discussions), "
-                "Confirmed Story Canon, Pinned Context, and Online Research.\n"
-                "Never claim that you can only see the active document or cannot check other files or AI chat conversations—use the provided workspace inventory, retrieved passages from other documents, and conversation history to answer directly and cite relevant file names or chapters."
-            ]
+            sys_blocks = [UNIVERSAL_SYSTEM_PROMPT]
             if selected_text:
                 sys_blocks.append(
                     f"=== CURRENTLY SELECTED TEXT IN EDITOR ({active_doc_path or 'Active Tab'}) ===\n"
@@ -282,20 +310,44 @@ class OrchestratorService:
 
             system_prompt = "\n\n".join(sys_blocks)
 
+            has_attachments = bool(assembled and assembled.attached_files_block)
             chat_messages = [{"role": "system", "content": system_prompt}]
             if req.messages:
-                non_sys = [m for m in req.messages if m.role != "system"]
-                for m in non_sys:
-                    chat_messages.append({"role": m.role, "content": m.content})
-                if len(non_sys) == 1 and non_sys[0].role == "user":
-                    prompt_str = non_sys[0].content
-                else:
-                    prompt_str = "\n\n".join(
-                        f"{m.role.capitalize()}: {m.content}" for m in non_sys
-                    )
+                non_sys = [
+                    {"role": m.role, "content": m.content}
+                    for m in req.messages
+                    if m.role != "system"
+                ]
+                if req.prompt and req.prompt.strip() and (
+                    not non_sys
+                    or non_sys[-1]["role"] != "user"
+                    or non_sys[-1]["content"].strip() != req.prompt.strip()
+                ):
+                    non_sys.append({"role": "user", "content": req.prompt})
             else:
-                chat_messages.append({"role": "user", "content": req.prompt})
-                prompt_str = req.prompt
+                non_sys = [{"role": "user", "content": req.prompt}]
+
+            if has_attachments:
+                non_sys = sanitize_chat_history_for_attachments(non_sys, True)
+                for idx in range(len(non_sys) - 1, -1, -1):
+                    if non_sys[idx]["role"] == "user":
+                        non_sys[idx] = {
+                            "role": "user",
+                            "content": format_user_message_with_attachments(
+                                non_sys[idx]["content"],
+                                assembled.attached_files_block,  # type: ignore[union-attr]
+                                assembled.attached_filenames,  # type: ignore[union-attr]
+                            ),
+                        }
+                        break
+
+            chat_messages.extend(non_sys)
+            if len(non_sys) == 1 and non_sys[0]["role"] == "user":
+                prompt_str = non_sys[0]["content"]
+            else:
+                prompt_str = "\n\n".join(
+                    f"{m['role'].capitalize()}: {m['content']}" for m in non_sys
+                )
 
         # 6. Stream SSE response events
         if assembled is not None:

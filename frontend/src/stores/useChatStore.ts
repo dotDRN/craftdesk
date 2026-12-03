@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { apiClient } from '../api/client';
 
 export interface ChatMessage {
   id: string;
@@ -102,6 +103,7 @@ export interface ChatState {
     assistantReply: string,
     serverConversationId?: string,
   ) => void;
+  syncActiveConversationId: (serverConversationId: string) => void;
 }
 
 const initialStored = loadStoredConversations();
@@ -296,6 +298,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   clearMessages: () => {
+    const prevActiveId = get().activeConversationId;
     set((state) => {
       const nextConversations = state.conversations.map((c) =>
         c.id === state.activeConversationId ? { ...c, messages: [], updatedAt: Date.now() } : c,
@@ -309,6 +312,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         isStreaming: false,
       };
     });
+
+    if (prevActiveId && import.meta.env.MODE !== 'test') {
+      apiClient.delete(`/conversations/${encodeURIComponent(prevActiveId)}`).catch(() => {});
+    }
   },
 
   createNewConversation: (title = 'New Conversation') => {
@@ -374,6 +381,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         conversations: nextConversations,
       };
     });
+
+    if (id && import.meta.env.MODE !== 'test') {
+      apiClient.delete(`/conversations/${encodeURIComponent(id)}`).catch(() => {});
+    }
   },
 
   renameConversation: (id, title) => {
@@ -545,6 +556,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
         conversations: nextConversations,
         activeConversationId: newConvId,
         messages: newTurnMessages,
+      };
+    });
+  },
+
+  syncActiveConversationId: (serverConversationId) => {
+    const trimmed = serverConversationId?.trim();
+    if (!trimmed) return;
+
+    set((state) => {
+      if (state.activeConversationId === trimmed) return state;
+      const existingIdx = state.conversations.findIndex(
+        (c) => c.id === state.activeConversationId,
+      );
+      if (existingIdx < 0) return state;
+
+      // Avoid duplicate ID collision if serverConversationId already exists in another entry
+      if (state.conversations.some((c, idx) => idx !== existingIdx && c.id === trimmed)) {
+        return state;
+      }
+
+      const nextConversations = state.conversations.map((c, idx) =>
+        idx === existingIdx ? { ...c, id: trimmed } : c,
+      );
+      saveStoredConversations(nextConversations, trimmed);
+      return {
+        conversations: nextConversations,
+        activeConversationId: trimmed,
       };
     });
   },
