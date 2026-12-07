@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Palette, Cpu, Sun, Moon, BookOpen, Leaf, Check } from 'lucide-react';
+import { Palette, Cpu, ShieldCheck, Sun, Moon, BookOpen, Leaf, Check } from 'lucide-react';
 import { useThemeStore, THEMES, type ThemeMode } from '../../stores/useThemeStore';
 import { ProviderSettings } from '../ProviderSettings';
+import { AIPermissionsSettings } from './AIPermissionsSettings';
 
 const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
   light: <Sun size={18} className="text-amber-500" />,
@@ -11,7 +12,7 @@ const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
 };
 
 export const SettingsView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'appearance' | 'providers'>('appearance');
+  const [activeTab, setActiveTab] = useState<'appearance' | 'providers' | 'permissions'>('appearance');
   const { theme, setTheme } = useThemeStore();
 
   return (
@@ -55,6 +56,20 @@ export const SettingsView: React.FC = () => {
         >
           <Cpu size={16} />
           <span>AI Providers</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="settings-tab-permissions"
+          onClick={() => setActiveTab('permissions')}
+          className={`flex items-center gap-2 pb-2.5 px-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            activeTab === 'permissions'
+              ? 'border-[var(--accent-primary)] text-[var(--accent-primary)] font-semibold'
+              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <ShieldCheck size={16} />
+          <span>AI Permissions</span>
         </button>
       </div>
 
@@ -149,6 +164,12 @@ export const SettingsView: React.FC = () => {
       {activeTab === 'providers' && (
         <div data-testid="providers-settings-section">
           <ProviderSettings />
+        </div>
+      )}
+
+      {activeTab === 'permissions' && (
+        <div data-testid="permissions-settings-section">
+          <AIPermissionsSettings />
         </div>
       )}
     </div>

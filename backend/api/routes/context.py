@@ -21,27 +21,44 @@ class ExtractContextRequest(BaseModel):
     content_base64: str = Field(..., min_length=1)
 
 
+def _extract_run_text(run_elem: ET.Element, parts: List[str]) -> None:
+    for r_child in run_elem:
+        r_tag = r_child.tag
+        if r_tag == f"{DOCX_NS_W}t" and r_child.text:
+            parts.append(r_child.text)
+        elif r_tag == f"{DOCX_NS_W}tab":
+            parts.append("\t")
+        elif r_tag in (f"{DOCX_NS_W}br", f"{DOCX_NS_W}cr"):
+            parts.append("\n")
+
+
 def _extract_paragraph_text(p_elem: ET.Element) -> str:
-    """Extracts text from a WordprocessingML <w:p> element while avoiding duplicate nested textboxes."""
+    """Extracts text from a WordprocessingML <w:p> element while avoiding duplicate nested textboxes and deleted revisions."""
     parts: List[str] = []
-    for child in p_elem:
-        tag = child.tag
-        if tag == f"{DOCX_NS_W}r":
-            for r_child in child:
-                r_tag = r_child.tag
-                if r_tag == f"{DOCX_NS_W}t" and r_child.text:
-                    parts.append(r_child.text)
-                elif r_tag == f"{DOCX_NS_W}tab":
-                    parts.append("\t")
-                elif r_tag in (f"{DOCX_NS_W}br", f"{DOCX_NS_W}cr"):
-                    parts.append("\n")
-                elif r_tag == f"{DOCX_NS_W}pict" or r_tag == f"{DOCX_NS_W}drawing":
-                    # Textboxes inside drawings/picts are extracted via txbxContent walk
-                    pass
-        elif tag == f"{DOCX_NS_W}hyperlink":
-            for hl_child in child.iter():
-                if hl_child.tag == f"{DOCX_NS_W}t" and hl_child.text:
-                    parts.append(hl_child.text)
+
+    def walk_inline(elem: ET.Element) -> None:
+        for child in elem:
+            tag = child.tag
+            if tag == f"{DOCX_NS_W}r":
+                _extract_run_text(child, parts)
+            elif tag in (
+                f"{DOCX_NS_W}hyperlink",
+                f"{DOCX_NS_W}ins",
+                f"{DOCX_NS_W}smartTag",
+                f"{DOCX_NS_W}sdt",
+                f"{DOCX_NS_W}sdtContent",
+            ):
+                walk_inline(child)
+            elif tag in (
+                f"{DOCX_NS_W}del",
+                f"{DOCX_NS_W}moveFrom",
+                f"{DOCX_NS_W}pict",
+                f"{DOCX_NS_W}drawing",
+            ):
+                # Skip deleted revisions; textboxes inside drawings/picts are extracted via txbxContent walk
+                continue
+
+    walk_inline(p_elem)
     return "".join(parts)
 
 
@@ -76,7 +93,7 @@ def _extract_docx_xml_part(xml_bytes: bytes) -> List[str]:
                         if cell_paras:
                             cell_texts.append(" ".join(cell_paras))
                     if cell_texts:
-                        lines.append("\t".join(cell_texts))
+                        lines.append(" | ".join(cell_texts))
             else:
                 walk_container(child)
 

@@ -1,0 +1,397 @@
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
+from pydantic import BaseModel
+
+from ai.tools.schemas import (
+    CreateFileArgs,
+    CreateFolderArgs,
+    DeleteBlocksArgs,
+    DeleteFileArgs,
+    DeleteFolderArgs,
+    DuplicateFileArgs,
+    EditOtherFileArgs,
+    FindAndReplaceArgs,
+    FormatBlocksArgs,
+    FormatInlineArgs,
+    InsertBlocksArgs,
+    ListWorkspaceFilesArgs,
+    MoveFileArgs,
+    OpenFileArgs,
+    ReadDocumentBlocksArgs,
+    ReadFileArgs,
+    RenameFileArgs,
+    ReorderBlocksArgs,
+    ReplaceBlockArgs,
+    ReplaceBlockRangeArgs,
+    ReplaceDocumentArgs,
+    SearchDocumentArgs,
+)
+
+THINK_TAG_REGEX = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+AI_COMMANDS_REGEX = re.compile(
+    r"<ai_commands>\s*(.*?)\s*</ai_commands>", re.IGNORECASE | re.DOTALL
+)
+TOOL_CALL_TAG_REGEX = re.compile(
+    r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL
+)
+FENCED_COMMANDS_REGEX = re.compile(
+    r"```(?:json:commands|json)\s*(\[\s*\{.*?\}\s*\])\s*```",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _compact_json_schema(model: Type[BaseModel]) -> Dict[str, Any]:
+    """Produces a compact JSON Schema without redundant Pydantic 'title' noise for local LLMs."""
+    raw = model.model_json_schema()
+
+    def _clean(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            out: Dict[str, Any] = {}
+            for k, v in obj.items():
+                if k in ("title", "$defs"):
+                    continue
+                if k == "anyOf" and isinstance(v, list):
+                    non_null = [item for item in v if item != {"type": "null"}]
+                    if len(non_null) == 1:
+                        cleaned_single = _clean(non_null[0])
+                        if isinstance(cleaned_single, dict):
+                            out.update(cleaned_single)
+                        continue
+                out[k] = _clean(v)
+            return out
+        if isinstance(obj, list):
+            return [_clean(i) for i in obj]
+        return obj
+
+    cleaned = _clean(raw)
+    if isinstance(cleaned, dict):
+        cleaned.setdefault("type", "object")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    category: str  # "editor_write" | "editor_read" | "file_read" | "file_write" | "file_destructive"
+    permission_domain: Optional[str]  # Matches frontend PermissionDomain or None for read-only
+    args_model: Type[BaseModel]
+    is_read_only: bool = False
+    is_destructive: bool = False
+
+    def to_openai_tool(self) -> Dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": _compact_json_schema(self.args_model),
+            },
+        }
+
+
+class ToolRegistry:
+    """Scalable central registry for autonomous AI editor and workspace file tools."""
+
+    def __init__(self) -> None:
+        self._specs: Dict[str, ToolSpec] = {}
+        self._register_builtin_tools()
+
+    def register(self, spec: ToolSpec) -> None:
+        self._specs[spec.name] = spec
+
+    def get(self, name: str) -> Optional[ToolSpec]:
+        return self._specs.get(name)
+
+    def list_specs(
+        self,
+        categories: Optional[Iterable[str]] = None,
+        excluded_domains: Optional[Iterable[str]] = None,
+    ) -> List[ToolSpec]:
+        cat_set = set(categories) if categories is not None else None
+        excl_set = set(excluded_domains) if excluded_domains is not None else set()
+        specs: List[ToolSpec] = []
+        for spec in self._specs.values():
+            if cat_set is not None and spec.category not in cat_set:
+                continue
+            if spec.permission_domain and spec.permission_domain in excl_set:
+                continue
+            specs.append(spec)
+        return specs
+
+    def to_openai_tools(
+        self,
+        categories: Optional[Iterable[str]] = None,
+        excluded_domains: Optional[Iterable[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        return [
+            spec.to_openai_tool()
+            for spec in self.list_specs(categories=categories, excluded_domains=excluded_domains)
+        ]
+
+    def to_fallback_prompt_docs(
+        self,
+        categories: Optional[Iterable[str]] = None,
+        excluded_domains: Optional[Iterable[str]] = None,
+    ) -> str:
+        specs = self.list_specs(categories=categories, excluded_domains=excluded_domains)
+        lines = [
+            "AVAILABLE COMMANDS (emit a JSON array inside <ai_commands>[...]</ai_commands>):",
+            "Each item must be {\"name\": \"<tool_name>\", \"arguments\": {...}}.",
+        ]
+        for spec in specs:
+            schema = _compact_json_schema(spec.args_model)
+            props = list((schema.get("properties") or {}).keys())
+            req = schema.get("required") or []
+            lines.append(
+                f"- {spec.name}({', '.join(props)}; required={req}): {spec.description}"
+            )
+        return "\n".join(lines)
+
+    def validate_call(self, name: str, raw_args: Any) -> Dict[str, Any]:
+        spec = self.get(name)
+        if not spec:
+            raise ValueError(f"Unknown tool '{name}'.")
+        if raw_args is None:
+            raw_args = {}
+        if isinstance(raw_args, str):
+            raw_args = json.loads(raw_args) if raw_args.strip() else {}
+        if not isinstance(raw_args, dict):
+            raise ValueError(f"Arguments for '{name}' must be a JSON object.")
+        validated = spec.args_model.model_validate(raw_args)
+        return validated.model_dump(mode="json")
+
+    def extract_fallback_commands(
+        self, raw_text: str
+    ) -> Tuple[str, List[Dict[str, Any]], bool]:
+        """Extracts fallback <ai_commands> or <tool_call> JSON calls from model text.
+
+        Returns (prose_without_command_blocks, parsed_call_dicts, had_parse_error).
+        """
+        cleaned = THINK_TAG_REGEX.sub("", raw_text or "").strip()
+
+        # Check for <tool_call>...</tool_call> blocks (common when local models leak XML tool calls into text)
+        tc_matches = list(TOOL_CALL_TAG_REGEX.finditer(cleaned))
+        if tc_matches:
+            calls: List[Dict[str, Any]] = []
+            parse_err = False
+            prose = TOOL_CALL_TAG_REGEX.sub("", cleaned).strip()
+            for m in tc_matches:
+                blob = m.group(1).strip()
+                try:
+                    parsed = json.loads(blob)
+                    items = parsed if isinstance(parsed, list) else [parsed]
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("name"), str):
+                            calls.append(
+                                {
+                                    "name": item["name"].strip(),
+                                    "arguments": item.get("arguments") or item.get("args") or {},
+                                }
+                            )
+                except json.JSONDecodeError:
+                    parse_err = True
+            return prose, calls, parse_err and len(calls) == 0
+
+        match = AI_COMMANDS_REGEX.search(cleaned)
+        if not match:
+            match = FENCED_COMMANDS_REGEX.search(cleaned)
+        if not match:
+            return cleaned, [], False
+
+        json_blob = match.group(1).strip()
+        prose = (cleaned[: match.start()] + cleaned[match.end() :]).strip()
+        try:
+            parsed = json.loads(json_blob)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if not isinstance(parsed, list):
+                return prose, [], True
+            calls = []
+            for item in parsed:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    calls.append(
+                        {
+                            "name": item["name"].strip(),
+                            "arguments": item.get("arguments") or item.get("args") or {},
+                        }
+                    )
+            return prose, calls, len(calls) == 0 and len(parsed) > 0
+        except json.JSONDecodeError:
+            return prose, [], True
+
+    def _register_builtin_tools(self) -> None:
+        builtins = [
+            # Editor Write
+            ToolSpec(
+                name="replace_block",
+                description="Replace a single block (by block_id e.g. 'b1') with Markdown content.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ReplaceBlockArgs,
+            ),
+            ToolSpec(
+                name="replace_block_range",
+                description="Replace a contiguous range of blocks from start_block_id to end_block_id.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ReplaceBlockRangeArgs,
+            ),
+            ToolSpec(
+                name="insert_blocks",
+                description="Insert new Markdown blocks before/after anchor_block_id ('bN', 'start', 'end', or 'cursor').",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=InsertBlocksArgs,
+            ),
+            ToolSpec(
+                name="delete_blocks",
+                description="Delete one or more blocks by their block_ids from the active document.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=DeleteBlocksArgs,
+            ),
+            ToolSpec(
+                name="find_and_replace",
+                description="Find and replace exact text in the active document or a specific block_id.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=FindAndReplaceArgs,
+            ),
+            ToolSpec(
+                name="format_blocks",
+                description="Change block style (paragraph, h1, h2, h3, quote, bullet, number, code) or alignment.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=FormatBlocksArgs,
+            ),
+            ToolSpec(
+                name="format_inline",
+                description="Apply or remove bold, italic, underline, strikethrough, or code marks on target_text in block_id.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=FormatInlineArgs,
+            ),
+            ToolSpec(
+                name="reorder_blocks",
+                description="Move block_ids before or after target_anchor_id.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ReorderBlocksArgs,
+            ),
+            ToolSpec(
+                name="replace_document",
+                description="Replace the entire active document with new Markdown content.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ReplaceDocumentArgs,
+            ),
+            # Editor Read
+            ToolSpec(
+                name="read_document_blocks",
+                description="Read a range of blocks from the active document (useful for long files).",
+                category="editor_read",
+                permission_domain=None,
+                args_model=ReadDocumentBlocksArgs,
+                is_read_only=True,
+            ),
+            ToolSpec(
+                name="search_document",
+                description="Search the active document for a phrase and return matching block IDs and text.",
+                category="editor_read",
+                permission_domain=None,
+                args_model=SearchDocumentArgs,
+                is_read_only=True,
+            ),
+            # Workspace Read
+            ToolSpec(
+                name="list_workspace_files",
+                description="List files and folders inside the workspace or a subfolder.",
+                category="file_read",
+                permission_domain=None,
+                args_model=ListWorkspaceFilesArgs,
+                is_read_only=True,
+            ),
+            ToolSpec(
+                name="read_file",
+                description="Read the full text content of a workspace file by relative path.",
+                category="file_read",
+                permission_domain=None,
+                args_model=ReadFileArgs,
+                is_read_only=True,
+            ),
+            # Workspace Manage
+            ToolSpec(
+                name="create_file",
+                description="Create a new workspace file (.md, .txt, .docx, .html, .rtf) with Markdown content.",
+                category="file_write",
+                permission_domain="fileCreateAndOpen",
+                args_model=CreateFileArgs,
+            ),
+            ToolSpec(
+                name="create_folder",
+                description="Create a new folder in the workspace.",
+                category="file_write",
+                permission_domain="fileCreateAndOpen",
+                args_model=CreateFolderArgs,
+            ),
+            ToolSpec(
+                name="open_file",
+                description="Open an existing workspace file in the editor.",
+                category="file_write",
+                permission_domain="fileCreateAndOpen",
+                args_model=OpenFileArgs,
+            ),
+            ToolSpec(
+                name="rename_file",
+                description="Rename an existing file in the workspace.",
+                category="file_write",
+                permission_domain="fileRenameAndMove",
+                args_model=RenameFileArgs,
+            ),
+            ToolSpec(
+                name="move_file",
+                description="Move a file into destination_folder (use '' for workspace root).",
+                category="file_write",
+                permission_domain="fileRenameAndMove",
+                args_model=MoveFileArgs,
+            ),
+            ToolSpec(
+                name="duplicate_file",
+                description="Copy an existing workspace file to destination_path.",
+                category="file_write",
+                permission_domain="fileCreateAndOpen",
+                args_model=DuplicateFileArgs,
+            ),
+            ToolSpec(
+                name="edit_other_file",
+                description="Apply block edits to another workspace file (not necessarily the active tab).",
+                category="file_write",
+                permission_domain="editOtherFiles",
+                args_model=EditOtherFileArgs,
+            ),
+            # Workspace Destructive
+            ToolSpec(
+                name="delete_file",
+                description="Delete a file from the workspace (requires confirmation unless Turbo mode is enabled).",
+                category="file_destructive",
+                permission_domain="fileDelete",
+                args_model=DeleteFileArgs,
+                is_destructive=True,
+            ),
+            ToolSpec(
+                name="delete_folder",
+                description="Delete a folder and its contents from the workspace (requires confirmation unless Turbo mode is enabled).",
+                category="file_destructive",
+                permission_domain="folderDelete",
+                args_model=DeleteFolderArgs,
+                is_destructive=True,
+            ),
+        ]
+        for spec in builtins:
+            self.register(spec)
+
+
+tool_registry = ToolRegistry()

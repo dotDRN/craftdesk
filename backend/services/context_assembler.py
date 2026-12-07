@@ -1,17 +1,31 @@
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.document import DocumentChunk, WorkspaceDocument
-from retrieval.chunker import estimate_token_count
+from retrieval.chunker import StructuralChunker, estimate_token_count
 from retrieval.fts5_service import RetrievedChunk
 from retrieval.hybrid_retriever import HybridRetrievalService, hybrid_retrieval_service
 from retrieval.vector_service import EmbedCallback
 from services.conversation_service import conversation_service
 from services.project_service import project_service, sanitize_indexable_content
 from services.web_search_service import WebSearchResultItem
+
+DEFAULT_MODEL_CONTEXT_WINDOW = 12288
+
+QUERY_STOPWORDS = {
+    "the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with",
+    "what", "who", "where", "when", "why", "how", "which", "whose", "whom",
+    "does", "do", "did", "done", "can", "could", "would", "should", "will", "shall", "may", "might",
+    "about", "from", "this", "that", "these", "those", "have", "has", "had", "are", "been", "being",
+    "there", "their", "they", "them", "then", "than", "into", "onto", "over", "under",
+    "your", "yours", "you", "me", "my", "mine", "our", "ours", "we", "us", "it", "its",
+    "file", "files", "document", "documents", "doc", "attached", "context",
+    "please", "tell", "give", "explain", "describe", "summary", "summarize", "read", "check", "find",
+    "according", "based", "say", "says", "said", "mention", "mentions", "mentioned",
+}
 
 
 STALE_FILE_REFUSAL_REGEX = re.compile(
@@ -93,9 +107,228 @@ def format_user_message_with_attachments(
         f"{block}\n"
         "</attached_context_files>\n\n"
         "[Instruction: The files above are the user's currently attached, uploaded, or pinned context files, "
-        "already extracted to plain text. Answer the user's request below directly from these files first.]\n\n"
+        "already extracted to plain text. Answer strictly from the exact text above: verify every name, number, "
+        "date, and quote against the provided text. If a detail is not present or falls in an omitted section, "
+        "state clearly that it is not visible in the provided excerpt instead of guessing or inventing details.]\n\n"
         f"{user_text}"
     )
+
+
+def _extract_meaningful_query_terms(query: str) -> List[str]:
+    tokens = re.findall(r"\b[\w'-]+\b", (query or "").lower())
+    terms: List[str] = []
+    for tok in tokens:
+        cleaned = re.sub(r"[^\w]", "", tok)
+        if not cleaned:
+            continue
+        if cleaned.isdigit() or (len(cleaned) >= 2 and cleaned not in QUERY_STOPWORDS):
+            if cleaned not in terms:
+                terms.append(cleaned)
+    return terms
+
+
+def _split_oversized_text_slices(text: str, slice_chars: int = 1100) -> List[str]:
+    """Splits text without structural headings/blank lines into paragraph- or window-sized slices."""
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+    if len(paragraphs) > 1:
+        slices: List[str] = []
+        buf: List[str] = []
+        buf_len = 0
+        for p in paragraphs:
+            if len(p) > slice_chars:
+                if buf:
+                    slices.append("\n\n".join(buf))
+                    buf = []
+                    buf_len = 0
+                for start in range(0, len(p), slice_chars):
+                    slices.append(p[start : start + slice_chars].strip())
+            elif buf_len + len(p) > slice_chars and buf:
+                slices.append("\n\n".join(buf))
+                buf = [p]
+                buf_len = len(p)
+            else:
+                buf.append(p)
+                buf_len += len(p) + 2
+        if buf:
+            slices.append("\n\n".join(buf))
+        return slices
+
+    return [text[i : i + slice_chars].strip() for i in range(0, len(text), slice_chars) if text[i : i + slice_chars].strip()]
+
+
+def _select_relevant_excerpts(
+    text: str,
+    query: str,
+    max_tokens: int,
+    filename: str = "document",
+) -> Tuple[str, int, int, bool]:
+    """Selects opening + query-relevant sections of an oversized document within max_tokens.
+
+    Returns (selected_text, included_chars, total_chars, truncated).
+    """
+    cleaned = (text or "").strip()
+    total_chars = len(cleaned)
+    if not cleaned:
+        return "", 0, 0, False
+
+    if max_tokens <= 0 or estimate_token_count(cleaned) <= max_tokens:
+        return cleaned, total_chars, total_chars, False
+
+    # Reserve tokens for the truncation/coverage note
+    note_reserve = 45
+    effective_budget = max(80, max_tokens - note_reserve)
+
+    if effective_budget <= 140:
+        head = cleaned[: max(120, effective_budget * 4)]
+        pct = max(1, min(99, round((len(head) / max(1, total_chars)) * 100)))
+        out = (
+            f"{head}\n\n"
+            f'[Note: Showing ~{pct}% of "{filename}" (opening excerpt). Do not guess facts from omitted sections.]'
+        )
+        return out, len(head), total_chars, True
+
+    chunker = StructuralChunker(target_tokens=280, max_tokens=420)
+    chunk_res = chunker.chunk_document(cleaned, filename=filename)
+    raw_chunks = [c.content.strip() for c in chunk_res.chunks if c.content.strip()]
+
+    # Fallback slicing when document lacks headings/blank lines or has giant single blocks
+    if len(raw_chunks) <= 1 or any(estimate_token_count(c) > max(450, effective_budget // 2) for c in raw_chunks):
+        expanded: List[str] = []
+        if raw_chunks:
+            for rc in raw_chunks:
+                if estimate_token_count(rc) > max(420, effective_budget // 2):
+                    expanded.extend(_split_oversized_text_slices(rc, slice_chars=1100))
+                else:
+                    expanded.append(rc)
+        else:
+            expanded = _split_oversized_text_slices(cleaned, slice_chars=1100)
+        raw_chunks = [c for c in expanded if c]
+
+    if len(raw_chunks) <= 1:
+        head = cleaned[: effective_budget * 4]
+        pct = max(1, min(99, round((len(head) / max(1, total_chars)) * 100)))
+        out = (
+            f"{head}\n\n"
+            f'[Note: Showing ~{pct}% of "{filename}" (opening excerpt). Do not guess facts from omitted sections.]'
+        )
+        return out, len(head), total_chars, True
+
+    terms = _extract_meaningful_query_terms(query)
+    # Also extract 2-word phrases and capitalized/numeric entities from original query
+    phrases: List[str] = []
+    if len(terms) >= 2:
+        for i in range(len(terms) - 1):
+            phrases.append(f"{terms[i]} {terms[i + 1]}")
+    proper_entities = [
+        w.lower()
+        for w in re.findall(r"\b[A-Z][a-zA-Z0-9_-]{2,}\b|\b\d{2,}\b", query or "")
+        if w.lower() not in QUERY_STOPWORDS
+    ]
+
+    scored: List[Tuple[int, float, str]] = []
+    for idx, chunk_text in enumerate(raw_chunks):
+        lower_chunk = chunk_text.lower()
+        score = 0.0
+        for term in terms:
+            count = lower_chunk.count(term)
+            if count > 0:
+                # Term presence + capped frequency boost
+                score += 3.0 + min(3, count) * 1.0
+        for phrase in phrases:
+            if phrase in lower_chunk:
+                score += 6.0
+        for ent in proper_entities:
+            if ent in lower_chunk:
+                score += 4.5
+        scored.append((idx, score, chunk_text))
+
+    selected_indices: List[int] = []
+    used = 0
+
+    # Always include opening chunk (index 0) first if it fits comfortably
+    first_tokens = estimate_token_count(raw_chunks[0])
+    if first_tokens <= effective_budget:
+        selected_indices.append(0)
+        used += first_tokens
+
+    # Rank remaining chunks by relevance score descending, then index ascending
+    remaining_ranked = sorted(
+        [item for item in scored if item[0] not in selected_indices],
+        key=lambda item: (-item[1], item[0]),
+    )
+    for idx, _score, chunk_text in remaining_ranked:
+        c_tokens = estimate_token_count(chunk_text)
+        if used + c_tokens <= effective_budget:
+            selected_indices.append(idx)
+            used += c_tokens
+
+    # If nothing else fit alongside chunk 0 (unlikely), ensure at least top-scoring chunk is present
+    if not selected_indices:
+        best_idx = remaining_ranked[0][0] if remaining_ranked else 0
+        clipped = raw_chunks[best_idx][: effective_budget * 4]
+        pct = max(1, min(99, round((len(clipped) / max(1, total_chars)) * 100)))
+        out = (
+            f"{clipped}\n\n"
+            f'[Note: Showing ~{pct}% of "{filename}" (most relevant excerpt). Do not guess facts from omitted sections.]'
+        )
+        return out, len(clipped), total_chars, True
+
+    selected_indices.sort()
+    parts: List[str] = []
+    included_chars = 0
+    prev_idx: Optional[int] = None
+    for idx in selected_indices:
+        if prev_idx is not None and idx > prev_idx + 1:
+            parts.append("[... omitted section ...]")
+        chunk_body = raw_chunks[idx]
+        parts.append(chunk_body)
+        included_chars += len(chunk_body)
+        prev_idx = idx
+
+    if selected_indices[-1] < len(raw_chunks) - 1:
+        parts.append("[... omitted trailing section ...]")
+
+    pct = max(1, min(99, round((included_chars / max(1, total_chars)) * 100)))
+    parts.append(
+        f'[Note: Showing ~{pct}% of "{filename}" (opening + sections most relevant to your question). Do not guess facts from omitted sections.]'
+    )
+    return "\n\n".join(parts), min(total_chars, included_chars), total_chars, True
+
+
+def _split_explicit_context_blocks(cleaned_explicit: str) -> List[Tuple[str, str, str, bool]]:
+    """Splits explicit_context into [(header_line, body, display_name, is_file_block)]."""
+    # Strip wrapper banner if already present so we split clean individual blocks
+    working = re.sub(
+        r"^=== ATTACHED & PINNED CONTEXT FILES \(EXTRACTED FULL TEXT\) ===\s*",
+        "",
+        cleaned_explicit.strip(),
+    ).strip()
+    if not working:
+        return []
+
+    matches = list(ATTACHED_FILE_HEADER_REGEX.finditer(working))
+    if not matches:
+        is_surrounding = working.startswith("[Surrounding")
+        return [("", working, "Attached Context", not is_surrounding)]
+
+    blocks: List[Tuple[str, str, str, bool]] = []
+    if matches[0].start() > 0:
+        preamble = working[: matches[0].start()].strip()
+        if preamble:
+            is_surrounding = preamble.startswith("[Surrounding")
+            blocks.append(("", preamble, "Surrounding Editor Context", not is_surrounding))
+
+    for i, m in enumerate(matches):
+        header_line = m.group(0).strip()
+        raw_name = m.group(1).strip()
+        short_name = raw_name.replace("external://", "").rsplit("/", 1)[-1] or raw_name
+        body_start = m.end()
+        body_end = matches[i + 1].start() if i + 1 < len(matches) else len(working)
+        body = working[body_start:body_end].strip()
+        if body:
+            blocks.append((header_line, body, short_name, True))
+
+    return blocks
 
 
 def _extract_attached_filenames(text: str) -> List[str]:
@@ -131,6 +364,11 @@ class AssembledContext:
     conversation_id: Optional[str] = None
     attached_files_block: str = ""
     attached_filenames: List[str] = field(default_factory=list)
+    system_context: str = ""
+    context_window: int = DEFAULT_MODEL_CONTEXT_WINDOW
+    coverage_percent: float = 100.0
+    truncated: bool = False
+    file_coverage: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class ContextAssembler:
@@ -166,15 +404,22 @@ class ContextAssembler:
         top_k: int = 6,
         max_token_budget: Optional[int] = None,
         embed_fn: Optional[EmbedCallback] = None,
+        existing_message_contents: Optional[List[str]] = None,
+        context_window: int = DEFAULT_MODEL_CONTEXT_WINDOW,
     ) -> AssembledContext:
         budget = max_token_budget or self.default_token_budget
         used_tokens = 0
         sections: List[str] = []
+        system_sections: List[str] = []
         sources: List[ContextSourceCitation] = []
         retrieval_mode = "explicit_only"
         resolved_conv_id = conversation_id
         attached_parts: List[str] = []
         attached_filenames: List[str] = []
+        file_coverage: List[Dict[str, Any]] = []
+        existing_msg_set = {
+            m.strip() for m in (existing_message_contents or []) if m and m.strip()
+        }
 
         def _append_attached_names(text: str) -> None:
             for fname in _extract_attached_filenames(text):
@@ -184,67 +429,137 @@ class ContextAssembler:
         # Tier 1A: Explicit Context (surrounding text or manually attached files)
         if explicit_context and explicit_context.strip():
             cleaned_explicit = sanitize_indexable_content(explicit_context).strip()
-            if (
-                "=== FILE:" in cleaned_explicit
-                and "=== ATTACHED & PINNED CONTEXT FILES" not in cleaned_explicit
-            ):
-                cleaned_explicit = (
-                    "=== ATTACHED & PINNED CONTEXT FILES (EXTRACTED FULL TEXT) ===\n"
-                    + cleaned_explicit
-                )
-            exp_tokens = estimate_token_count(cleaned_explicit)
-            if exp_tokens > int(budget * 0.6):
-                # Cap explicit context to 60% of budget so RAG, Canon & Memory have room
-                max_chars = int(budget * 0.6) * 4
-                cleaned_explicit = (
-                    cleaned_explicit[:max_chars] + "\n[... explicit context truncated]"
-                )
-                exp_tokens = estimate_token_count(cleaned_explicit)
+            blocks = _split_explicit_context_blocks(cleaned_explicit)
+            explicit_cap = int(budget * 0.75)
 
-            sections.append(cleaned_explicit)
-            used_tokens += exp_tokens
-            sources.append(
-                ContextSourceCitation(
-                    source_type="explicit",
-                    label="Active Selection / Attached Context",
-                    relative_path=active_doc_path,
-                    token_count=exp_tokens,
-                    preview=cleaned_explicit[:140],
-                )
+            file_blocks = [b for b in blocks if b[3]]
+            non_file_blocks = [b for b in blocks if not b[3]]
+
+            remaining_explicit = explicit_cap
+            kept_non_file: List[str] = []
+            for _hdr, body, _name, _is_file in non_file_blocks:
+                b_tok = estimate_token_count(body)
+                if b_tok > remaining_explicit and remaining_explicit > 100:
+                    body = body[: remaining_explicit * 4] + "\n[... truncated]"
+                    b_tok = estimate_token_count(body)
+                if b_tok <= remaining_explicit:
+                    kept_non_file.append(body)
+                    remaining_explicit -= b_tok
+                    used_tokens += b_tok
+
+            if kept_non_file:
+                non_file_joined = "\n\n".join(kept_non_file)
+                sections.append(non_file_joined)
+                system_sections.append(non_file_joined)
+
+            kept_file_sections: List[str] = []
+            total_file_tokens = sum(
+                estimate_token_count(f"{hdr}\n{body}" if hdr else body)
+                for hdr, body, _name, _is_file in file_blocks
             )
 
-            # Separate file attachments / open workspace tabs from pure editor surrounding text
-            file_match = FILE_SECTION_START_REGEX.search(cleaned_explicit)
-            if file_match:
-                file_slice = cleaned_explicit[file_match.start() :].strip()
-                if file_slice:
-                    attached_parts.append(file_slice)
-                    _append_attached_names(file_slice)
-            elif not cleaned_explicit.startswith("[Surrounding"):
-                attached_parts.append(cleaned_explicit)
-                _append_attached_names(cleaned_explicit)
+            for hdr, body, short_name, _is_file in file_blocks:
+                raw_block = f"{hdr}\n{body}" if hdr else body
+                raw_tok = estimate_token_count(raw_block)
+                if total_file_tokens <= remaining_explicit or total_file_tokens == 0:
+                    alloc_tok = raw_tok
+                else:
+                    # Proportional allocation based on file size, reserving minimum usable slice
+                    alloc_tok = max(
+                        200,
+                        int(remaining_explicit * (raw_tok / max(1, total_file_tokens))),
+                    )
+
+                hdr_tok = estimate_token_count(hdr) + 2 if hdr else 0
+                body_budget = max(120, alloc_tok - hdr_tok)
+                selected_body, inc_chars, tot_chars, was_truncated = _select_relevant_excerpts(
+                    body, query, body_budget, filename=short_name
+                )
+                cov_pct = (
+                    100.0
+                    if not was_truncated
+                    else round(min(99.9, (inc_chars / max(1, tot_chars)) * 100.0), 1)
+                )
+                file_coverage.append(
+                    {
+                        "name": short_name,
+                        "included_chars": inc_chars,
+                        "total_chars": tot_chars,
+                        "coverage_percent": cov_pct,
+                        "truncated": was_truncated,
+                    }
+                )
+                final_block = f"{hdr}\n{selected_body}" if hdr else selected_body
+                final_tok = estimate_token_count(final_block)
+                kept_file_sections.append(final_block)
+                used_tokens += final_tok
+                if short_name and short_name not in attached_filenames:
+                    attached_filenames.append(short_name)
+
+            if kept_file_sections:
+                joined_files = "\n\n".join(kept_file_sections)
+                attached_parts.append(joined_files)
+                _append_attached_names(joined_files)
+                full_explicit_section = (
+                    "=== ATTACHED & PINNED CONTEXT FILES (EXTRACTED FULL TEXT) ===\n"
+                    + joined_files
+                )
+                sections.append(full_explicit_section)
+
+                exp_total_tokens = sum(
+                    estimate_token_count(s) for s in kept_file_sections
+                )
+                sources.append(
+                    ContextSourceCitation(
+                        source_type="explicit",
+                        label="Active Selection / Attached Context",
+                        relative_path=active_doc_path,
+                        token_count=exp_total_tokens,
+                        preview=joined_files[:140],
+                    )
+                )
+            elif kept_non_file:
+                sources.append(
+                    ContextSourceCitation(
+                        source_type="explicit",
+                        label="Surrounding Editor Context",
+                        relative_path=active_doc_path,
+                        token_count=sum(estimate_token_count(s) for s in kept_non_file),
+                        preview=kept_non_file[0][:140],
+                    )
+                )
 
         # Tier 1B: Active Document Excerpt (when chatting with an open editor tab)
         if active_document_excerpt and active_document_excerpt.strip():
             cleaned_excerpt = sanitize_indexable_content(active_document_excerpt).strip()
             if cleaned_excerpt and (
-                not explicit_context or cleaned_excerpt not in explicit_context
+                not explicit_context or cleaned_excerpt[:400] not in explicit_context
             ):
-                exc_tokens = estimate_token_count(cleaned_excerpt)
-                max_exc_tokens = int(budget * 0.25)
-                if exc_tokens > max_exc_tokens:
-                    cleaned_excerpt = (
-                        cleaned_excerpt[: max_exc_tokens * 4]
-                        + "\n[... active document excerpt truncated]"
-                    )
-                    exc_tokens = estimate_token_count(cleaned_excerpt)
-
-                if used_tokens + exc_tokens <= budget:
+                max_exc_tokens = min(int(budget * 0.3), max(200, budget - used_tokens - 100))
+                doc_name = (active_doc_path or "Active Document").rsplit("/", 1)[-1]
+                selected_exc, inc_chars, tot_chars, exc_truncated = _select_relevant_excerpts(
+                    cleaned_excerpt, query, max_exc_tokens, filename=doc_name
+                )
+                exc_tokens = estimate_token_count(selected_exc)
+                if exc_tokens > 0 and used_tokens + exc_tokens <= budget:
+                    if exc_truncated:
+                        file_coverage.append(
+                            {
+                                "name": doc_name,
+                                "included_chars": inc_chars,
+                                "total_chars": tot_chars,
+                                "coverage_percent": round(
+                                    min(99.9, (inc_chars / max(1, tot_chars)) * 100.0), 1
+                                ),
+                                "truncated": True,
+                            }
+                        )
                     doc_header = (
                         f"=== ACTIVE EDITOR DOCUMENT ({active_doc_path or 'Untitled'}) ===\n"
-                        f"{cleaned_excerpt}"
+                        f"{selected_exc}"
                     )
                     sections.append(doc_header)
+                    system_sections.append(doc_header)
                     used_tokens += exc_tokens
                     sources.append(
                         ContextSourceCitation(
@@ -252,7 +567,7 @@ class ContextAssembler:
                             label=f"Active Document: {active_doc_path or 'Current Tab'}",
                             relative_path=active_doc_path,
                             token_count=exc_tokens,
-                            preview=cleaned_excerpt[:140],
+                            preview=selected_exc[:140],
                         )
                     )
 
@@ -294,19 +609,31 @@ class ContextAssembler:
                     if not pin_content:
                         continue
 
-                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{pin_content}"
+                    remaining_for_pin = budget - used_tokens
+                    if remaining_for_pin <= 100:
+                        break
+                    selected_pin, inc_chars, tot_chars, pin_truncated = _select_relevant_excerpts(
+                        pin_content,
+                        query,
+                        max(120, remaining_for_pin - 20),
+                        filename=pin_basename,
+                    )
+                    cov_pct = (
+                        100.0
+                        if not pin_truncated
+                        else round(min(99.9, (inc_chars / max(1, tot_chars)) * 100.0), 1)
+                    )
+                    file_coverage.append(
+                        {
+                            "name": pin_basename,
+                            "included_chars": inc_chars,
+                            "total_chars": tot_chars,
+                            "coverage_percent": cov_pct,
+                            "truncated": pin_truncated,
+                        }
+                    )
+                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{selected_pin}"
                     p_tokens = estimate_token_count(p_text)
-                    if used_tokens + p_tokens > budget:
-                        remaining_tokens = budget - used_tokens
-                        if remaining_tokens <= 80:
-                            break
-                        rem_chars = max(120, remaining_tokens * 4 - 80)
-                        p_text = (
-                            f"=== PINNED FILE: {p.relative_path} ===\n"
-                            + pin_content[:rem_chars]
-                            + "\n[... truncated]"
-                        )
-                        p_tokens = estimate_token_count(p_text)
 
                     pin_blocks.append(p_text)
                     used_tokens += p_tokens
@@ -316,7 +643,7 @@ class ContextAssembler:
                             label=f"Pinned: {p.relative_path}",
                             relative_path=p.relative_path,
                             token_count=p_tokens,
-                            preview=pin_content[:140],
+                            preview=selected_pin[:140],
                         )
                     )
                 if pin_blocks:
@@ -346,6 +673,7 @@ class ContextAssembler:
                     inst_tokens = estimate_token_count(inst_block)
                     if used_tokens + inst_tokens <= budget:
                         sections.append(inst_block)
+                        system_sections.append(inst_block)
                         used_tokens += inst_tokens
 
                 docs_res = await session.execute(
@@ -367,6 +695,7 @@ class ContextAssembler:
                     inv_tokens = estimate_token_count(inv_block)
                     if used_tokens + inv_tokens <= budget:
                         sections.append(inv_block)
+                        system_sections.append(inv_block)
                         used_tokens += inv_tokens
             except Exception:
                 pass
@@ -384,10 +713,22 @@ class ContextAssembler:
             retrieval_mode = search_res.retrieval_mode
 
             # Supplement retrieved chunks with representative passages from other workspace files
-            # so cross-document questions ("check other files", "what is in New Ch.md", etc.) always have cross-file context
+            # ONLY when no files are explicitly attached OR the query mentions another workspace filename
             candidate_chunks: List[RetrievedChunk] = list(search_res.chunks)
             represented_paths = {c.relative_path for c in candidate_chunks}
-            if workspace_docs and len(candidate_chunks) < max(top_k, len(workspace_docs) + 2):
+            query_lower = query.lower()
+            query_mentions_other_doc = any(
+                (d.filename.lower() in query_lower)
+                or (d.relative_path.lower() in query_lower)
+                for d in workspace_docs
+                if d.relative_path != active_doc_path
+            )
+            allow_cross_file_supplement = (not attached_parts) or query_mentions_other_doc
+            if (
+                allow_cross_file_supplement
+                and workspace_docs
+                and len(candidate_chunks) < max(top_k, len(workspace_docs) + 2)
+            ):
                 try:
                     other_doc_ids = [
                         d.id
@@ -460,9 +801,9 @@ class ContextAssembler:
                 )
 
             if memory_lines:
-                sections.append(
-                    "=== PROJECT CANON & MEMORIES ===\n" + "\n".join(memory_lines)
-                )
+                mem_section = "=== PROJECT CANON & MEMORIES ===\n" + "\n".join(memory_lines)
+                sections.append(mem_section)
+                system_sections.append(mem_section)
 
             # Pack Tier 3A: Hybrid Retrieved Document Chunks
             chunk_blocks: List[str] = []
@@ -470,10 +811,10 @@ class ContextAssembler:
                 clean_chunk_text = sanitize_indexable_content(chunk.content).strip()
                 if not clean_chunk_text:
                     continue
-                # Skip if exact content is already inside explicit_context
+                # Skip if exact content is already inside explicit_context or attached_parts
                 if (
-                    explicit_context
-                    and clean_chunk_text in explicit_context
+                    (explicit_context and clean_chunk_text in explicit_context)
+                    or any(clean_chunk_text in ap for ap in attached_parts)
                 ):
                     continue
 
@@ -519,10 +860,12 @@ class ContextAssembler:
                 )
 
             if chunk_blocks:
-                sections.append(
+                chunks_section = (
                     "=== RETRIEVED WORKSPACE PASSAGES ===\n"
                     + "\n\n".join(chunk_blocks)
                 )
+                sections.append(chunks_section)
+                system_sections.append(chunks_section)
 
             # Pack Tier 3B: Relevant Past Conversation Messages (from messages_fts)
             past_msg_lines: List[str] = []
@@ -546,9 +889,9 @@ class ContextAssembler:
                 )
 
             if past_msg_lines:
-                sections.append(
-                    "=== RELEVANT PAST DISCUSSIONS ===\n" + "\n".join(past_msg_lines)
-                )
+                past_section = "=== RELEVANT PAST DISCUSSIONS ===\n" + "\n".join(past_msg_lines)
+                sections.append(past_section)
+                system_sections.append(past_section)
 
         # Tier 4: Online Web Research Evidence
         if web_results:
@@ -571,9 +914,9 @@ class ContextAssembler:
                     )
                 )
             if web_blocks:
-                sections.append(
-                    "=== ONLINE WEB RESEARCH EVIDENCE ===\n" + "\n".join(web_blocks)
-                )
+                web_section = "=== ONLINE WEB RESEARCH EVIDENCE ===\n" + "\n".join(web_blocks)
+                sections.append(web_section)
+                system_sections.append(web_section)
 
         # Tier 5: Episodic Conversation Memory (Active Project Thread)
         if (
@@ -602,8 +945,10 @@ class ContextAssembler:
                     # Skip stale file-refusal boilerplate so it never poisons future threads
                     if m.role == "assistant" and is_stale_file_refusal(m.content):
                         continue
-                    # Avoid duplicating the exact query currently being asked
+                    # Avoid duplicating the exact query or turns already in active req.messages
                     if m.role == "user" and m.content.strip() == query.strip():
+                        continue
+                    if m.content.strip() in existing_msg_set:
                         continue
                     chat_lines.append(
                         f"{m.role.capitalize()}: {m.content.strip()[:1500]}"
@@ -615,6 +960,7 @@ class ContextAssembler:
                     c_tokens = estimate_token_count(chat_block)
                     if used_tokens + c_tokens <= budget:
                         sections.append(chat_block)
+                        system_sections.append(chat_block)
                         used_tokens += c_tokens
                         sources.append(
                             ContextSourceCitation(
@@ -629,6 +975,29 @@ class ContextAssembler:
 
         formatted = "\n\n".join(sections)
         attached_files_block = "\n\n".join(p for p in attached_parts if p.strip()).strip()
+        if attached_files_block:
+            manifest_names = ", ".join(attached_filenames) if attached_filenames else "attached documents"
+            system_sections.insert(
+                0,
+                f"=== ATTACHED & PINNED CONTEXT FILES (PROVIDED IN USER MESSAGE) ===\n"
+                f"Included files: {manifest_names}",
+            )
+        system_context = "\n\n".join(s for s in system_sections if s and s.strip())
+
+        if file_coverage:
+            total_file_chars = sum(fc["total_chars"] for fc in file_coverage)
+            total_included_chars = sum(fc["included_chars"] for fc in file_coverage)
+            any_truncated = any(fc["truncated"] for fc in file_coverage)
+            if not any_truncated or total_file_chars == 0:
+                coverage_percent = 100.0
+            else:
+                coverage_percent = round(
+                    min(99.9, (total_included_chars / total_file_chars) * 100.0), 1
+                )
+        else:
+            any_truncated = False
+            coverage_percent = 100.0
+
         return AssembledContext(
             formatted_context=formatted,
             sources=sources,
@@ -637,6 +1006,11 @@ class ContextAssembler:
             conversation_id=resolved_conv_id,
             attached_files_block=attached_files_block,
             attached_filenames=attached_filenames,
+            system_context=system_context,
+            context_window=context_window,
+            coverage_percent=coverage_percent,
+            truncated=any_truncated,
+            file_coverage=file_coverage,
         )
 
 

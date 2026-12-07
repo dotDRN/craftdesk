@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -39,7 +39,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., min_length=1)
     context: Optional[str] = None
-    temperature: Optional[float] = Field(0.7, ge=0.0, le=1.0)
+    temperature: Optional[float] = Field(None, ge=0.0, le=1.0)
     project_id: Optional[str] = Field(
         None, description="Optional project ID for automatic RAG retrieval"
     )
@@ -57,6 +57,9 @@ class ChatRequest(BaseModel):
     allow_web_search: bool = Field(
         False, description="Whether to allow online web search"
     )
+    include_context_usage: bool = Field(
+        False, description="Emit context_usage SSE event with exact token & coverage telemetry"
+    )
 
 
 class EditorScopePayload(BaseModel):
@@ -72,6 +75,9 @@ class EditorScopePayload(BaseModel):
     section_heading: Optional[str] = None
     active_document_excerpt: Optional[str] = None
     buffer_version: Optional[int] = None
+    document_blocks: Optional[List[Dict[str, Any]]] = None
+    document_outline: Optional[List[Dict[str, Any]]] = None
+    total_blocks: Optional[int] = None
 
 
 class InteractRequest(BaseModel):
@@ -79,7 +85,16 @@ class InteractRequest(BaseModel):
     project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     mode: Literal[
-        "auto", "edit", "create", "ask", "brainstorm", "analyze", "retrieve", "research", "remember"
+        "auto",
+        "agent",
+        "edit",
+        "create",
+        "ask",
+        "brainstorm",
+        "analyze",
+        "retrieve",
+        "research",
+        "remember",
     ] = "auto"
     operation_id: Optional[str] = None
     editor_scope: Optional[EditorScopePayload] = None
@@ -87,3 +102,19 @@ class InteractRequest(BaseModel):
     messages: Optional[List[ChatMessage]] = None
     allow_web_search: bool = False
     temperature: Optional[float] = Field(None, ge=0.0, le=1.0)
+    workspace_tree: Optional[List[Dict[str, Any]]] = None
+    permissions: Optional[Dict[str, Any]] = None
+    execution_mode: Literal["autonomous", "review"] = "autonomous"
+
+
+class ToolResultPayload(BaseModel):
+    call_id: str = Field(..., min_length=1)
+    tool_name: str = Field(..., min_length=1)
+    ok: bool = True
+    result: Any = None
+    error: Optional[str] = None
+
+
+class InteractContinueRequest(BaseModel):
+    run_id: str = Field(..., min_length=1)
+    tool_results: List[ToolResultPayload] = Field(default_factory=list)

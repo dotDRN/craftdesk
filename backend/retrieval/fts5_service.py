@@ -76,7 +76,17 @@ def sanitize_fts5_query(raw_query: str) -> str:
     # Extract alphanumeric words
     tokens = re.findall(r"\b[\w'-]+\b", raw_query)
     clean_tokens = []
-    stopwords = {"the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with"}
+    stopwords = {
+        "the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with",
+        "what", "who", "where", "when", "why", "how", "which", "whose", "whom",
+        "does", "do", "did", "done", "can", "could", "would", "should", "will", "shall", "may", "might",
+        "about", "from", "this", "that", "these", "those", "have", "has", "had", "are", "been", "being",
+        "there", "their", "they", "them", "then", "than", "into", "onto", "over", "under",
+        "your", "yours", "you", "me", "my", "mine", "our", "ours", "we", "us", "it", "its",
+        "file", "files", "document", "documents", "doc", "attached", "context",
+        "please", "tell", "give", "explain", "describe", "summary", "summarize", "read", "check", "find",
+        "according", "based", "say", "says", "said", "mention", "mentions", "mentioned",
+    }
 
     for t in tokens:
         cleaned = re.sub(r"[^\w]", "", t).strip()

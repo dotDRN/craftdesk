@@ -8,10 +8,35 @@ export interface ContextSourceCitation {
   preview?: string;
 }
 
+export interface FileCoverageItem {
+  name: string;
+  included_chars: number;
+  total_chars: number;
+  coverage_percent: number;
+  truncated: boolean;
+}
+
+export interface ContextUsagePayload {
+  prompt_tokens: number;
+  context_tokens: number;
+  history_tokens: number;
+  context_window: number;
+  usage_percent: number;
+  coverage_percent: number;
+  truncated: boolean;
+  file_coverage?: FileCoverageItem[];
+}
+
 export interface ContextManifestPayload {
   sources: ContextSourceCitation[];
   retrieval_mode: string;
   total_tokens: number;
+  prompt_tokens?: number;
+  context_window?: number;
+  usage_percent?: number;
+  coverage_percent?: number;
+  truncated?: boolean;
+  file_coverage?: FileCoverageItem[];
 }
 
 export interface WebSourceItem {
@@ -48,15 +73,51 @@ export interface SavedMemoryPayload {
   supersedes_id?: string | null;
 }
 
+export interface ToolCallEventPayload {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  category?: string;
+  permission_domain?: string | null;
+  is_read_only?: boolean;
+  is_destructive?: boolean;
+  requires_confirmation?: boolean;
+}
+
+export interface AwaitingToolResultsPayload {
+  run_id: string;
+  step: number;
+  max_steps: number;
+  pending_call_ids: string[];
+}
+
+export interface AgentStepEventPayload {
+  tool_name?: string;
+  status?: string;
+  message?: string;
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
   onIntent?: (intent: IntentEventPayload) => void;
   onContextManifest?: (manifest: ContextManifestPayload) => void;
+  onContextUsage?: (usage: ContextUsagePayload) => void;
   onWebSources?: (sources: WebSourceItem[]) => void;
   onMemorySaved?: (memory: SavedMemoryPayload) => void;
   onProposal?: (proposal: ProposalEventPayload) => void;
+  onToolCall?: (toolCall: ToolCallEventPayload) => void;
+  onAwaitingToolResults?: (payload: AwaitingToolResultsPayload) => void;
+  onAgentStep?: (step: AgentStepEventPayload) => void;
   onToken?: (token: string) => void;
-  onDone?: (fullText: string, meta?: { conversation_id?: string; message_id?: string }) => void;
+  onDone?: (
+    fullText: string,
+    meta?: {
+      conversation_id?: string;
+      message_id?: string;
+      awaiting_continuation?: boolean;
+      run_id?: string;
+    },
+  ) => void;
   onError?: (error: Error) => void;
   onAbort?: () => void;
 }
@@ -73,6 +134,7 @@ export interface RewriteRequestPayload {
   active_selection_start?: number;
   active_selection_end?: number;
   allow_web_search?: boolean;
+  include_context_usage?: boolean;
 }
 
 export interface ChatMessage {
@@ -91,6 +153,7 @@ export interface ChatRequestPayload {
   active_selection_start?: number;
   active_selection_end?: number;
   allow_web_search?: boolean;
+  include_context_usage?: boolean;
 }
 
 export interface EditorScopePayload {
@@ -104,10 +167,25 @@ export interface EditorScopePayload {
   section_heading?: string | null;
   active_document_excerpt?: string | null;
   buffer_version?: number | null;
+  document_blocks?: Array<{
+    id: string;
+    type: string;
+    level?: number;
+    list_type?: string;
+    markdown: string;
+  }> | null;
+  document_outline?: Array<{
+    block_id: string;
+    type: string;
+    level?: number;
+    preview: string;
+  }> | null;
+  total_blocks?: number | null;
 }
 
 export type InteractMode =
   | 'auto'
+  | 'agent'
   | 'edit'
   | 'create'
   | 'ask'
@@ -128,6 +206,20 @@ export interface InteractRequestPayload {
   messages?: ChatMessage[] | null;
   allow_web_search?: boolean;
   temperature?: number | null;
+  workspace_tree?: Array<{ path: string; type: 'file' | 'folder' }> | null;
+  permissions?: Record<string, unknown> | null;
+  execution_mode?: 'autonomous' | 'review';
+}
+
+export interface InteractContinuePayload {
+  run_id: string;
+  tool_results: Array<{
+    call_id: string;
+    tool_name: string;
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }>;
 }
 
 export type SSEEvent =
@@ -138,12 +230,28 @@ export type SSEEvent =
       sources: ContextSourceCitation[];
       retrieval_mode: string;
       total_tokens: number;
+      prompt_tokens?: number;
+      context_window?: number;
+      usage_percent?: number;
+      coverage_percent?: number;
+      truncated?: boolean;
+      file_coverage?: FileCoverageItem[];
     }
+  | ({ type: 'context_usage' } & ContextUsagePayload)
   | { type: 'web_sources'; results: WebSourceItem[] }
   | { type: 'memory_saved'; memory: SavedMemoryPayload }
   | ({ type: 'proposal' } & ProposalEventPayload)
+  | ({ type: 'tool_call' } & ToolCallEventPayload)
+  | ({ type: 'awaiting_tool_results' } & AwaitingToolResultsPayload)
+  | ({ type: 'agent_step' } & AgentStepEventPayload)
   | { type: 'token'; content: string }
-  | { type: 'done'; conversation_id?: string; message_id?: string }
+  | {
+      type: 'done';
+      conversation_id?: string;
+      message_id?: string;
+      awaiting_continuation?: boolean;
+      run_id?: string;
+    }
   | { type: 'error'; message: string };
 
 /**
@@ -230,6 +338,23 @@ export async function readEventStream(
             sources: data.sources || [],
             retrieval_mode: data.retrieval_mode || 'fts5',
             total_tokens: data.total_tokens || 0,
+            prompt_tokens: data.prompt_tokens,
+            context_window: data.context_window,
+            usage_percent: data.usage_percent,
+            coverage_percent: data.coverage_percent,
+            truncated: data.truncated,
+            file_coverage: data.file_coverage,
+          });
+        } else if (data.type === 'context_usage') {
+          callbacks.onContextUsage?.({
+            prompt_tokens: data.prompt_tokens || 0,
+            context_tokens: data.context_tokens || 0,
+            history_tokens: data.history_tokens || 0,
+            context_window: data.context_window || 12288,
+            usage_percent: data.usage_percent || 0,
+            coverage_percent: data.coverage_percent ?? 100,
+            truncated: Boolean(data.truncated),
+            file_coverage: data.file_coverage,
           });
         } else if (data.type === 'web_sources') {
           callbacks.onWebSources?.(data.results || []);
@@ -243,15 +368,46 @@ export async function readEventStream(
             rationale: data.rationale,
             document_path: data.document_path,
           });
+        } else if (data.type === 'tool_call') {
+          callbacks.onToolCall?.({
+            call_id: data.call_id,
+            tool_name: data.tool_name,
+            arguments: data.arguments || {},
+            category: data.category,
+            permission_domain: data.permission_domain,
+            is_read_only: data.is_read_only,
+            is_destructive: data.is_destructive,
+            requires_confirmation: data.requires_confirmation,
+          });
+        } else if (data.type === 'awaiting_tool_results') {
+          callbacks.onAwaitingToolResults?.({
+            run_id: data.run_id,
+            step: data.step,
+            max_steps: data.max_steps,
+            pending_call_ids: data.pending_call_ids || [],
+          });
+        } else if (data.type === 'agent_step') {
+          callbacks.onAgentStep?.({
+            tool_name: data.tool_name,
+            status: data.status,
+            message: data.message,
+          });
         } else if (data.type === 'token') {
           accumulatedText += data.content;
           callbacks.onToken?.(data.content);
         } else if (data.type === 'done') {
           doneEmitted = true;
-          if (data.conversation_id || data.message_id) {
+          if (
+            data.conversation_id ||
+            data.message_id ||
+            data.awaiting_continuation ||
+            data.run_id
+          ) {
             callbacks.onDone?.(accumulatedText, {
               conversation_id: data.conversation_id,
               message_id: data.message_id,
+              awaiting_continuation: data.awaiting_continuation,
+              run_id: data.run_id,
             });
           } else {
             callbacks.onDone?.(accumulatedText);
@@ -492,9 +648,56 @@ export async function streamInteract(
   }
 }
 
+/**
+ * Continues an active multi-step agent interaction by sending client-executed tool results.
+ */
+export async function streamInteractContinue(
+  payload: InteractContinuePayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = baseUrl
+    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact/continue`
+    : '/api/ai/interact/continue';
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact/continue`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks, signal);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
 export const aiClient = {
   streamRewrite,
   streamChat,
   streamInteract,
+  streamInteractContinue,
   readEventStream,
 };

@@ -45,7 +45,7 @@ export function buildWorkspaceContext(options?: {
       // Fallback to store tab content
     }
     if (editorText.trim()) {
-      activeDocumentExcerpt = editorText.slice(0, 6000);
+      activeDocumentExcerpt = editorText.slice(0, 32000);
     }
   }
 
@@ -53,19 +53,21 @@ export function buildWorkspaceContext(options?: {
     if (activeTab.canonicalContent) {
       const text = extractDoc(activeTab.canonicalContent);
       if (text.trim()) {
-        activeDocumentExcerpt = text.slice(0, 6000);
+        activeDocumentExcerpt = text.slice(0, 32000);
       }
     } else if (activeTab.cleanSnapshot) {
       const text = sanitizeSnapshotToPlainText(activeTab.cleanSnapshot);
       if (text.trim()) {
-        activeDocumentExcerpt = text.slice(0, 6000);
+        activeDocumentExcerpt = text.slice(0, 32000);
       }
     }
   }
 
+  const contextStore = useContextStore.getState();
   const otherOpenTabBlocks: string[] = [];
   for (const tab of openTabs) {
     if (tab.path === activeTabPath) continue;
+    if (contextStore.isAttached(tab.path)) continue;
     let tabText = '';
     if (tab.canonicalContent) {
       tabText = extractDoc(tab.canonicalContent);
@@ -74,7 +76,7 @@ export function buildWorkspaceContext(options?: {
     }
     if (tabText.trim()) {
       otherOpenTabBlocks.push(
-        `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, 2500)}`,
+        `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, 4000)}`,
       );
     }
   }

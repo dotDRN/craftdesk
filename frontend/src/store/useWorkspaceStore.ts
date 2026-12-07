@@ -1,6 +1,7 @@
 import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
 import { get as idbGet, set as idbSet } from 'idb-keyval';
 import { formatRegistry } from '../features/formats/FormatRegistry';
+import { MarkdownFormatAdapter } from '../features/formats/adapters/MarkdownFormatAdapter';
 import {
     createEmptyDocument,
     extractCanonicalPlainText,
@@ -102,6 +103,15 @@ interface WorkspaceStore {
     renameFolder: (folder: WorkspaceFolder, newName: string) => Promise<void>;
     deleteFile: (file: WorkspaceFile) => Promise<void>;
     deleteFolder: (folder: WorkspaceFolder) => Promise<void>;
+    findNodeByRelativePath: (relativePath: string) => WorkspaceFile | WorkspaceFolder | null;
+    getCompactWorkspaceTree: () => Array<{ path: string; type: 'file' | 'folder' }>;
+    ensureFolderPath: (relativeFolderPath: string) => Promise<WorkspaceFolder>;
+    createFileWithContent: (
+        relativePath: string,
+        content: string | CanonicalDocument,
+        options?: { openTab?: boolean; overwrite?: boolean }
+    ) => Promise<string>;
+    moveFile: (file: WorkspaceFile, destinationFolderPath: string) => Promise<string>;
 }
 
 const findNodeByPath = (node: WorkspaceFolder, targetPath: string): WorkspaceFile | WorkspaceFolder | null => {
@@ -1281,7 +1291,273 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         } catch (e: any) {
             throw new Error("Failed to delete folder: " + e.message);
         }
-    }
+    },
+
+    findNodeByRelativePath: (relativePath: string) => {
+        const root = get().rootFolder;
+        if (!root) return null;
+        const clean = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!clean || clean === '.') return root;
+        return findNodeByPath(root, clean);
+    },
+
+    getCompactWorkspaceTree: () => {
+        const root = get().rootFolder;
+        if (!root) return [];
+        const items: Array<{ path: string; type: 'file' | 'folder' }> = [];
+        const walk = (folder: WorkspaceFolder) => {
+            for (const child of folder.children) {
+                if ('children' in child) {
+                    items.push({ path: child.path, type: 'folder' });
+                    walk(child as WorkspaceFolder);
+                } else {
+                    items.push({ path: child.path, type: 'file' });
+                }
+            }
+        };
+        walk(root);
+        return items;
+    },
+
+    ensureFolderPath: async (relativeFolderPath: string) => {
+        const root = get().rootFolder;
+        if (!root) {
+            throw new Error('No workspace is currently open.');
+        }
+        const clean = relativeFolderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!clean || clean === '.') return root;
+
+        const segments = clean.split('/').filter(Boolean);
+        let currentRel = '';
+        let currentFolder: WorkspaceFolder = root;
+
+        for (const seg of segments) {
+            currentRel = currentRel ? `${currentRel}/${seg}` : seg;
+            const existing = currentFolder.children.find(
+                (c) => c.name === seg && 'children' in c
+            ) as WorkspaceFolder | undefined;
+            if (existing) {
+                currentFolder = existing;
+                continue;
+            }
+            const conflictFile = currentFolder.children.find(
+                (c) => c.name === seg && !('children' in c)
+            );
+            if (conflictFile) {
+                throw new Error(`Cannot create folder "${currentRel}": a file already exists with that name.`);
+            }
+            await get().createFolder(currentFolder, seg);
+            const refreshedRoot = get().rootFolder;
+            const created = refreshedRoot ? findNodeByPath(refreshedRoot, currentRel) : null;
+            if (!created || !('children' in created)) {
+                throw new Error(`Failed to locate created folder "${currentRel}".`);
+            }
+            currentFolder = created as WorkspaceFolder;
+        }
+        return currentFolder;
+    },
+
+    createFileWithContent: async (relativePath, content, options) => {
+        const clean = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!clean) {
+            throw new Error('File path cannot be empty.');
+        }
+        const lastSlash = clean.lastIndexOf('/');
+        const parentRel = lastSlash === -1 ? '' : clean.slice(0, lastSlash);
+        const fileName = lastSlash === -1 ? clean : clean.slice(lastSlash + 1);
+
+        const parentFolder = await get().ensureFolderPath(parentRel);
+        const existingNode = parentFolder.children.find(
+            (c) => c.name === fileName && !('children' in c)
+        ) as WorkspaceFile | undefined;
+
+        if (existingNode && !options?.overwrite) {
+            throw new Error(`File "${clean}" already exists.`);
+        }
+
+        const adapter = formatRegistry.getAdapterForExtension(fileName);
+        const mdAdapter = new MarkdownFormatAdapter();
+        let canonical: CanonicalDocument;
+        if (typeof content === 'string') {
+            canonical = content.trim() ? await mdAdapter.import(content) : createEmptyDocument();
+        } else {
+            canonical = content;
+        }
+
+        let payload: string | ArrayBuffer | Uint8Array | Blob;
+        if (adapter?.isBinary) {
+            payload = await adapter.export(canonical);
+        } else if (typeof content === 'string' && (!adapter || adapter.id === 'md')) {
+            payload = content;
+        } else if (adapter) {
+            payload = await adapter.export(canonical);
+        } else {
+            payload = typeof content === 'string' ? content : extractCanonicalPlainText(canonical);
+        }
+
+        const nativeDirPath =
+            parentFolder.absolutePath ||
+            (typeof parentFolder.handle === 'string' ? parentFolder.handle : null);
+
+        let fileTarget: WorkspaceFile;
+        if (nativeDirPath && (!parentFolder.handle || typeof parentFolder.handle.getFileHandle !== 'function')) {
+            const absPath = joinPath(nativeDirPath, fileName);
+            if (existingNode) {
+                await nativeFileSystemAdapter.writeFile(absPath, payload, { force: true }, clean);
+            } else {
+                await nativeFileSystemAdapter.createFile(nativeDirPath, fileName, payload);
+            }
+            fileTarget = {
+                path: clean,
+                absolutePath: absPath,
+                name: fileName,
+                handle: absPath,
+                parentHandle: nativeDirPath,
+                isDirty: false,
+            };
+        } else {
+            const handle = await parentFolder.handle.getFileHandle(fileName, { create: true });
+            await browserFileSystemAdapter.writeFile(handle, payload, { force: true }, clean);
+            fileTarget = {
+                path: clean,
+                name: fileName,
+                handle,
+                parentHandle: parentFolder.handle,
+                isDirty: false,
+            };
+        }
+
+        await get().refreshWorkspace();
+
+        // Update open tab if overwriting an open file
+        const existingTab = get().openTabs.find((t) => t.path === clean);
+        if (existingTab) {
+            set((state) => ({
+                openTabs: state.openTabs.map((t) =>
+                    t.path === clean
+                        ? {
+                              ...t,
+                              canonicalContent: canonical,
+                              isDirty: false,
+                              cleanSnapshot:
+                                  typeof payload === 'string' ? payload : JSON.stringify(canonical),
+                          }
+                        : t
+                ),
+            }));
+        } else if (options?.openTab) {
+            await get().openTab(fileTarget);
+        }
+
+        if (import.meta.env.MODE !== 'test') {
+            const activeProjId = workspaceIndexSync.getCurrentProjectId();
+            const plain = extractCanonicalPlainText(canonical);
+            if (activeProjId && plain.trim()) {
+                workspaceIndexSync
+                    .syncDocument(activeProjId, clean, fileName, plain, Date.now())
+                    .catch(() => {});
+            }
+        }
+
+        return clean;
+    },
+
+    moveFile: async (file, destinationFolderPath) => {
+        const cleanDestFolder = destinationFolderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const newRelPath = cleanDestFolder ? `${cleanDestFolder}/${file.name}` : file.name;
+        if (newRelPath === file.path) return newRelPath;
+
+        const destFolder = await get().ensureFolderPath(cleanDestFolder);
+        const conflict = destFolder.children.find((c) => c.name === file.name);
+        if (conflict) {
+            throw new Error(`Destination already contains "${newRelPath}".`);
+        }
+
+        const nativeParentDir =
+            typeof file.parentHandle === 'string'
+                ? file.parentHandle
+                : file.absolutePath
+                  ? getParentPath(file.absolutePath)
+                  : null;
+
+        const destNativeDir =
+            destFolder.absolutePath ||
+            (typeof destFolder.handle === 'string' ? destFolder.handle : null);
+
+        if (
+            nativeParentDir &&
+            destNativeDir &&
+            (!file.parentHandle || typeof file.parentHandle.getFileHandle !== 'function')
+        ) {
+            const oldAbsPath = file.absolutePath || joinPath(nativeParentDir, file.name);
+            const newAbsPath = joinPath(destNativeDir, file.name);
+            await nativeFileSystemAdapter.renameEntry(oldAbsPath, newAbsPath, false);
+
+            const oldDraft = await draftManager.getDraft(file.path);
+            if (oldDraft) {
+                await draftManager.saveDraft(newRelPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+                    canonicalContent: oldDraft.canonicalContent,
+                    isBinary: oldDraft.isBinary,
+                });
+                await draftManager.clearDraft(file.path);
+            }
+
+            set((state) => ({
+                openTabs: state.openTabs.map((t) =>
+                    t.path === file.path
+                        ? {
+                              ...t,
+                              path: newRelPath,
+                              absolutePath: newAbsPath,
+                              handle: newAbsPath,
+                              parentHandle: destNativeDir,
+                          }
+                        : t
+                ),
+                activeTabPath: state.activeTabPath === file.path ? newRelPath : state.activeTabPath,
+            }));
+        } else {
+            const oldFileObj = await file.handle.getFile();
+            const newFileHandle = await destFolder.handle.getFileHandle(file.name, { create: true });
+            const writable = await newFileHandle.createWritable();
+            await writable.write(await oldFileObj.arrayBuffer());
+            await writable.close();
+            await file.parentHandle.removeEntry(file.name);
+
+            const oldDraft = await draftManager.getDraft(file.path);
+            if (oldDraft) {
+                await draftManager.saveDraft(newRelPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+                    canonicalContent: oldDraft.canonicalContent,
+                    isBinary: oldDraft.isBinary,
+                });
+                await draftManager.clearDraft(file.path);
+            }
+
+            set((state) => ({
+                openTabs: state.openTabs.map((t) =>
+                    t.path === file.path
+                        ? {
+                              ...t,
+                              path: newRelPath,
+                              handle: newFileHandle,
+                              parentHandle: destFolder.handle,
+                          }
+                        : t
+                ),
+                activeTabPath: state.activeTabPath === file.path ? newRelPath : state.activeTabPath,
+            }));
+        }
+
+        if (import.meta.env.MODE !== 'test') {
+            const activeProjId = workspaceIndexSync.getCurrentProjectId();
+            if (activeProjId) {
+                workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+            }
+        }
+
+        await get().refreshWorkspace();
+        return newRelPath;
+    },
 }));
 
 

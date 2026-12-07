@@ -1,13 +1,15 @@
 import json
-from typing import AsyncGenerator, Optional, Any, Dict
+import uuid
+from typing import AsyncGenerator, Optional, Any, Dict, List
 import httpx
 
-from .base import BaseAIProvider
+from .base import BaseAIProvider, ProviderStreamEvent
 from .options import AIRequestOptions
 from .exceptions import (
     AIProviderError,
     AIProviderConnectionError,
     AIProviderTimeoutError,
+    ToolCallingUnsupportedError,
 )
 
 DEFAULT_OLLAMA_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
@@ -62,7 +64,7 @@ class OllamaProvider(BaseAIProvider):
 
     def _build_chat_payload(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
         stream: bool = False,
     ) -> Dict[str, Any]:
@@ -72,6 +74,8 @@ class OllamaProvider(BaseAIProvider):
             "stream": stream,
         }
         if options:
+            if options.tools:
+                payload["tools"] = options.tools
             if options.think is not None:
                 payload["think"] = options.think
             ollama_opts: Dict[str, Any] = {}
@@ -91,7 +95,7 @@ class OllamaProvider(BaseAIProvider):
 
     async def chat(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> str:
         payload = self._build_chat_payload(messages, options=options, stream=False)
@@ -127,7 +131,7 @@ class OllamaProvider(BaseAIProvider):
 
     async def chat_stream(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
         payload = self._build_chat_payload(messages, options=options, stream=True)
@@ -201,6 +205,141 @@ class OllamaProvider(BaseAIProvider):
             raise
         except Exception as exc:
             raise AIProviderError(f"Unexpected error in Ollama chat stream: {exc}") from exc
+
+    async def chat_with_tools_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[ProviderStreamEvent, None]:
+        merged_opts = AIRequestOptions(
+            temperature=options.temperature if options else 0.25,
+            top_p=options.top_p if options else 0.9,
+            max_tokens=options.max_tokens if options else None,
+            num_ctx=options.num_ctx if options else None,
+            stop_sequences=list(options.stop_sequences) if options else [],
+            think=options.think if options else False,
+            tools=tools,
+        )
+        payload = self._build_chat_payload(messages, options=merged_opts, stream=True)
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/api/chat",
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict) and err_data.get("error"):
+                                    detail = str(err_data["error"])
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            lower_detail = detail.lower()
+                            if (
+                                response.status_code == 400
+                                and "tool" in lower_detail
+                                and (
+                                    "support" in lower_detail
+                                    or "unsupported" in lower_detail
+                                    or "invalid" in lower_detail
+                                )
+                            ):
+                                raise ToolCallingUnsupportedError(
+                                    f"Ollama model '{self.model}' does not support native tool calling: {detail}"
+                                )
+                            if detail:
+                                raise AIProviderError(
+                                    f"Ollama error (HTTP {response.status_code}): {detail}"
+                                )
+                        response.raise_for_status()
+                        try:
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                try:
+                                    data = json.loads(line)
+                                    if isinstance(data, dict) and data.get("error"):
+                                        err_str = str(data["error"])
+                                        if "tool" in err_str.lower() and "support" in err_str.lower():
+                                            raise ToolCallingUnsupportedError(err_str)
+                                        raise AIProviderError(
+                                            f"Ollama stream error: {err_str}"
+                                        )
+                                    msg = data.get("message")
+                                    if isinstance(msg, dict):
+                                        chunk = msg.get("content", "")
+                                        if chunk:
+                                            yield ProviderStreamEvent(type="text", text=str(chunk))
+                                        tool_calls = msg.get("tool_calls")
+                                        if isinstance(tool_calls, list):
+                                            for tc in tool_calls:
+                                                if not isinstance(tc, dict):
+                                                    continue
+                                                fn = tc.get("function") or {}
+                                                fn_name = str(fn.get("name", "")).strip()
+                                                if not fn_name:
+                                                    continue
+                                                raw_args = fn.get("arguments", {})
+                                                if isinstance(raw_args, str):
+                                                    try:
+                                                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                                                    except json.JSONDecodeError:
+                                                        parsed_args = {}
+                                                elif isinstance(raw_args, dict):
+                                                    parsed_args = raw_args
+                                                else:
+                                                    parsed_args = {}
+                                                call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+                                                yield ProviderStreamEvent(
+                                                    type="tool_call",
+                                                    tool_call_id=call_id,
+                                                    tool_name=fn_name,
+                                                    arguments=parsed_args,
+                                                )
+                                    elif "response" in data and data["response"]:
+                                        yield ProviderStreamEvent(
+                                            type="text", text=str(data["response"])
+                                        )
+                                    if data.get("done", False):
+                                        break
+                                except json.JSONDecodeError:
+                                    continue
+                        finally:
+                            await response.aclose()
+                except httpx.ConnectError as exc:
+                    raise AIProviderConnectionError(
+                        f"Failed to connect to Ollama at {self.base_url}: {exc}"
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise AIProviderTimeoutError(
+                        f"Ollama tool stream timed out: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise AIProviderError(
+                        f"Ollama HTTP error during tool streaming: {exc}"
+                    ) from exc
+        except (
+            ToolCallingUnsupportedError,
+            AIProviderConnectionError,
+            AIProviderTimeoutError,
+            AIProviderError,
+        ):
+            raise
+        except Exception as exc:
+            raise AIProviderError(f"Unexpected error in Ollama tool stream: {exc}") from exc
 
     async def generate(
         self,

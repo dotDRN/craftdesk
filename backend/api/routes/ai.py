@@ -5,8 +5,10 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_ai_service, get_db
+from retrieval.chunker import estimate_token_count
 from services.ai_service import AIService
 from services.context_assembler import (
+    DEFAULT_MODEL_CONTEXT_WINDOW,
     context_assembler,
     format_user_message_with_attachments,
     sanitize_chat_history_for_attachments,
@@ -19,7 +21,13 @@ from services.orchestrator_service import (
 )
 from services.project_service import project_service
 from services.web_search_service import web_search_service
-from api.schemas.ai import RewriteRequest, ChatRequest, InteractRequest
+from api.schemas.ai import (
+    RewriteRequest,
+    ChatRequest,
+    InteractRequest,
+    InteractContinueRequest,
+)
+from ai.tools.registry import tool_registry
 from ai.capabilities.registry import REMEMBER_PREFIX_REGEX, parse_memory_statement
 from ai.options import AIRequestOptions
 from ai.operations import get_operation
@@ -32,6 +40,24 @@ router = ai_router
 async def list_capabilities_endpoint():
     """Returns all registered universal AI capabilities."""
     return {"capabilities": orchestrator_service.registry.list_capabilities()}
+
+
+@ai_router.get("/tools")
+async def list_tools_endpoint():
+    """Returns all registered autonomous AI editor and workspace file tools."""
+    return {
+        "tools": [
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "category": spec.category,
+                "permission_domain": spec.permission_domain,
+                "is_read_only": spec.is_read_only,
+                "is_destructive": spec.is_destructive,
+            }
+            for spec in tool_registry.list_specs()
+        ]
+    }
 
 
 @ai_router.post("/interact")
@@ -52,6 +78,44 @@ async def interact_endpoint(
     async def event_generator():
         try:
             async for sse_chunk in orchestrator_service.stream_interaction(
+                session=db,
+                req=req,
+                ai_service=ai_service,
+                is_disconnected=request.is_disconnected,
+            ):
+                yield sse_chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@ai_router.post("/interact/continue")
+async def interact_continue_endpoint(
+    req: InteractContinueRequest,
+    request: Request,
+    ai_service: AIService = Depends(get_ai_service),
+    db: AsyncSession = Depends(get_db),
+):
+    """Continues a multi-step agent interaction after client-executed tool results."""
+    try:
+        await ai_service.get_active_provider()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    async def event_generator():
+        try:
+            async for sse_chunk in orchestrator_service.continue_agent_interaction(
                 session=db,
                 req=req,
                 ai_service=ai_service,
@@ -245,6 +309,25 @@ async def rewrite_endpoint(
     )
 
 
+def trim_chat_history_to_budget(
+    messages: list[dict[str, str]],
+    max_tokens: int,
+) -> list[dict[str, str]]:
+    """Keeps the latest user turn and most recent prior turns within max_tokens."""
+    if not messages:
+        return []
+    kept: list[dict[str, str]] = [messages[-1]]
+    used = estimate_token_count(messages[-1].get("content", "")) + 6
+    for msg in reversed(messages[:-1]):
+        cost = estimate_token_count(msg.get("content", "")) + 6
+        if used + cost > max_tokens:
+            break
+        kept.append(msg)
+        used += cost
+    kept.reverse()
+    return kept
+
+
 @ai_router.post("/chat")
 async def chat_endpoint(
     req: ChatRequest,
@@ -344,6 +427,31 @@ async def chat_endpoint(
         distilled_q = web_search_service.distill_query(rag_query)
         web_results = await web_search_service.search(distilled_q, max_results=4)
 
+    num_ctx = DEFAULT_MODEL_CONTEXT_WINDOW
+    response_reserve = 2048
+    usable_input_budget = num_ctx - response_reserve
+
+    raw_non_system_messages = [
+        {"role": m.role, "content": m.content}
+        for m in req.messages
+        if m.role != "system"
+    ]
+
+    has_document_context = bool(
+        has_project
+        or (req.context and req.context.strip())
+        or (req.active_document_excerpt and req.active_document_excerpt.strip())
+        or web_results
+    )
+    history_cap = 3000 if has_document_context else int(usable_input_budget * 0.75)
+    non_system_messages = trim_chat_history_to_budget(
+        raw_non_system_messages, max_tokens=history_cap
+    )
+    history_tokens = sum(
+        estimate_token_count(m.get("content", "")) + 6 for m in non_system_messages
+    )
+    context_budget = max(3500, usable_input_budget - history_tokens - 350)
+
     if (
         has_project
         or (req.context and req.context.strip())
@@ -370,8 +478,18 @@ async def chat_endpoint(
             active_document_excerpt=req.active_document_excerpt,
             conversation_id=req.conversation_id,
             web_results=web_results,
+            max_token_budget=context_budget,
+            existing_message_contents=[m["content"] for m in non_system_messages],
+            context_window=num_ctx,
         )
-        effective_context = assembled.formatted_context or req.context or None
+        has_attachments = bool(assembled.attached_files_block)
+        effective_context = (
+            assembled.system_context
+            if has_attachments
+            else (assembled.formatted_context or req.context or None)
+        )
+    else:
+        has_attachments = False
 
     system_parts = []
     if effective_context:
@@ -395,12 +513,6 @@ async def chat_endpoint(
 
     system_prompt = "\n\n".join(system_parts) if system_parts else None
 
-    # Construct conversation prompt from non-system messages
-    non_system_messages = [
-        {"role": m.role, "content": m.content}
-        for m in req.messages
-        if m.role != "system"
-    ]
     if assembled and assembled.attached_files_block:
         non_system_messages = sanitize_chat_history_for_attachments(
             non_system_messages, True
@@ -426,19 +538,36 @@ async def chat_endpoint(
             f"{m['role'].capitalize()}: {m['content']}" for m in non_system_messages
         )
 
-    temperature = req.temperature if req.temperature is not None else 0.7
+    if req.temperature is not None:
+        temperature = req.temperature
+    elif has_document_context or has_attachments:
+        temperature = 0.25
+    else:
+        temperature = 0.7
+
+    prompt_tokens = (
+        (estimate_token_count(system_prompt) + 6 if system_prompt else 0)
+        + sum(estimate_token_count(m.get("content", "")) + 6 for m in non_system_messages)
+    )
+    usage_percent = round(min(100.0, (prompt_tokens / num_ctx) * 100.0), 1)
+    coverage_percent = assembled.coverage_percent if assembled is not None else 100.0
+    is_truncated = assembled.truncated if assembled is not None else False
+    file_coverage = assembled.file_coverage if assembled is not None else []
+    context_tokens = assembled.total_tokens if assembled is not None else 0
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
+        if req.include_context_usage:
+            yield f"data: {json.dumps({'type': 'context_usage', 'prompt_tokens': prompt_tokens, 'context_tokens': context_tokens, 'history_tokens': history_tokens, 'context_window': num_ctx, 'usage_percent': usage_percent, 'coverage_percent': coverage_percent, 'truncated': is_truncated, 'file_coverage': file_coverage})}\n\n"
         if has_project and assembled is not None:
-            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
+            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'prompt_tokens': prompt_tokens, 'context_window': num_ctx, 'usage_percent': usage_percent, 'coverage_percent': coverage_percent, 'truncated': is_truncated, 'file_coverage': file_coverage})}\n\n"
         if web_results:
             yield f"data: {json.dumps({'type': 'web_sources', 'results': [w.to_dict() for w in web_results]})}\n\n"
         collected_tokens: list[str] = []
         stream_iter = None
         try:
             chat_options = AIRequestOptions(
-                temperature=temperature, num_ctx=12288, think=False
+                temperature=temperature, num_ctx=num_ctx, think=False
             )
             if hasattr(provider, "chat_stream"):
                 chat_messages = []

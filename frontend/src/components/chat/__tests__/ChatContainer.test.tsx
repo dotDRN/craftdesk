@@ -531,12 +531,66 @@ describe('ChatContainer Component', () => {
         active_doc_path: 'DocA.md',
         active_document_excerpt: 'Active tab content in DocA.',
         context: expect.stringContaining('=== OPEN WORKSPACE TAB: DocB.docx ==='),
+        include_context_usage: true,
       }),
       expect.anything(),
       expect.anything(),
     );
     expect(useChatStore.getState().activeConversationId).toBe('server-conv-55');
     useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
+  });
+
+  it('renders live context usage & readability bar and updates from server onContextUsage telemetry', async () => {
+    let capturedCallbacks: StreamCallbacks | null = null;
+    vi.spyOn(aiClient, 'streamChat').mockImplementation(async (_payload, callbacks) => {
+      capturedCallbacks = callbacks;
+      callbacks.onContextUsage?.({
+        prompt_tokens: 9200,
+        context_tokens: 8600,
+        history_tokens: 600,
+        context_window: 12288,
+        usage_percent: 74.9,
+        coverage_percent: 62.0,
+        truncated: true,
+        file_coverage: [
+          {
+            name: 'BigNovel.docx',
+            included_chars: 12400,
+            total_chars: 20000,
+            coverage_percent: 62.0,
+            truncated: true,
+          },
+        ],
+      });
+      callbacks.onDone?.('Verified answer.');
+    });
+
+    act(() => {
+      useContextStore.getState().attachFile('external://BigNovel.docx', 'BigNovel.docx', 'Story text.');
+      root.render(<ChatContainer />);
+    });
+
+    const usageBar = container.querySelector('[data-testid="chat-context-usage-bar"]');
+    const usagePercent = container.querySelector('[data-testid="chat-context-usage-percent"]');
+    const readability = container.querySelector('[data-testid="chat-context-readability"]');
+
+    expect(usageBar).not.toBeNull();
+    expect(usagePercent?.textContent).toContain('% context');
+    expect(readability?.textContent).toContain('100% readable');
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Summarize BigNovel.docx');
+    });
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(capturedCallbacks).not.toBeNull();
+    expect(usagePercent?.textContent).toContain('75% context');
+    expect(usagePercent?.textContent).toContain('9,200 / 12,288 tok');
+    expect(readability?.textContent).toContain('62% direct fit');
   });
 });
 

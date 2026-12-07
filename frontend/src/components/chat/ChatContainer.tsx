@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   Send,
   Square,
@@ -15,14 +15,18 @@ import {
   RotateCcw,
   Globe,
   ExternalLink,
+  Gauge,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { useChatStore } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useProviderStore } from '../../store/useProviderStore';
+import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useUIStore } from '../../stores/useUIStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
-import { aiClient, type WebSourceItem } from '../../api/aiClient';
+import { computeChatContextUsage } from '../../core/context/chatContextUsage';
+import { aiClient, type ContextUsagePayload, type WebSourceItem } from '../../api/aiClient';
 import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
 import { ChatMessageItem } from './ChatMessageItem';
 
@@ -53,6 +57,10 @@ export const ChatContainer: React.FC = () => {
   const detachFile = useContextStore((s) => s.detachFile);
   const importExternalFiles = useContextStore((s) => s.importExternalFiles);
 
+  const openTabs = useWorkspaceStore((s) => s.openTabs);
+  const activeTabPath = useWorkspaceStore((s) => s.activeTabPath);
+  const setContextPopoverOpen = useUIStore((s) => s.setContextPopoverOpen);
+
   const providers = useProviderStore((s) => s.providers);
   const setActiveProvider = useProviderStore((s) => s.setActiveProvider);
 
@@ -61,6 +69,7 @@ export const ChatContainer: React.FC = () => {
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
   const [webSources, setWebSources] = useState<WebSourceItem[]>([]);
+  const [serverContextUsage, setServerContextUsage] = useState<ContextUsagePayload | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -69,6 +78,42 @@ export const ChatContainer: React.FC = () => {
   const activeProvider = providers.find((p) => p.is_active);
   const modelName = activeProvider?.default_model || activeProvider?.name || 'Local AI';
   const activeConversation = conversations.find((c) => c.id === activeConversationId);
+
+  const prevAttachedSignatureRef = useRef<string>(
+    attachedFiles.map((f) => `${f.path}:${f.charCount}`).join('|'),
+  );
+  const prevFirstMsgIdRef = useRef<string | undefined>(messages[0]?.id);
+
+  // Reset server-verified usage telemetry when attachments change, thread clears, or user switches threads
+  useEffect(() => {
+    const sig = attachedFiles.map((f) => `${f.path}:${f.charCount}`).join('|');
+    if (sig !== prevAttachedSignatureRef.current) {
+      prevAttachedSignatureRef.current = sig;
+      setServerContextUsage(null);
+    }
+  }, [attachedFiles]);
+
+  useEffect(() => {
+    const firstId = messages[0]?.id;
+    const prevFirstId = prevFirstMsgIdRef.current;
+    if (prevFirstId && firstId !== prevFirstId) {
+      setServerContextUsage(null);
+    }
+    prevFirstMsgIdRef.current = firstId;
+  }, [messages]);
+
+  const contextMetrics = useMemo(
+    () =>
+      computeChatContextUsage({
+        attachedFiles,
+        openTabs,
+        activeTabPath,
+        messages,
+        draftInput: input,
+        serverUsage: serverContextUsage,
+      }),
+    [attachedFiles, openTabs, activeTabPath, messages, input, serverContextUsage],
+  );
 
   // Auto-scroll to bottom on new messages or streaming tokens
   useEffect(() => {
@@ -137,9 +182,31 @@ export const ChatContainer: React.FC = () => {
             ? { active_document_excerpt: wsCtx.activeDocumentExcerpt }
             : {}),
           ...(allowWebSearch ? { allow_web_search: true } : {}),
+          include_context_usage: true,
         },
         {
           onStart: () => {},
+          onContextUsage: (usage) => {
+            if (isStaleOrAborted()) return;
+            setServerContextUsage(usage);
+          },
+          onContextManifest: (manifest) => {
+            if (isStaleOrAborted()) return;
+            if (typeof manifest.prompt_tokens === 'number' && manifest.context_window) {
+              setServerContextUsage({
+                prompt_tokens: manifest.prompt_tokens,
+                context_tokens: manifest.total_tokens,
+                history_tokens: Math.max(0, manifest.prompt_tokens - manifest.total_tokens),
+                context_window: manifest.context_window,
+                usage_percent:
+                  manifest.usage_percent ??
+                  Math.min(100, Math.round((manifest.prompt_tokens / manifest.context_window) * 100)),
+                coverage_percent: manifest.coverage_percent ?? 100,
+                truncated: Boolean(manifest.truncated),
+                file_coverage: manifest.file_coverage,
+              });
+            }
+          },
           onWebSources: (sources) => {
             if (isStaleOrAborted()) return;
             setWebSources(sources);
@@ -394,7 +461,10 @@ export const ChatContainer: React.FC = () => {
 
           <button
             type="button"
-            onClick={clearMessages}
+            onClick={() => {
+              clearMessages();
+              setServerContextUsage(null);
+            }}
             disabled={messages.length === 0 && !activeResponse}
             data-testid="clear-chat-btn"
             className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--status-error)] hover:bg-[var(--bg-canvas)] disabled:opacity-30 disabled:hover:text-[var(--text-muted)] transition cursor-pointer"
@@ -611,6 +681,81 @@ export const ChatContainer: React.FC = () => {
               ))}
             </div>
           )}
+
+          {/* Context Usage & Readability Bar */}
+          {(() => {
+            const barColor =
+              contextMetrics.status === 'critical'
+                ? 'bg-red-500'
+                : contextMetrics.status === 'warning'
+                  ? 'bg-amber-500'
+                  : 'bg-emerald-500';
+            const readabilityColor =
+              contextMetrics.status === 'critical'
+                ? 'text-red-500'
+                : contextMetrics.status === 'warning'
+                  ? 'text-amber-500'
+                  : 'text-emerald-500';
+            const coverageDetail =
+              contextMetrics.fileCoverage.length > 0
+                ? '\nFiles: ' +
+                  contextMetrics.fileCoverage
+                    .map((fc) => `${fc.name}: ${fc.coverage_percent}%`)
+                    .join(', ')
+                : '';
+            const tooltip = `System: ~${contextMetrics.breakdown.systemTokens} tok | Attached: ~${contextMetrics.breakdown.attachedTokens} tok | Open Tabs: ~${contextMetrics.breakdown.workspaceTokens} tok | Chat History: ~${contextMetrics.breakdown.historyTokens} tok${coverageDetail}`;
+
+            return (
+              <div
+                data-testid="chat-context-usage-bar"
+                title={tooltip}
+                className="flex flex-col gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/80 border border-[var(--border-subtle)] text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                    <Gauge className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                    <span data-testid="chat-context-usage-percent" className="font-mono font-medium">
+                      {contextMetrics.usagePercent}% context ({contextMetrics.usedTokens.toLocaleString()} /{' '}
+                      {contextMetrics.contextWindow.toLocaleString()} tok)
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span
+                      data-testid="chat-context-readability"
+                      className={`font-medium ${readabilityColor}`}
+                    >
+                      {!contextMetrics.truncated && contextMetrics.readablePercent === 100
+                        ? '100% readable'
+                        : `${contextMetrics.readablePercent}% direct fit • Smart excerpts`}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="chat-manage-context-btn"
+                      onClick={() => setContextPopoverOpen(true)}
+                      className="text-[10px] font-semibold text-[var(--accent-primary)] hover:underline cursor-pointer"
+                    >
+                      Manage
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  role="progressbar"
+                  aria-label="AI Chat context window usage"
+                  aria-valuenow={contextMetrics.usagePercent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="w-full h-1.5 rounded-full bg-[var(--border-subtle)] overflow-hidden"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                    style={{ width: `${Math.min(100, contextMetrics.usagePercent)}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Composer Input Box */}
           <div className="flex flex-col bg-[var(--bg-page)] border border-[var(--border-subtle)] focus-within:border-[var(--border-focus)] rounded-xl p-2 shadow-2xs transition">

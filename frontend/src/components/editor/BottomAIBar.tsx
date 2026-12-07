@@ -20,31 +20,37 @@ import {
   Copy,
   Paperclip,
   AlertCircle,
+  Zap,
+  Loader2,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   streamInteract,
-  type InteractMode,
+  streamInteractContinue,
   type ContextManifestPayload,
   type WebSourceItem,
   type IntentEventPayload,
   type SavedMemoryPayload,
+  type ToolCallEventPayload,
+  type AwaitingToolResultsPayload,
 } from '../../api/aiClient';
 import { useProposalStore } from '../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useChatStore } from '../../stores/useChatStore';
+import { useAIPermissionsStore } from '../../stores/useAIPermissionsStore';
+import { useAIAgentStore } from '../../stores/useAIAgentStore';
+import { useUIStore } from '../../stores/useUIStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
 import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
 import { captureEditorSnapshot } from '../../types/selection';
-
-const MODE_OPTIONS: Array<{ value: InteractMode; label: string; hint: string }> = [
-  { value: 'auto', label: 'Auto', hint: 'Universal AI decides whether to edit, draft, research, or answer' },
-  { value: 'edit', label: 'Edit', hint: 'Rewrite selected text and open Proposal Review' },
-  { value: 'create', label: 'Insert', hint: 'Draft new prose and propose insertion at cursor' },
-  { value: 'ask', label: 'Ask', hint: 'Ask about your manuscript, characters, or lore' },
-  { value: 'remember', label: 'Remember', hint: 'Save a rule, character trait, or plot decision to Story Canon' },
-];
+import {
+  captureDocumentBlocks,
+  selectBlocksForPrompt,
+} from '../../core/editor/DocumentBlockIndexer';
+import { toolExecutorRegistry } from '../../core/agent/ToolExecutorRegistry';
+import '../../core/agent/WorkspaceFileCommandExecutor';
 
 type BarSizeMode = 'minimized' | 'default' | 'maximized';
 type TransitionAnim = 'minimized-to-expanded' | 'expanded-to-minimized' | null;
@@ -56,7 +62,6 @@ const MAX_DRAWER_HEIGHT = 620;
 
 export const BottomAIBar: React.FC = () => {
   const [prompt, setPrompt] = useState('');
-  const [mode, setMode] = useState<InteractMode>('auto');
   const [allowWebSearch, setAllowWebSearch] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [responseText, setResponseText] = useState('');
@@ -100,6 +105,8 @@ export const BottomAIBar: React.FC = () => {
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
 
   const activeConversationId = useChatStore((state) => state.activeConversationId);
+  const turboMode = useAIPermissionsStore((state) => state.turboMode);
+  const agentSteps = useAIAgentStore((state) => state.steps);
 
   // Focus input once restored from minimized state
   useEffect(() => {
@@ -115,6 +122,7 @@ export const BottomAIBar: React.FC = () => {
     if (ctrl) {
       ctrl.abort();
     }
+    useAIAgentStore.getState().cancelAllConfirmations();
     setIsStreaming(false);
   }, []);
 
@@ -249,6 +257,14 @@ export const BottomAIBar: React.FC = () => {
       .messages.slice(-10)
       .map((m) => ({ role: m.role, content: m.content }));
 
+    const blockSnapshot = captureDocumentBlocks(activeEditor, currentBufferVersion);
+    const hasBlockSnapshot = blockSnapshot.blocks.length > 0;
+    const selectedPromptBlocks = hasBlockSnapshot
+      ? selectBlocksForPrompt(blockSnapshot, 4000)
+      : null;
+    const workspaceTree = useWorkspaceStore.getState().getCompactWorkspaceTree?.() || [];
+    const permSnapshot = useAIPermissionsStore.getState().getConfigSnapshot();
+
     setIsStreaming(true);
     setIsDrawerOpen(true);
     setResponseText('');
@@ -258,6 +274,7 @@ export const BottomAIBar: React.FC = () => {
     setWebSources([]);
     setSavedMemory(null);
     setCanonSavedAck(false);
+    useAIAgentStore.getState().startRun();
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -265,15 +282,103 @@ export const BottomAIBar: React.FC = () => {
     const isStaleOrAborted = () =>
       controller.signal.aborted || abortControllerRef.current !== controller;
 
+    let turnToolCalls: ToolCallEventPayload[] = [];
+    let awaitingContinuation: AwaitingToolResultsPayload | null = null;
+    let finalFullText = '';
+    let finalConvId: string | undefined;
+    let turnHadError = false;
+
+    const buildCallbacks = () => ({
+      onIntent: (intent: IntentEventPayload) => {
+        if (isStaleOrAborted()) return;
+        setIntentInfo(intent);
+      },
+      onContextManifest: (ctxManifest: ContextManifestPayload) => {
+        if (isStaleOrAborted()) return;
+        setManifest(ctxManifest);
+      },
+      onWebSources: (sources: WebSourceItem[]) => {
+        if (isStaleOrAborted()) return;
+        setWebSources(sources);
+      },
+      onMemorySaved: (mem: SavedMemoryPayload) => {
+        if (isStaleOrAborted()) return;
+        setSavedMemory(mem);
+        workspaceIndexSync.notifyChange();
+      },
+      onProposal: (prop: any) => {
+        if (isStaleOrAborted()) return;
+        const targetSnap = {
+          ...snapshot,
+          originalText: prop.original_text || snapshot.originalText,
+          documentPath: prop.document_path || activeTabPath || undefined,
+          bufferVersion: useProposalStore.getState().currentBufferVersion,
+        };
+        mountProposal(targetSnap, prop.proposed_text);
+      },
+      onToolCall: (tc: ToolCallEventPayload) => {
+        if (isStaleOrAborted()) return;
+        turnToolCalls.push(tc);
+      },
+      onAwaitingToolResults: (payload: AwaitingToolResultsPayload) => {
+        if (isStaleOrAborted()) return;
+        awaitingContinuation = payload;
+        useAIAgentStore.getState().setRunId(payload.run_id);
+      },
+      onAgentStep: (stepEvt: any) => {
+        if (isStaleOrAborted()) return;
+        if (stepEvt?.status === 'error' && stepEvt?.message) {
+          useAIAgentStore.getState().addStep({
+            id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            toolName: stepEvt.tool_name || 'agent',
+            label: stepEvt.message,
+            status: 'error',
+            timestamp: Date.now(),
+          });
+        }
+      },
+      onToken: (token: string) => {
+        if (isStaleOrAborted()) return;
+        setResponseText((prev) => prev + token);
+      },
+      onDone: (
+        fullText: string,
+        meta?: {
+          conversation_id?: string;
+          message_id?: string;
+          awaiting_continuation?: boolean;
+          run_id?: string;
+        },
+      ) => {
+        if (isStaleOrAborted()) return;
+        finalFullText = fullText;
+        if (meta?.conversation_id) finalConvId = meta.conversation_id;
+      },
+      onError: (err: Error) => {
+        if (isStaleOrAborted()) return;
+        turnHadError = true;
+        setErrorText(err.message || 'Failed to complete AI interaction.');
+      },
+      onAbort: () => {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setIsStreaming(false);
+      },
+    });
+
     await streamInteract(
       {
         prompt: trimmed,
         project_id: projectId,
         conversation_id: activeConversationId,
-        mode,
+        mode: 'agent',
         allow_web_search: allowWebSearch,
         explicit_context: wsCtx.combinedExplicitContext || undefined,
         messages: recentMessages.length > 0 ? recentMessages : undefined,
+        execution_mode: permSnapshot.inFileEdits === 'review_first' ? 'review' : 'autonomous',
+        permissions: permSnapshot as unknown as Record<string, unknown>,
+        ...(workspaceTree.length > 0 ? { workspace_tree: workspaceTree } : {}),
         editor_scope: {
           document_path: activeTabPath || undefined,
           scope_type: hasSelection ? 'selection' : 'full_document',
@@ -284,64 +389,80 @@ export const BottomAIBar: React.FC = () => {
           selection_end: snapshot.endOffset,
           active_document_excerpt: wsCtx.activeDocumentExcerpt || undefined,
           buffer_version: currentBufferVersion,
+          ...(selectedPromptBlocks
+            ? {
+                document_blocks: selectedPromptBlocks.blocksPayload,
+                document_outline: selectedPromptBlocks.outlinePayload,
+                total_blocks: blockSnapshot.blocks.length,
+              }
+            : {}),
         },
       },
-      {
-        onIntent: (intent) => {
-          if (isStaleOrAborted()) return;
-          setIntentInfo(intent);
-        },
-        onContextManifest: (ctxManifest) => {
-          if (isStaleOrAborted()) return;
-          setManifest(ctxManifest);
-        },
-        onWebSources: (sources) => {
-          if (isStaleOrAborted()) return;
-          setWebSources(sources);
-        },
-        onMemorySaved: (mem) => {
-          if (isStaleOrAborted()) return;
-          setSavedMemory(mem);
-          workspaceIndexSync.notifyChange();
-        },
-        onProposal: (prop) => {
-          if (isStaleOrAborted()) return;
-          const targetSnap = {
-            ...snapshot,
-            originalText: prop.original_text || snapshot.originalText,
-            documentPath: prop.document_path || activeTabPath || undefined,
-            bufferVersion: useProposalStore.getState().currentBufferVersion,
-          };
-          mountProposal(targetSnap, prop.proposed_text);
-        },
-        onToken: (token) => {
-          if (isStaleOrAborted()) return;
-          setResponseText((prev) => prev + token);
-        },
-        onDone: (fullText, meta) => {
-          if (isStaleOrAborted()) return;
-          abortControllerRef.current = null;
-          setIsStreaming(false);
-          setPrompt('');
-          useChatStore
-            .getState()
-            .recordInteractionTurn(trimmed, fullText, meta?.conversation_id);
-        },
-        onError: (err) => {
-          if (isStaleOrAborted()) return;
-          abortControllerRef.current = null;
-          setIsStreaming(false);
-          setErrorText(err.message || 'Failed to complete AI interaction.');
-        },
-        onAbort: () => {
-          if (abortControllerRef.current === controller) {
-            abortControllerRef.current = null;
-          }
-          setIsStreaming(false);
-        },
-      },
+      buildCallbacks(),
       controller.signal,
     );
+
+    // Execute any emitted tool calls & continue multi-step agent loop if awaiting results
+    let currentStepSnapshot = blockSnapshot;
+    while (!isStaleOrAborted() && !turnHadError) {
+      const callsThisTurn = turnToolCalls;
+      const pendingCont = awaitingContinuation as AwaitingToolResultsPayload | null;
+      turnToolCalls = [];
+      awaitingContinuation = null;
+
+      let executedResults: Array<{
+        call_id: string;
+        tool_name: string;
+        ok: boolean;
+        result?: unknown;
+        error?: string;
+      }> = [];
+
+      if (callsThisTurn.length > 0) {
+        const propState = useProposalStore.getState();
+        const wsState = useWorkspaceStore.getState();
+        executedResults = await toolExecutorRegistry.executeBatch(
+          callsThisTurn,
+          {
+            activeEditor: propState.activeEditor,
+            activeTabPath: wsState.activeTabPath,
+            bufferVersion: propState.currentBufferVersion,
+            blockSnapshot: currentStepSnapshot.blocks,
+          },
+          controller.signal,
+        );
+        // Refresh block snapshot after edits for subsequent continuation turns
+        currentStepSnapshot = captureDocumentBlocks(
+          useProposalStore.getState().activeEditor,
+          useProposalStore.getState().currentBufferVersion,
+        );
+      }
+
+      if (!pendingCont || isStaleOrAborted()) {
+        break;
+      }
+
+      await streamInteractContinue(
+        {
+          run_id: pendingCont.run_id,
+          tool_results: executedResults,
+        },
+        buildCallbacks(),
+        controller.signal,
+      );
+    }
+
+    if (!isStaleOrAborted()) {
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+      useAIAgentStore.getState().finishRun(turnHadError ? 'error' : 'completed');
+      if (!turnHadError) {
+        setPrompt('');
+        useChatStore
+          .getState()
+          .recordInteractionTurn(trimmed, finalFullText, finalConvId);
+      }
+    }
   };
 
   const handleMountAsProposal = () => {
@@ -385,7 +506,12 @@ export const BottomAIBar: React.FC = () => {
   };
 
   const hasDrawerContent = Boolean(
-    responseText || errorText || isStreaming || savedMemory || webSources.length > 0
+    responseText ||
+      errorText ||
+      isStreaming ||
+      savedMemory ||
+      webSources.length > 0 ||
+      agentSteps.length > 0,
   );
   const resolvedDrawerMaxHeight =
     customDrawerHeight ??
@@ -542,6 +668,39 @@ export const BottomAIBar: React.FC = () => {
                 </div>
               </div>
 
+              {/* Agent Action Steps Feed */}
+              {agentSteps.length > 0 && (
+                <div
+                  data-testid="bottom-ai-agent-steps"
+                  className="flex flex-wrap gap-1.5 pt-1"
+                >
+                  {agentSteps.map((step) => (
+                    <span
+                      key={step.id}
+                      data-testid={`agent-step-pill-${step.status}`}
+                      title={step.detail || step.label}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                        step.status === 'done'
+                          ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/30'
+                          : step.status === 'error'
+                            ? 'bg-red-500/10 text-red-400 border-red-500/30'
+                            : step.status === 'awaiting_confirmation'
+                              ? 'bg-amber-500/10 text-amber-500 border-amber-500/30'
+                              : step.status === 'skipped'
+                                ? 'bg-[var(--bg-canvas)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+                                : 'bg-[var(--accent-subtle)] text-[var(--accent-primary)] border-[var(--accent-primary)]/30'
+                      }`}
+                    >
+                      {step.status === 'done' && <Check size={10} />}
+                      {step.status === 'running' && <Loader2 size={10} className="animate-spin" />}
+                      {step.status === 'awaiting_confirmation' && <ShieldAlert size={10} />}
+                      {step.status === 'error' && <AlertCircle size={10} />}
+                      <span className="max-w-[220px] truncate">{step.label}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {/* Error display */}
               {errorText && (
                 <div className="text-red-400 bg-red-500/10 border border-red-500/20 rounded-md px-3 py-2">
@@ -604,15 +763,17 @@ export const BottomAIBar: React.FC = () => {
                     {copiedAck ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
                     {copiedAck ? 'Copied' : 'Copy'}
                   </button>
-                  <button
-                    type="button"
-                    data-testid="bottom-ai-mount-proposal-btn"
-                    onClick={handleMountAsProposal}
-                    className="cursor-pointer inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[11px] font-medium bg-[var(--bg-surface)] hover:bg-[var(--accent-subtle)] text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors"
-                  >
-                    <Wand2 size={12} />
-                    Open in Proposal Review
-                  </button>
+                  {agentSteps.length === 0 && (
+                    <button
+                      type="button"
+                      data-testid="bottom-ai-mount-proposal-btn"
+                      onClick={handleMountAsProposal}
+                      className="cursor-pointer inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[11px] font-medium bg-[var(--bg-surface)] hover:bg-[var(--accent-subtle)] text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors"
+                    >
+                      <Wand2 size={12} />
+                      Open in Proposal Review
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="bottom-ai-save-canon-btn"
@@ -665,11 +826,9 @@ export const BottomAIBar: React.FC = () => {
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={
-                mode === 'remember'
-                  ? 'Remember a character trait, lore rule, or plot decision... (Ctrl+K)'
-                  : hasSelection
-                    ? 'Ask AI to rewrite selection, check consistency, or research... (Ctrl+K)'
-                    : 'Ask anything about your story, draft a scene, or search online... (Ctrl+K)'
+                hasSelection
+                  ? 'Tell AI how to edit this selection, or manage files... (Ctrl+K)'
+                  : 'Tell AI to write, edit, format this file, or manage workspace files... (Ctrl+K)'
               }
               disabled={isStreaming}
               className="flex-1 min-w-0 bg-transparent py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
@@ -742,21 +901,6 @@ export const BottomAIBar: React.FC = () => {
                 )}
               </span>
 
-              {/* Mode Selector */}
-              <select
-                data-testid="bottom-ai-mode-select"
-                aria-label="AI Interaction Mode"
-                value={mode}
-                onChange={(e) => setMode(e.target.value as InteractMode)}
-                className="cursor-pointer h-7 bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] rounded-full px-2.5 text-[11px] font-medium focus:outline-none focus:border-[var(--accent-primary)] shrink-0"
-              >
-                {MODE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-
               {/* Online Web Search Toggle */}
               <button
                 type="button"
@@ -802,6 +946,20 @@ export const BottomAIBar: React.FC = () => {
                   <span>
                     {attachedFiles.length} {attachedFiles.length === 1 ? 'file' : 'files'}
                   </span>
+                </button>
+              )}
+
+              {/* Turbo Full-Authority Indicator */}
+              {turboMode && (
+                <button
+                  type="button"
+                  data-testid="bottom-ai-turbo-badge"
+                  onClick={() => useUIStore.getState().setActiveDestination('settings')}
+                  title="Turbo Mode active: AI executes all file actions without confirmation. Click to manage in Settings."
+                  className="cursor-pointer inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11px] font-semibold border bg-amber-500/15 text-amber-500 border-amber-500/40 hover:bg-amber-500/20 transition-colors shrink-0"
+                >
+                  <Zap size={11} />
+                  <span>Turbo</span>
                 </button>
               )}
             </div>

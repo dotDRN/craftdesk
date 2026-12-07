@@ -1,15 +1,12 @@
 import React, { useState } from 'react';
-import { Download, PanelLeft, PanelRight, Paperclip, X } from 'lucide-react';
+import { Download, PanelLeft, X } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useUIStore } from '../stores/useUIStore';
-import { useContextStore } from '../stores/useContextStore';
 import { ExportModal } from './dialogs/ExportModal';
 
 export const DocumentTabBar: React.FC = () => {
   const { openTabs, activeTabPath, setActiveTab, closeTab } = useWorkspaceStore();
-  const { isLeftSidebarOpen, isRightPanelOpen, toggleLeftSidebar, toggleRightPanel } =
-    useUIStore();
-  const attachedFiles = useContextStore((s) => s.attachedFiles);
+  const { isLeftSidebarOpen, toggleLeftSidebar } = useUIStore();
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
@@ -115,9 +112,9 @@ export const DocumentTabBar: React.FC = () => {
         })}
       </div>
 
-      {/* Right Anchor: Export Document, Context Badge & Right Panel Toggle */}
-      <div className="flex items-center gap-1 h-full px-1.5 border-l border-[var(--border-subtle)] shrink-0 bg-[var(--bg-canvas)]">
-        {activeTab && (
+      {/* Right Anchor: Export Document */}
+      {activeTab && (
+        <div className="flex items-center gap-1 h-full px-1.5 border-l border-[var(--border-subtle)] shrink-0 bg-[var(--bg-canvas)]">
           <button
             type="button"
             onClick={handleExport}
@@ -129,45 +126,8 @@ export const DocumentTabBar: React.FC = () => {
             <Download className="w-3.5 h-3.5 text-[var(--text-muted)]" />
             <span className="hidden md:inline">Export</span>
           </button>
-        )}
-
-        <button
-          type="button"
-          onClick={toggleRightPanel}
-          data-testid="toggle-ai-context-btn"
-          className={`flex items-center gap-1 px-2 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer ${
-            isRightPanelOpen
-              ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] border border-[var(--accent-primary)]/30'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] border border-transparent'
-          }`}
-          title="Toggle Context Panel"
-          aria-label="Toggle Context Manifest"
-        >
-          <Paperclip className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Context</span>
-          {attachedFiles.length > 0 && (
-            <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[var(--accent-primary)] text-white">
-              {attachedFiles.length}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleRightPanel}
-          data-testid="toggle-right-panel-btn"
-          className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-            isRightPanelOpen
-              ? 'text-[var(--accent-primary)] bg-[var(--accent-subtle)]'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)]'
-          }`}
-          title={isRightPanelOpen ? 'Collapse context panel' : 'Expand context panel'}
-          aria-label="Toggle Right Panel"
-          aria-expanded={isRightPanelOpen}
-        >
-          <PanelRight className="w-4 h-4" />
-        </button>
-      </div>
+        </div>
+      )}
 
       {activeTab && (
         <ExportModal

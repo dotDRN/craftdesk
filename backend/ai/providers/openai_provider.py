@@ -1,13 +1,15 @@
 import json
-from typing import AsyncGenerator, Optional, Any, Dict
+import uuid
+from typing import AsyncGenerator, Optional, Any, Dict, List
 import httpx
 
-from .base import BaseAIProvider
+from .base import BaseAIProvider, ProviderStreamEvent
 from .options import AIRequestOptions
 from .exceptions import (
     AIProviderError,
     AIProviderConnectionError,
     AIProviderTimeoutError,
+    ToolCallingUnsupportedError,
 )
 
 DEFAULT_OPENAI_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
@@ -66,7 +68,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
     def _build_chat_payload(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
         stream: bool = False,
     ) -> Dict[str, Any]:
@@ -76,6 +78,10 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "stream": stream,
         }
         if options:
+            if options.tools:
+                payload["tools"] = options.tools
+            if options.tool_choice is not None:
+                payload["tool_choice"] = options.tool_choice
             if options.temperature is not None:
                 payload["temperature"] = options.temperature
             if options.top_p is not None:
@@ -88,7 +94,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
     async def chat(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> str:
         payload = self._build_chat_payload(messages, options=options, stream=False)
@@ -120,7 +126,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
     async def chat_stream(
         self,
-        messages: list[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
         payload = self._build_chat_payload(messages, options=options, stream=True)
@@ -193,6 +199,159 @@ class OpenAICompatibleProvider(BaseAIProvider):
             raise
         except Exception as exc:
             raise AIProviderError(f"Unexpected error in OpenAI stream: {exc}") from exc
+
+    async def chat_with_tools_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        options: Optional[AIRequestOptions] = None,
+    ) -> AsyncGenerator[ProviderStreamEvent, None]:
+        merged_opts = AIRequestOptions(
+            temperature=options.temperature if options else 0.25,
+            top_p=options.top_p if options else 0.9,
+            max_tokens=options.max_tokens if options else None,
+            stop_sequences=list(options.stop_sequences) if options else [],
+            tools=tools,
+            tool_choice=options.tool_choice if options else None,
+        )
+        payload = self._build_chat_payload(messages, options=merged_opts, stream=True)
+        pending_calls: Dict[int, Dict[str, Any]] = {}
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        headers=self.headers,
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if (
+                            isinstance(getattr(response, "status_code", None), int)
+                            and response.status_code >= 400
+                        ):
+                            body_bytes = await response.aread()
+                            detail = ""
+                            try:
+                                err_data = json.loads(
+                                    body_bytes.decode("utf-8", errors="replace")
+                                )
+                                if isinstance(err_data, dict):
+                                    err_obj = err_data.get("error")
+                                    if isinstance(err_obj, dict):
+                                        detail = str(err_obj.get("message", ""))
+                                    elif err_obj:
+                                        detail = str(err_obj)
+                            except Exception:
+                                detail = body_bytes.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            lower_detail = detail.lower()
+                            if (
+                                response.status_code == 400
+                                and "tool" in lower_detail
+                                and (
+                                    "support" in lower_detail
+                                    or "unsupported" in lower_detail
+                                    or "not allowed" in lower_detail
+                                )
+                            ):
+                                raise ToolCallingUnsupportedError(
+                                    f"Model '{self.model}' does not support tool calling: {detail}"
+                                )
+                            if detail:
+                                raise AIProviderError(
+                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                )
+                        response.raise_for_status()
+                        try:
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("data: "):
+                                    json_str = line[6:]
+                                    if json_str.strip() == "[DONE]":
+                                        break
+                                    try:
+                                        data = json.loads(json_str)
+                                        choice = data["choices"][0]
+                                        delta = choice.get("delta", {})
+                                        content = delta.get("content", "")
+                                        if content:
+                                            yield ProviderStreamEvent(
+                                                type="text", text=str(content)
+                                            )
+                                        tc_deltas = delta.get("tool_calls")
+                                        if isinstance(tc_deltas, list):
+                                            for tc in tc_deltas:
+                                                if not isinstance(tc, dict):
+                                                    continue
+                                                idx = int(tc.get("index", 0))
+                                                entry = pending_calls.setdefault(
+                                                    idx,
+                                                    {
+                                                        "id": "",
+                                                        "name": "",
+                                                        "arguments": "",
+                                                    },
+                                                )
+                                                if tc.get("id"):
+                                                    entry["id"] = str(tc["id"])
+                                                fn = tc.get("function") or {}
+                                                if fn.get("name"):
+                                                    entry["name"] += str(fn["name"])
+                                                if fn.get("arguments"):
+                                                    arg_val = fn["arguments"]
+                                                    if isinstance(arg_val, dict):
+                                                        entry["arguments"] = json.dumps(arg_val)
+                                                    else:
+                                                        entry["arguments"] += str(arg_val)
+                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                        continue
+                        finally:
+                            await response.aclose()
+                except httpx.ConnectError as exc:
+                    raise AIProviderConnectionError(
+                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise AIProviderTimeoutError(
+                        f"OpenAI tool stream timed out: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise AIProviderError(
+                        f"OpenAI HTTP error during tool streaming: {exc}"
+                    ) from exc
+        except (
+            ToolCallingUnsupportedError,
+            AIProviderConnectionError,
+            AIProviderTimeoutError,
+            AIProviderError,
+        ):
+            raise
+        except Exception as exc:
+            raise AIProviderError(f"Unexpected error in OpenAI tool stream: {exc}") from exc
+
+        for idx in sorted(pending_calls.keys()):
+            entry = pending_calls[idx]
+            fn_name = entry["name"].strip()
+            if not fn_name:
+                continue
+            raw_args = entry["arguments"].strip()
+            try:
+                parsed_args = json.loads(raw_args) if raw_args else {}
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {}
+            except json.JSONDecodeError:
+                parsed_args = {}
+            call_id = entry["id"] or f"call_{uuid.uuid4().hex[:12]}"
+            yield ProviderStreamEvent(
+                type="tool_call",
+                tool_call_id=call_id,
+                tool_name=fn_name,
+                arguments=parsed_args,
+            )
 
     async def generate(
         self,

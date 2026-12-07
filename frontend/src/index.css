@@ -21,6 +21,15 @@
   max-width: 100%;
 }
 
+/* Highlight blocks modified by autonomous AI edits until Keep / Undo All */
+.ai-edited-block {
+  border-left: 3px solid var(--status-success);
+  background-color: color-mix(in srgb, var(--status-success) 8%, transparent);
+  padding-left: 0.65rem;
+  border-radius: 0.25rem;
+  transition: background-color 200ms ease, border-color 200ms ease;
+}
+
 :root, [data-theme="light"] {
   color-scheme: light;
   --bg-app: #F8F9FA;

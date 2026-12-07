@@ -7,7 +7,7 @@ from ai.operations import get_operation
 
 @dataclass
 class CapabilityPlan:
-    capability_id: str  # "edit", "create", "remember", "research", "retrieve", "analyze", "brainstorm", "answer"
+    capability_id: str  # "agent", "edit", "create", "remember", "research", "retrieve", "analyze", "brainstorm", "answer"
     operation_id: Optional[str] = None
     needs_workspace_rag: bool = True
     needs_web_search: bool = False
@@ -20,6 +20,8 @@ class CapabilityPlan:
     allow_auto_proposal_tag: bool = False
     extracted_memory: Optional[Tuple[str, str, str]] = None  # (category, subject, content)
     tools_used: List[str] = field(default_factory=list)
+    is_agentic: bool = False
+    tool_categories: List[str] = field(default_factory=list)
 
 
 class CapabilityHandler(Protocol):
@@ -61,6 +63,33 @@ INTERROGATIVE_REGEX = re.compile(
 CREATE_INSERT_REGEX = re.compile(
     r"^(?:please\s+)?(?:write\s+a|draft\s+a|insert\s+a|continue\s+(?:the\s+)?(?:scene|story|chapter)|"
     r"generate\s+a\s+(?:paragraph|scene|dialogue|opening|ending)|compose\s+a)\b",
+    re.IGNORECASE,
+)
+
+FILE_MANAGEMENT_REGEX = re.compile(
+    r"(?:\b(?:create|make|new|rename|move|delete|remove|open|duplicate|copy|split|organize)\s+"
+    r"(?:a\s+|the\s+|this\s+|an\s+)?(?:new\s+)?(?:file|files|folder|folders|directory|directories|chapter|document|note|notes|outline)\b"
+    r"|\b(?:list|show)\s+(?:all\s+)?(?:workspace\s+)?files\b"
+    r"|\binto\s+(?:a\s+)?new\s+(?:file|folder)\b)",
+    re.IGNORECASE,
+)
+
+DOCUMENT_EDIT_FORMAT_REGEX = re.compile(
+    r"(?:\b(?:format|heading|h1|h2|h3|bold|italic|underline|strikethrough|bullet|numbered\s+list|"
+    r"blockquote|quote|align|center|justify|reorder|reorganize|rearrange|restructure|"
+    r"find\s+and\s+replace|replace\s+all|delete\s+(?:the\s+)?(?:last|first|paragraph|section|block)|"
+    r"remove\s+(?:the\s+)?(?:last|first|paragraph|section|block)|"
+    r"fix\s+(?:all\s+)?grammar|edit\s+(?:the\s+)?(?:document|file|chapter|opening|ending)|"
+    r"rewrite\s+(?:the\s+)?(?:document|file|chapter|opening|ending|entire)|"
+    r"add\s+(?:a\s+)?(?:title|heading|conclusion|summary|paragraph|section|list))\b"
+    r"|\b(?:write|put|add|insert|summarize|draft|generate)\b.{0,80}\b(?:in|into|to)\s+(?:this|the)\s+(?:file|document|doc|chapter|page)\b)",
+    re.IGNORECASE,
+)
+
+WORKSPACE_FILE_OPS_REGEX = re.compile(
+    r"(?:\b(?:create|make|new|rename|move|delete|remove|open|duplicate|copy|split|organize)\s+"
+    r"(?:a\s+|the\s+|this\s+|an\s+)?(?:new\s+)?(?:file|files|folder|folders|directory|directories|chapter|note|notes|document)\b"
+    r"|\b(?:folder|folders|directory|directories|rename|move|delete|duplicate|new\s+file|another\s+file|other\s+file|workspace\s+files)\b)",
     re.IGNORECASE,
 )
 
@@ -117,6 +146,65 @@ class RememberCanonHandler:
                 tools_used=["canon_memory"],
             )
         return None
+
+
+class AgentCommandHandler:
+    id = "agent"
+    priority = 15
+    description = "Autonomously edits active documents, applies formatting, and manages workspace files via tools."
+
+    def match(self, req: InteractRequest) -> Optional[CapabilityPlan]:
+        if req.operation_id:
+            return None
+        if req.mode not in ("auto", "agent"):
+            return None
+
+        prompt = req.prompt.strip()
+        is_question = bool(INTERROGATIVE_REGEX.match(prompt)) or prompt.endswith("?")
+        has_blocks = bool(req.editor_scope and req.editor_scope.document_blocks)
+        perms = req.permissions or {}
+        in_file_disabled = perms.get("inFileEdits") == "disabled"
+
+        wants_file_mgmt = bool(FILE_MANAGEMENT_REGEX.search(prompt))
+        wants_doc_edit = bool(
+            has_blocks
+            and not in_file_disabled
+            and not is_question
+            and req.execution_mode == "autonomous"
+            and (
+                DOCUMENT_EDIT_FORMAT_REGEX.search(prompt)
+                or IMPERATIVE_EDIT_REGEX.match(prompt)
+                or CREATE_INSERT_REGEX.match(prompt)
+            )
+        )
+
+        if req.mode != "agent" and not wants_file_mgmt and not wants_doc_edit:
+            return None
+
+        categories: List[str] = ["editor_read", "file_read"]
+        if not in_file_disabled:
+            categories.append("editor_write")
+        has_active_doc = bool(
+            req.editor_scope and (req.editor_scope.document_path or has_blocks)
+        )
+        if (
+            not has_active_doc
+            or wants_file_mgmt
+            or WORKSPACE_FILE_OPS_REGEX.search(prompt)
+        ):
+            categories.extend(["file_write", "file_destructive"])
+
+        return CapabilityPlan(
+            capability_id="agent",
+            needs_workspace_rag=True,
+            needs_web_search=bool(req.allow_web_search),
+            web_search_query=prompt if req.allow_web_search else None,
+            emits_proposal=False,
+            temperature=req.temperature if req.temperature is not None else 0.25,
+            tools_used=["agent_tools", "workspace_rag"],
+            is_agentic=True,
+            tool_categories=categories,
+        )
 
 
 class EditSelectionHandler:
@@ -283,6 +371,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         self._handlers: Dict[str, CapabilityHandler] = {}
         self.register(RememberCanonHandler())
+        self.register(AgentCommandHandler())
         self.register(EditSelectionHandler())
         self.register(CreateSceneHandler())
         self.register(OnlineResearchHandler())

@@ -4,7 +4,6 @@ import { Sidebar } from './components/Sidebar';
 import { EditorWorkspace } from './components/EditorWorkspace';
 import { SettingsView } from './components/settings/SettingsView';
 import { StatusBar } from './components/StatusBar';
-import { RightPanel } from './components/RightPanel';
 import { useEffect } from 'react';
 import { ProposalPanel } from './components/proposal/ProposalPanel';
 import { ChatContainer } from './components/chat/ChatContainer';
@@ -65,7 +64,6 @@ function App() {
         >
           <Sidebar />
           <EditorWorkspace />
-          <RightPanel />
         </div>
 
         {/* Dedicated AI Chat Destination (kept mounted in DOM to preserve chat state) */}

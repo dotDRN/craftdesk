@@ -65,6 +65,23 @@ export async function extractDocxPlainText(
 ): Promise<string> {
     if (!arrayBuffer || arrayBuffer.byteLength === 0) return '';
 
+    // Prefer backend XML extractor outside unit tests because it preserves tables (|),
+    // textboxes, headers/footers, footnotes, and tracked insertions (<w:ins>).
+    if (import.meta.env.MODE !== 'test') {
+        try {
+            const res = (await apiClient.post('/context/extract', {
+                filename: fileName,
+                content_base64: arrayBufferToBase64(arrayBuffer),
+            })) as { text?: string };
+            const backendText = (res?.text || '').trim();
+            if (backendText) {
+                return backendText;
+            }
+        } catch {
+            // Fall through to mammoth / DocxFormatAdapter fallback
+        }
+    }
+
     const mammothInput =
         typeof Buffer !== 'undefined'
             ? { arrayBuffer, buffer: arrayBuffer as unknown as Buffer }
@@ -88,19 +105,7 @@ export async function extractDocxPlainText(
             if (text) return text;
         }
     } catch {
-        // Fall through to backend fallback
-    }
-
-    if (import.meta.env.MODE !== 'test') {
-        try {
-            const res = (await apiClient.post('/context/extract', {
-                filename: fileName,
-                content_base64: arrayBufferToBase64(arrayBuffer),
-            })) as { text?: string };
-            return (res?.text || '').trim();
-        } catch {
-            // Return empty string if backend extractor also fails
-        }
+        // Return empty string if all extractors fail
     }
 
     return '';

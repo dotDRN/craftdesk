@@ -6,11 +6,14 @@ export interface TextNode {
     marks?: Mark[];
 }
 
+export type TextAlign = 'left' | 'center' | 'right' | 'justify';
+
 export interface ElementNode {
     type: 'paragraph' | 'heading' | 'list' | 'listitem' | 'quote' | 'codeblock';
     level?: number; // for headings (1-6)
     listType?: 'bullet' | 'number'; // for lists
     language?: string; // for code blocks
+    align?: TextAlign;
     children: (TextNode | ElementNode)[];
 }
 

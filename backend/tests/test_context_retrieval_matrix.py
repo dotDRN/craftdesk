@@ -119,16 +119,19 @@ async def test_chat_attached_docx_without_project_id_has_universal_framing_and_n
     assert len(provider.chat_calls) == 1
     call = provider.chat_calls[0]
     assert call["options"].num_ctx == 12288
+    assert call["options"].temperature == 0.25
     sys_content = call["messages"][0]["content"]
     user_content = call["messages"][-1]["content"]
     assert "NEVER claim you cannot access, open, or read attached files" in sys_content
-    assert "=== ATTACHED & PINNED CONTEXT FILES (EXTRACTED FULL TEXT) ===" in sys_content
+    assert "=== ATTACHED & PINNED CONTEXT FILES (PROVIDED IN USER MESSAGE) ===" in sys_content
     assert "Chronometer.docx" in sys_content
-    assert "tarnished brass" in sys_content
+    # Attached file body is sent ONCE in user_content (not duplicated in sys_content)
+    assert "tarnished brass" not in sys_content
     assert "Opening paragraph of Draft markdown." in sys_content
     assert "<attached_context_files" in user_content
     assert "Chronometer.docx" in user_content
     assert "tarnished brass" in user_content
+    assert (sys_content + user_content).count("tarnished brass") == 1
 
 
 @pytest.mark.asyncio
@@ -197,17 +200,20 @@ async def test_pins_external_and_workspace_chunks_and_deduplication(matrix_clien
     assert resp.status_code == 200
     assert len(provider.chat_calls) == 1
     sys_content = provider.chat_calls[0]["messages"][0]["content"]
+    user_content = provider.chat_calls[0]["messages"][-1]["content"]
+    combined_sent = sys_content + "\n" + user_content
 
-    # Workspace pin loaded from chunks in ascending order
-    assert "=== PINNED FILE: Lore/Atlas.docx ===" in sys_content
-    assert "Alpha lighthouse secret." in sys_content
-    assert "Beta submarine tunnel secret." in sys_content
-    assert sys_content.index("Alpha lighthouse secret.") < sys_content.index(
+    # Workspace pin loaded from chunks in ascending order in user_content (not duplicated in sys_content)
+    assert "=== ATTACHED & PINNED CONTEXT FILES (PROVIDED IN USER MESSAGE) ===" in sys_content
+    assert "=== PINNED FILE: Lore/Atlas.docx ===" in user_content
+    assert "Alpha lighthouse secret." in user_content
+    assert "Beta submarine tunnel secret." in user_content
+    assert user_content.index("Alpha lighthouse secret.") < user_content.index(
         "Beta submarine tunnel secret."
     )
 
-    # External pin deduplicated (appears only once via explicit_context, not duplicated as PINNED FILE)
-    assert sys_content.count("Admiral Thorne carries a cipher ring.") == 1
+    # External pin deduplicated (appears only once via explicit_context, not duplicated as PINNED FILE or in sys_content)
+    assert combined_sent.count("Admiral Thorne carries a cipher ring.") == 1
 
 
 @pytest.mark.asyncio
@@ -488,6 +494,171 @@ async def test_rewrite_without_project_id_and_context_extract_endpoint(matrix_cl
     assert ext_resp.status_code == 200
     ext_data = ext_resp.json()
     assert "Body Paragraph Alpha" in ext_data["text"]
-    assert "Cell One" in ext_data["text"]
-    assert "Cell Two" in ext_data["text"]
+    assert "Cell One | Cell Two" in ext_data["text"]
     assert "Textbox Secret 774" in ext_data["text"]
+
+
+@pytest.mark.asyncio
+async def test_large_attached_document_uses_query_aware_excerpts_and_reports_context_usage(
+    matrix_client,
+):
+    ac, _ = matrix_client
+    provider = MatrixCapturingProvider(tokens=["October", " ", "19,", " ", "1987."])
+
+    class MockAIService:
+        def __init__(self):
+            self.prompt_builder = PromptBuilder()
+
+        async def get_active_provider(self):
+            return provider
+
+    app.dependency_overrides[get_ai_service] = lambda: MockAIService()
+
+    # Build a >12,000-token attached document where the key fact is near the very end
+    filler_sections = [
+        f"## Section {i}\n"
+        + ("Routine expedition log entry covering weather, rations, and equipment maintenance. " * 24)
+        for i in range(1, 35)
+    ]
+    target_section = (
+        "\n\n## Appendix Z: Classified Launch Record\n"
+        "Project Silverwing launched on October 19, 1987 from Hangar 4B under Commander Sato."
+    )
+    huge_doc = "\n\n".join(filler_sections) + target_section
+
+    resp = await ac.post(
+        "/api/ai/chat",
+        json={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "When did Project Silverwing launch and who commanded it?",
+                }
+            ],
+            "context": f"=== FILE: MissionArchive.docx ===\n{huge_doc}",
+            "include_context_usage": True,
+        },
+    )
+    assert resp.status_code == 200
+    events = parse_sse_events(resp.text)
+    usage_events = [e for e in events if e["type"] == "context_usage"]
+    assert len(usage_events) == 1
+    usage = usage_events[0]
+    assert usage["context_window"] == 12288
+    assert usage["prompt_tokens"] < 12288
+    assert usage["truncated"] is True
+    assert 0 < usage["coverage_percent"] < 100
+    assert usage["file_coverage"][0]["name"] == "MissionArchive.docx"
+
+    assert len(provider.chat_calls) == 1
+    call = provider.chat_calls[0]
+    assert call["options"].temperature == 0.25
+    user_content = call["messages"][-1]["content"]
+    assert "Project Silverwing launched on October 19, 1987" in user_content
+    assert "Commander Sato" in user_content
+
+
+@pytest.mark.asyncio
+async def test_docx_extractor_handles_tracked_changes_and_table_pipes(matrix_client):
+    import base64
+    import io
+    import zipfile
+
+    ac, _ = matrix_client
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p>"
+        "<w:r><w:t>Approved </w:t></w:r>"
+        "<w:ins><w:r><w:t>inserted clause</w:t></w:r></w:ins>"
+        "<w:del><w:r><w:t>deleted draft</w:t></w:r></w:del>"
+        "</w:p>"
+        "<w:tbl><w:tr>"
+        "<w:tc><w:p><w:r><w:t>Column A</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Column B</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>"
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    ext_resp = await ac.post(
+        "/api/context/extract",
+        json={"filename": "TrackChanges.docx", "content_base64": b64},
+    )
+    assert ext_resp.status_code == 200
+    text_out = ext_resp.json()["text"]
+    assert "Approved inserted clause" in text_out
+    assert "deleted draft" not in text_out
+    assert "Column A | Column B" in text_out
+
+
+@pytest.mark.asyncio
+async def test_chat_does_not_duplicate_active_history_in_tier5(matrix_client):
+    ac, _ = matrix_client
+    provider = MatrixCapturingProvider(tokens=["Noted."])
+
+    class MockAIService:
+        def __init__(self):
+            self.prompt_builder = PromptBuilder()
+
+        async def get_active_provider(self):
+            return provider
+
+    app.dependency_overrides[get_ai_service] = lambda: MockAIService()
+
+    proj_resp = await ac.post(
+        "/api/projects/resolve",
+        json={"name": "HistoryDedup", "root_folder_name": "HistoryDedup"},
+    )
+    project_id = proj_resp.json()["id"]
+
+    await ac.post(
+        f"/api/projects/{project_id}/memories",
+        json={
+            "category": "lore",
+            "subject": "Beacon",
+            "content": "The northern beacon burns blue.",
+            "authority": "user_confirmed",
+        },
+    )
+
+    c_resp = await ac.post(
+        "/api/conversations",
+        json={"project_id": project_id, "title": "History Thread"},
+    )
+    conv_id = c_resp.json()["id"]
+    prior_user_text = "Unique prior question Zeta-42."
+    prior_asst_text = "Unique prior answer Omega-99."
+    await ac.post(
+        f"/api/conversations/{conv_id}/messages",
+        json={"project_id": project_id, "role": "user", "content": prior_user_text},
+    )
+    await ac.post(
+        f"/api/conversations/{conv_id}/messages",
+        json={"project_id": project_id, "role": "assistant", "content": prior_asst_text},
+    )
+
+    resp = await ac.post(
+        "/api/ai/chat",
+        json={
+            "project_id": project_id,
+            "conversation_id": conv_id,
+            "messages": [
+                {"role": "user", "content": prior_user_text},
+                {"role": "assistant", "content": prior_asst_text},
+                {"role": "user", "content": "Follow up on Omega-99."},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    assert len(provider.chat_calls) == 1
+    sent_messages = provider.chat_calls[0]["messages"]
+    assert sent_messages[0]["role"] == "system"
+    sys_content = sent_messages[0]["content"]
+    assert "The northern beacon burns blue." in sys_content
+    assert prior_user_text not in sys_content
+    assert prior_asst_text not in sys_content

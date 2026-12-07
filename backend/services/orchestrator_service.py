@@ -1,13 +1,17 @@
 import asyncio
 import json
 import re
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
+import uuid
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai.capabilities.registry import CapabilityPlan, capability_registry
 from ai.operations import get_operation
 from ai.options import AIRequestOptions
-from api.schemas.ai import InteractRequest
+from ai.providers.exceptions import ToolCallingUnsupportedError
+from ai.tools.registry import tool_registry
+from api.schemas.ai import InteractContinueRequest, InteractRequest
+from services.agent_session_service import AgentRunSession, agent_session_service
 from services.ai_service import AIService
 from services.context_assembler import (
     AssembledContext,
@@ -38,7 +42,13 @@ UNIVERSAL_SYSTEM_PROMPT = (
     "When <attached_context_files> is present in the user message, phrases like \"the attached file\", \"the context file\", "
     "\"the uploaded file\", or \"the pinned file\" refer FIRST AND FOREMOST to the files inside <attached_context_files>.\n"
     "NEVER claim you cannot access, open, or read attached files, context files, external files, workspace files, or past AI chat conversations "
-    "when their content is provided. Read the provided text directly, answer thoroughly, and cite exact filenames or sections."
+    "when their content is provided. Read the provided text directly, answer thoroughly, and cite exact filenames or sections.\n"
+    "GROUNDING & ACCURACY RULES:\n"
+    "1. Answer ONLY from the exact text provided in <attached_context_files> and the labeled context sections above. "
+    "Do NOT fabricate, extrapolate, or guess facts, names, dates, numbers, or quotes.\n"
+    "2. Double-check every specific number, name, date, and quote verbatim against the source text before writing it.\n"
+    "3. Keep facts separated by filename and never conflate details across different files.\n"
+    "4. If a requested detail is absent or falls inside an omitted/truncated section, state explicitly that it is not visible in the provided excerpt."
 )
 
 EDIT_SYSTEM_PROMPT = (
@@ -48,6 +58,40 @@ EDIT_SYSTEM_PROMPT = (
     "from the Additional Context when relevant to the instruction; do NOT invent facts outside the selection or context. "
     "Output ONLY the rewritten text without introductory phrases or commentary."
 )
+
+AGENT_SYSTEM_PROMPT = (
+    "You are an autonomous AI Document Editor & Workspace File Manager inside a Google Docs-style writing studio.\n"
+    "You have direct tool access to write and edit blocks inside the open document (insert_blocks, replace_block, replace_block_range, replace_document, delete_blocks, find_and_replace, format_blocks, format_inline, reorder_blocks) "
+    "and to read or manage workspace files.\n"
+    "CRITICAL RULES:\n"
+    "1. To write, summarize into the file, draft, add, edit, or format content inside the active document, you MUST invoke an editor tool (e.g., insert_blocks, replace_block, or replace_document). Writing prose directly in your chat reply does NOT edit the file!\n"
+    "2. Only respond in plain chat text without calling tools if the user is strictly asking a read-only question.\n"
+    "3. Reference exact block IDs ('b0', 'b1', ...) from ACTIVE DOCUMENT BLOCKS. When the file has only an empty paragraph [b0], use replace_block(block_id='b0', ...) or insert_blocks(anchor_block_id='b0', position='after', ...).\n"
+    "4. When <attached_context_files> is present in the user message, read its exact contents and ground your written summary or edits directly in it.\n"
+    "5. If you need another workspace file or unread blocks first, call read_file or read_document_blocks.\n"
+    "6. After calling tools, provide a brief 1-2 sentence confirmation of what you changed in the file."
+)
+
+IN_FILE_WRITE_INTENT_REGEX = re.compile(
+    r"\b(?:write|summarize|summarise|draft|add|insert|edit|rewrite|revise|polish|tighten|"
+    r"expand|condense|fix|format|convert|bold|italic|underline|heading|h1|h2|h3|bullet|"
+    r"list|quote|align|center|reorder|reorganize|rearrange|restructure|replace|delete|remove|put|create)\b",
+    re.IGNORECASE,
+)
+
+READ_ONLY_QUESTION_REGEX = re.compile(
+    r"^(?:what|why|how|when|where|who|which|does|do|did|is|are|was|were|can\s+you\s+explain|tell\s+me|list|show)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_in_file_write_request(prompt: str) -> bool:
+    clean = (prompt or "").strip()
+    if not clean:
+        return False
+    if clean.endswith("?") and READ_ONLY_QUESTION_REGEX.match(clean):
+        return False
+    return bool(IN_FILE_WRITE_INTENT_REGEX.search(clean))
 
 
 class OrchestratorService:
@@ -214,6 +258,9 @@ class OrchestratorService:
             or combined_explicit
             or active_excerpt
         ):
+            existing_msgs = [
+                m.content for m in (req.messages or []) if m.role != "system" and m.content
+            ]
             assembled = await self.assembler.assemble(
                 session=session,
                 query=rag_query,
@@ -226,10 +273,27 @@ class OrchestratorService:
                 include_recent_chat=plan.needs_recent_chat,
                 web_results=web_results,
                 embed_fn=embed_fn,
+                existing_message_contents=existing_msgs,
             )
             effective_context = assembled.formatted_context
 
         if is_disconnected is not None and await is_disconnected():
+            return
+
+        # 4b. Agentic Tool-Calling Pipeline (in-file edits & workspace file management)
+        if plan.is_agentic:
+            async for sse_chunk in self._stream_agent_interaction(
+                session=session,
+                req=req,
+                plan=plan,
+                provider=provider,
+                assembled=assembled,
+                effective_context=effective_context,
+                active_doc_path=active_doc_path,
+                selected_text=selected_text,
+                is_disconnected=is_disconnected,
+            ):
+                yield sse_chunk
             return
 
         # 5. Build prompt / structured messages based on capability
@@ -300,8 +364,14 @@ class OrchestratorService:
                     "If the user is asking you to revise or rewrite the selected text, "
                     "wrap the complete revised text inside <proposal>...</proposal> tags."
                 )
-            if effective_context:
-                sys_blocks.append(f"Context:\n{effective_context}")
+            has_attachments = bool(assembled and assembled.attached_files_block)
+            sys_context = (
+                assembled.system_context
+                if (has_attachments and assembled and assembled.system_context)
+                else effective_context
+            )
+            if sys_context:
+                sys_blocks.append(f"Context:\n{sys_context}")
 
             if req.messages:
                 for m in req.messages:
@@ -310,7 +380,6 @@ class OrchestratorService:
 
             system_prompt = "\n\n".join(sys_blocks)
 
-            has_attachments = bool(assembled and assembled.attached_files_block)
             chat_messages = [{"role": "system", "content": system_prompt}]
             if req.messages:
                 non_sys = [
@@ -351,7 +420,7 @@ class OrchestratorService:
 
         # 6. Stream SSE response events
         if assembled is not None:
-            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
+            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'context_window': assembled.context_window, 'coverage_percent': assembled.coverage_percent, 'truncated': assembled.truncated, 'file_coverage': assembled.file_coverage})}\n\n"
 
         if web_results:
             yield f"data: {json.dumps({'type': 'web_sources', 'results': [w.to_dict() for w in web_results]})}\n\n"
@@ -481,6 +550,754 @@ class OrchestratorService:
         if saved_msg_id:
             done_event["message_id"] = saved_msg_id
         yield f"data: {json.dumps(done_event)}\n\n"
+
+    def _compute_permission_flags(
+        self, permissions: Optional[Dict[str, Any]]
+    ) -> Tuple[bool, List[str], int]:
+        perms = permissions or {}
+        turbo_mode = bool(perms.get("turboMode", False))
+        max_steps = max(1, min(12, int(perms.get("maxAgentSteps") or 6)))
+        if turbo_mode:
+            return True, [], max_steps
+
+        excluded: List[str] = []
+        if perms.get("inFileEdits") == "disabled":
+            excluded.append("inFileEdits")
+        for domain in (
+            "fileCreateAndOpen",
+            "fileRenameAndMove",
+            "editOtherFiles",
+            "fileDelete",
+            "folderDelete",
+        ):
+            if perms.get(domain) == "deny":
+                excluded.append(domain)
+        return False, excluded, max_steps
+
+    def _should_require_confirmation(
+        self,
+        spec_domain: Optional[str],
+        is_read_only: bool,
+        is_destructive: bool,
+        turbo_mode: bool,
+        perms: Dict[str, Any],
+    ) -> bool:
+        if is_read_only or turbo_mode:
+            return False
+        if spec_domain == "inFileEdits":
+            return perms.get("inFileEdits") == "review_first"
+        if spec_domain:
+            default_policy = "ask" if is_destructive else "allow"
+            return perms.get(spec_domain, default_policy) == "ask"
+        return is_destructive
+
+    def _build_agent_system_prompt(
+        self,
+        req: InteractRequest,
+        effective_context: str,
+        active_doc_path: Optional[str],
+        selected_text: str,
+    ) -> str:
+        sections: List[str] = [AGENT_SYSTEM_PROMPT]
+        scope = req.editor_scope
+
+        if active_doc_path:
+            sections.append(f"ACTIVE FILE PATH: {active_doc_path}")
+        else:
+            sections.append("ACTIVE FILE PATH: (No file currently open)")
+
+        if scope and scope.document_outline:
+            outline_lines = [
+                f"- [{o.get('block_id')}] ({o.get('type')}) {o.get('preview', '')}"
+                for o in scope.document_outline[:80]
+            ]
+            sections.append("DOCUMENT OUTLINE:\n" + "\n".join(outline_lines))
+
+        if scope and scope.document_blocks:
+            block_lines = [
+                f"[{b.get('id')}] ({b.get('type')}) {b.get('markdown', '')}"
+                for b in scope.document_blocks
+            ]
+            sections.append("ACTIVE DOCUMENT BLOCKS:\n" + "\n".join(block_lines))
+        elif scope and scope.active_document_excerpt:
+            sections.append(
+                f"ACTIVE DOCUMENT EXCERPT:\n{scope.active_document_excerpt[:12000]}"
+            )
+
+        if selected_text:
+            sections.append(f"CURRENTLY SELECTED TEXT:\n{selected_text}")
+
+        if req.workspace_tree:
+            tree_lines = [
+                f"[{item.get('type', 'file')}] {item.get('path', '')}"
+                for item in req.workspace_tree[:150]
+                if item.get("path")
+            ]
+            if tree_lines:
+                sections.append("WORKSPACE FILES & FOLDERS:\n" + "\n".join(tree_lines))
+
+        if effective_context and effective_context.strip():
+            sections.append(f"PROJECT & WORKSPACE CONTEXT:\n{effective_context[:16000]}")
+
+        return "\n\n".join(sections)
+
+    async def _run_agent_llm_turn(
+        self,
+        *,
+        provider: Any,
+        messages: List[Dict[str, Any]],
+        tool_categories: List[str],
+        excluded_domains: List[str],
+        use_fallback_mode: bool,
+        turbo_mode: bool,
+        perms: Dict[str, Any],
+        temperature: float,
+        allow_tools: bool = True,
+        buffer_text: bool = False,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Executes a single LLM turn (native tool-calling or JSON fallback) and yields internal/SSE items."""
+        openai_tools = (
+            tool_registry.to_openai_tools(
+                categories=tool_categories, excluded_domains=excluded_domains
+            )
+            if allow_tools
+            else []
+        )
+
+        text_chunks: List[str] = []
+        raw_tool_calls: List[Dict[str, Any]] = []
+        fallback_active = use_fallback_mode or not hasattr(
+            provider, "chat_with_tools_stream"
+        ) or not openai_tools
+
+        if not fallback_active:
+            stream_iter = None
+            try:
+                opts = AIRequestOptions(
+                    temperature=temperature,
+                    num_ctx=12288,
+                    think=False,
+                    tools=openai_tools,
+                )
+                stream_iter = provider.chat_with_tools_stream(
+                    messages, openai_tools, options=opts
+                )
+                async for ev in stream_iter:
+                    if is_disconnected is not None and await is_disconnected():
+                        return
+                    if ev.type == "text" and ev.text:
+                        text_chunks.append(ev.text)
+                        if not buffer_text:
+                            yield {"kind": "sse", "event": {"type": "token", "content": ev.text}}
+                    elif ev.type == "tool_call" and ev.tool_name:
+                        raw_tool_calls.append(
+                            {
+                                "id": ev.tool_call_id or f"call_{uuid.uuid4().hex[:12]}",
+                                "name": ev.tool_name,
+                                "arguments": ev.arguments or {},
+                            }
+                        )
+            except ToolCallingUnsupportedError:
+                fallback_active = True
+                text_chunks.clear()
+                raw_tool_calls.clear()
+            finally:
+                if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                    try:
+                        await stream_iter.aclose()
+                    except Exception:
+                        pass
+
+            # Recover <tool_call> or <ai_commands> tags if a model leaked XML tool syntax into text
+            if not fallback_active and not raw_tool_calls and text_chunks:
+                combined_native_text = "".join(text_chunks)
+                if "<tool_call" in combined_native_text or "<ai_commands" in combined_native_text:
+                    recovered_prose, recovered_calls, _ = tool_registry.extract_fallback_commands(
+                        combined_native_text
+                    )
+                    if recovered_calls:
+                        text_chunks = [recovered_prose] if recovered_prose else []
+                        for item in recovered_calls:
+                            raw_tool_calls.append(
+                                {
+                                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                                    "name": item["name"],
+                                    "arguments": item["arguments"],
+                                }
+                            )
+
+        if fallback_active:
+            fallback_messages = [dict(m) for m in messages]
+            if allow_tools and openai_tools:
+                docs = tool_registry.to_fallback_prompt_docs(
+                    categories=tool_categories, excluded_domains=excluded_domains
+                )
+                if fallback_messages and fallback_messages[0].get("role") == "system":
+                    fallback_messages[0] = {
+                        "role": "system",
+                        "content": f"{fallback_messages[0]['content']}\n\n{docs}",
+                    }
+                else:
+                    fallback_messages.insert(0, {"role": "system", "content": docs})
+
+            raw_output = ""
+            opts = AIRequestOptions(temperature=temperature, num_ctx=12288, think=False)
+            if hasattr(provider, "chat_stream"):
+                stream_iter = provider.chat_stream(fallback_messages, options=opts)
+                try:
+                    async for tok in stream_iter:
+                        if is_disconnected is not None and await is_disconnected():
+                            return
+                        raw_output += tok
+                finally:
+                    if hasattr(stream_iter, "aclose"):
+                        try:
+                            await stream_iter.aclose()
+                        except Exception:
+                            pass
+            else:
+                flat_prompt = "\n\n".join(
+                    f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}"
+                    for m in fallback_messages
+                    if m.get("role") != "system"
+                )
+                sys_p = (
+                    fallback_messages[0]["content"]
+                    if fallback_messages and fallback_messages[0].get("role") == "system"
+                    else None
+                )
+                stream_iter = provider.generate_stream(
+                    flat_prompt, system_prompt=sys_p, options=opts
+                )
+                try:
+                    async for tok in stream_iter:
+                        if is_disconnected is not None and await is_disconnected():
+                            return
+                        raw_output += tok
+                finally:
+                    if hasattr(stream_iter, "aclose"):
+                        try:
+                            await stream_iter.aclose()
+                        except Exception:
+                            pass
+
+            prose, parsed_calls, parse_error = tool_registry.extract_fallback_commands(
+                raw_output
+            )
+            # Single automatic JSON repair retry if model emitted malformed <ai_commands>
+            if parse_error and allow_tools and hasattr(provider, "chat_stream"):
+                repair_msgs = fallback_messages + [
+                    {"role": "assistant", "content": raw_output},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your <ai_commands> JSON was invalid. "
+                            "Output ONLY a valid JSON array inside <ai_commands>[...]</ai_commands>."
+                        ),
+                    },
+                ]
+                repaired = ""
+                repair_iter = provider.chat_stream(repair_msgs, options=opts)
+                try:
+                    async for tok in repair_iter:
+                        repaired += tok
+                finally:
+                    if hasattr(repair_iter, "aclose"):
+                        try:
+                            await repair_iter.aclose()
+                        except Exception:
+                            pass
+                r_prose, r_calls, r_err = tool_registry.extract_fallback_commands(repaired)
+                if not r_err and r_calls:
+                    parsed_calls = r_calls
+                    if r_prose:
+                        prose = r_prose
+
+            if prose:
+                text_chunks.append(prose)
+                if not buffer_text:
+                    yield {"kind": "sse", "event": {"type": "token", "content": prose}}
+
+            for item in parsed_calls:
+                raw_tool_calls.append(
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:12]}",
+                        "name": item["name"],
+                        "arguments": item["arguments"],
+                    }
+                )
+
+        validated_calls: List[Dict[str, Any]] = []
+        for raw_tc in raw_tool_calls:
+            fn_name = raw_tc["name"]
+            spec = tool_registry.get(fn_name)
+            if not spec:
+                continue
+            try:
+                clean_args = tool_registry.validate_call(fn_name, raw_tc["arguments"])
+            except Exception as exc:
+                yield {
+                    "kind": "sse",
+                    "event": {
+                        "type": "agent_step",
+                        "tool_name": fn_name,
+                        "status": "error",
+                        "message": f"Invalid arguments for {fn_name}: {exc}",
+                    },
+                }
+                continue
+
+            requires_confirm = self._should_require_confirmation(
+                spec.permission_domain,
+                spec.is_read_only,
+                spec.is_destructive,
+                turbo_mode,
+                perms,
+            )
+            call_payload = {
+                "type": "tool_call",
+                "call_id": raw_tc["id"],
+                "tool_name": spec.name,
+                "arguments": clean_args,
+                "category": spec.category,
+                "permission_domain": spec.permission_domain,
+                "is_read_only": spec.is_read_only,
+                "is_destructive": spec.is_destructive,
+                "requires_confirmation": requires_confirm,
+            }
+            validated_calls.append({**call_payload, "id": raw_tc["id"]})
+            yield {"kind": "sse", "event": call_payload}
+
+        # Append assistant turn to history for potential continuation
+        assistant_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(text_chunks),
+        }
+        if validated_calls and not fallback_active:
+            assistant_msg["tool_calls"] = [
+                {
+                    "id": vc["id"],
+                    "type": "function",
+                    "function": {
+                        "name": vc["tool_name"],
+                        "arguments": vc["arguments"],
+                    },
+                }
+                for vc in validated_calls
+            ]
+
+        yield {
+            "kind": "turn_summary",
+            "assistant_msg": assistant_msg,
+            "validated_calls": validated_calls,
+            "use_fallback_mode": fallback_active,
+            "text": "".join(text_chunks),
+        }
+
+    async def _stream_agent_interaction(
+        self,
+        *,
+        session: Optional[AsyncSession],
+        req: InteractRequest,
+        plan: CapabilityPlan,
+        provider: Any,
+        assembled: Optional[AssembledContext],
+        effective_context: str,
+        active_doc_path: Optional[str],
+        selected_text: str,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> AsyncGenerator[str, None]:
+        if assembled is not None:
+            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'context_window': assembled.context_window, 'coverage_percent': assembled.coverage_percent, 'truncated': assembled.truncated, 'file_coverage': assembled.file_coverage})}\n\n"
+
+        turbo_mode, excluded_domains, max_steps = self._compute_permission_flags(
+            req.permissions
+        )
+        perms = req.permissions or {}
+        has_attachments = bool(assembled and assembled.attached_files_block)
+        sys_context = (
+            assembled.system_context
+            if (has_attachments and assembled and assembled.system_context)
+            else effective_context
+        )
+        sys_prompt = self._build_agent_system_prompt(
+            req=req,
+            effective_context=sys_context,
+            active_doc_path=active_doc_path,
+            selected_text=selected_text,
+        )
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        non_sys_history: List[Dict[str, Any]] = []
+        if req.messages:
+            for m in req.messages[-8:]:
+                if m.role != "system":
+                    non_sys_history.append({"role": m.role, "content": m.content})
+        if (
+            not non_sys_history
+            or non_sys_history[-1]["role"] != "user"
+            or non_sys_history[-1]["content"].strip() != req.prompt.strip()
+        ):
+            non_sys_history.append({"role": "user", "content": req.prompt})
+
+        if has_attachments and assembled:
+            non_sys_history = sanitize_chat_history_for_attachments(
+                non_sys_history, True
+            )
+            for idx in range(len(non_sys_history) - 1, -1, -1):
+                if non_sys_history[idx]["role"] == "user":
+                    non_sys_history[idx] = {
+                        "role": "user",
+                        "content": format_user_message_with_attachments(
+                            non_sys_history[idx]["content"],
+                            assembled.attached_files_block,
+                            assembled.attached_filenames,
+                        ),
+                    }
+                    break
+
+        messages.extend(non_sys_history)
+
+        has_active_doc = bool(
+            req.editor_scope
+            and (req.editor_scope.document_path or req.editor_scope.document_blocks)
+        )
+        enforce_write_tool = (
+            has_active_doc
+            and "inFileEdits" not in excluded_domains
+            and "editor_write" in plan.tool_categories
+            and _looks_like_in_file_write_request(req.prompt)
+        )
+
+        turn_summary: Optional[Dict[str, Any]] = None
+        try:
+            async for item in self._run_agent_llm_turn(
+                provider=provider,
+                messages=messages,
+                tool_categories=plan.tool_categories,
+                excluded_domains=excluded_domains,
+                use_fallback_mode=False,
+                turbo_mode=turbo_mode,
+                perms=perms,
+                temperature=plan.temperature,
+                allow_tools=True,
+                buffer_text=enforce_write_tool,
+                is_disconnected=is_disconnected,
+            ):
+                if item["kind"] == "sse":
+                    yield f"data: {json.dumps(item['event'])}\n\n"
+                elif item["kind"] == "turn_summary":
+                    turn_summary = item
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+
+        if is_disconnected is not None and await is_disconnected():
+            return
+        if not turn_summary:
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
+        # 1-shot corrective retry if the user asked to write into the file but the LLM replied only in chat text
+        if (
+            enforce_write_tool
+            and not turn_summary["validated_calls"]
+            and (turn_summary.get("text") or "").strip()
+        ):
+            retry_messages = messages + [
+                turn_summary["assistant_msg"],
+                {
+                    "role": "user",
+                    "content": (
+                        "You replied in chat text instead of modifying the open file. "
+                        "Do NOT reply with prose alone—call insert_blocks, replace_block, or replace_document NOW "
+                        "to write that content directly into the active document."
+                    ),
+                },
+            ]
+            retry_summary: Optional[Dict[str, Any]] = None
+            try:
+                async for item in self._run_agent_llm_turn(
+                    provider=provider,
+                    messages=retry_messages,
+                    tool_categories=["editor_write", "editor_read"],
+                    excluded_domains=excluded_domains,
+                    use_fallback_mode=turn_summary["use_fallback_mode"],
+                    turbo_mode=turbo_mode,
+                    perms=perms,
+                    temperature=0.2,
+                    allow_tools=True,
+                    buffer_text=True,
+                    is_disconnected=is_disconnected,
+                ):
+                    if item["kind"] == "sse":
+                        yield f"data: {json.dumps(item['event'])}\n\n"
+                    elif item["kind"] == "turn_summary":
+                        retry_summary = item
+            except (asyncio.CancelledError, GeneratorExit):
+                return
+            except Exception:
+                retry_summary = None
+
+            if retry_summary and retry_summary["validated_calls"]:
+                turn_summary = retry_summary
+                messages = retry_messages
+                summary_msg = (retry_summary.get("text") or "").strip() or (
+                    "Applied edits directly to the document."
+                )
+                yield f"data: {json.dumps({'type': 'token', 'content': summary_msg})}\n\n"
+                turn_summary["text"] = summary_msg
+            elif turn_summary.get("text"):
+                yield f"data: {json.dumps({'type': 'token', 'content': turn_summary['text']})}\n\n"
+        elif enforce_write_tool:
+            buffered_text = (turn_summary.get("text") or "").strip()
+            if buffered_text:
+                yield f"data: {json.dumps({'type': 'token', 'content': buffered_text})}\n\n"
+            elif turn_summary["validated_calls"]:
+                summary_msg = "Applied edits directly to the document."
+                yield f"data: {json.dumps({'type': 'token', 'content': summary_msg})}\n\n"
+                turn_summary["text"] = summary_msg
+
+        messages.append(turn_summary["assistant_msg"])
+        validated_calls = turn_summary["validated_calls"]
+        has_read_calls = any(c["is_read_only"] for c in validated_calls)
+
+        if has_read_calls and max_steps > 1:
+            pending_ids = [c["id"] for c in validated_calls]
+            run_sess = agent_session_service.create_session(
+                messages=messages,
+                tool_categories=plan.tool_categories,
+                excluded_domains=excluded_domains,
+                project_id=req.project_id,
+                conversation_id=req.conversation_id
+                or (assembled.conversation_id if assembled else None),
+                active_doc_path=active_doc_path,
+                original_prompt=req.prompt,
+                max_steps=max_steps,
+                use_fallback_mode=turn_summary["use_fallback_mode"],
+                permissions=perms,
+                pending_call_ids=pending_ids,
+            )
+            yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
+            return
+
+        # Single-turn agent completion — persist to episodic memory
+        full_output = turn_summary["text"] or (
+            f"Executed {len(validated_calls)} workspace/editor command(s)."
+            if validated_calls
+            else ""
+        )
+        resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
+            session=session,
+            project_id=req.project_id,
+            conversation_id=req.conversation_id
+            or (assembled.conversation_id if assembled else None),
+            user_prompt=req.prompt,
+            assistant_text=full_output,
+            active_doc_path=active_doc_path,
+            assembled=assembled,
+        )
+        done_event: Dict[str, Any] = {"type": "done"}
+        if resolved_conv_id:
+            done_event["conversation_id"] = resolved_conv_id
+        if saved_msg_id:
+            done_event["message_id"] = saved_msg_id
+        yield f"data: {json.dumps(done_event)}\n\n"
+
+    async def continue_agent_interaction(
+        self,
+        *,
+        session: Optional[AsyncSession],
+        req: InteractContinueRequest,
+        ai_service: AIService,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> AsyncGenerator[str, None]:
+        run_sess = agent_session_service.get_session(req.run_id)
+        if not run_sess:
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Agent session expired or not found.'})}\n\n"
+            return
+
+        try:
+            provider = await ai_service.get_active_provider()
+        except ValueError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'start', 'task_type': 'agent', 'run_id': run_sess.run_id})}\n\n"
+
+        # Append tool observations into conversation history
+        if run_sess.use_fallback_mode:
+            obs_lines = []
+            for tr in req.tool_results:
+                payload_str = (
+                    json.dumps(tr.result)
+                    if tr.ok
+                    else json.dumps({"error": tr.error or "Failed"})
+                )
+                obs_lines.append(f"[{tr.tool_name} result]: {payload_str[:6000]}")
+            run_sess.messages.append(
+                {
+                    "role": "user",
+                    "content": "TOOL OBSERVATIONS:\n" + "\n".join(obs_lines),
+                }
+            )
+        else:
+            for tr in req.tool_results:
+                content_str = (
+                    json.dumps(tr.result)
+                    if tr.ok
+                    else json.dumps({"error": tr.error or "Tool execution failed"})
+                )
+                run_sess.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tr.call_id,
+                        "name": tr.tool_name,
+                        "content": content_str[:8000],
+                    }
+                )
+
+        run_sess.step_count += 1
+        allow_more_tools = run_sess.step_count <= run_sess.max_steps
+        turbo_mode = bool(run_sess.permissions.get("turboMode", False))
+
+        if not allow_more_tools:
+            run_sess.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Maximum autonomous steps reached. Summarize what you observed and "
+                        "completed so far without calling any more tools."
+                    ),
+                }
+            )
+
+        turn_summary: Optional[Dict[str, Any]] = None
+        try:
+            async for item in self._run_agent_llm_turn(
+                provider=provider,
+                messages=run_sess.messages,
+                tool_categories=run_sess.tool_categories,
+                excluded_domains=run_sess.excluded_domains,
+                use_fallback_mode=run_sess.use_fallback_mode,
+                turbo_mode=turbo_mode,
+                perms=run_sess.permissions,
+                temperature=0.25,
+                allow_tools=allow_more_tools,
+                is_disconnected=is_disconnected,
+            ):
+                if item["kind"] == "sse":
+                    yield f"data: {json.dumps(item['event'])}\n\n"
+                elif item["kind"] == "turn_summary":
+                    turn_summary = item
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+        except Exception as exc:
+            agent_session_service.delete_session(run_sess.run_id)
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+
+        if not turn_summary:
+            agent_session_service.delete_session(run_sess.run_id)
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
+        run_sess.messages.append(turn_summary["assistant_msg"])
+        run_sess.use_fallback_mode = turn_summary["use_fallback_mode"]
+        validated_calls = turn_summary["validated_calls"]
+        has_read_calls = any(c["is_read_only"] for c in validated_calls)
+
+        if has_read_calls and run_sess.step_count < run_sess.max_steps:
+            pending_ids = [c["id"] for c in validated_calls]
+            run_sess.pending_call_ids = pending_ids
+            agent_session_service.save_session(run_sess)
+            yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
+            return
+
+        agent_session_service.delete_session(run_sess.run_id)
+        full_output = turn_summary["text"] or (
+            f"Completed {len(validated_calls)} workspace/editor command(s)."
+            if validated_calls
+            else ""
+        )
+        resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
+            session=session,
+            project_id=run_sess.project_id,
+            conversation_id=run_sess.conversation_id,
+            user_prompt=run_sess.original_prompt,
+            assistant_text=full_output,
+            active_doc_path=run_sess.active_doc_path,
+            assembled=None,
+        )
+        done_event: Dict[str, Any] = {"type": "done"}
+        if resolved_conv_id:
+            done_event["conversation_id"] = resolved_conv_id
+        if saved_msg_id:
+            done_event["message_id"] = saved_msg_id
+        yield f"data: {json.dumps(done_event)}\n\n"
+
+    async def _persist_agent_turn(
+        self,
+        *,
+        session: Optional[AsyncSession],
+        project_id: Optional[str],
+        conversation_id: Optional[str],
+        user_prompt: str,
+        assistant_text: str,
+        active_doc_path: Optional[str],
+        assembled: Optional[AssembledContext],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        resolved_conv_id = conversation_id
+        saved_msg_id: Optional[str] = None
+        if session is not None and (
+            (project_id and project_id.strip())
+            or (resolved_conv_id and resolved_conv_id.strip())
+        ):
+            try:
+                conv = await conversation_service.get_or_create_conversation(
+                    session=session,
+                    conversation_id=resolved_conv_id,
+                    project_id=project_id,
+                )
+                resolved_conv_id = conv.id
+                receipt_dict = (
+                    {
+                        "retrieval_mode": assembled.retrieval_mode,
+                        "total_tokens": assembled.total_tokens,
+                        "sources": [s.to_dict() for s in assembled.sources],
+                    }
+                    if assembled
+                    else {}
+                )
+                await conversation_service.append_message(
+                    session=session,
+                    conversation_id=conv.id,
+                    project_id=project_id,
+                    role="user",
+                    content=user_prompt,
+                    task_type="agent",
+                    active_document_path=active_doc_path,
+                )
+                asst_msg = await conversation_service.append_message(
+                    session=session,
+                    conversation_id=conv.id,
+                    project_id=project_id,
+                    role="assistant",
+                    content=assistant_text,
+                    task_type="agent",
+                    active_document_path=active_doc_path,
+                    context_receipt=receipt_dict,
+                )
+                saved_msg_id = asst_msg.id
+                await session.commit()
+            except Exception:
+                pass
+        return resolved_conv_id, saved_msg_id
 
 
 orchestrator_service = OrchestratorService()

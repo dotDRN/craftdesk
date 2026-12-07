@@ -136,6 +136,7 @@ export interface UIState {
   activeDestination: AppDestination;
   isLeftSidebarOpen: boolean;
   isRightPanelOpen: boolean;
+  isContextPopoverOpen: boolean;
   zoomLevel: number;
   layoutMode: LayoutMode;
   pageSize: PageSizeName;
@@ -153,6 +154,8 @@ export interface UIState {
   setLeftSidebarOpen: (isOpen: boolean) => void;
   toggleRightPanel: () => void;
   setRightPanelOpen: (isOpen: boolean) => void;
+  toggleContextPopover: () => void;
+  setContextPopoverOpen: (isOpen: boolean) => void;
   setZoomLevel: (zoom: number) => void;
   setLayoutMode: (mode: LayoutMode) => void;
   setPageSize: (size: PageSizeName) => void;
@@ -173,6 +176,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   activeDestination: 'workspace',
   isLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
   isRightPanelOpen: initialLayout.isRightPanelOpen,
+  isContextPopoverOpen: false,
   zoomLevel: initialZoom,
   layoutMode: initialLayoutMode,
   pageSize: initialPageSize,
@@ -223,6 +227,14 @@ export const useUIStore = create<UIState>((set, get) => ({
     });
   },
 
+  toggleContextPopover: () => {
+    set((state) => ({ isContextPopoverOpen: !state.isContextPopoverOpen }));
+  },
+
+  setContextPopoverOpen: (isOpen) => {
+    set({ isContextPopoverOpen: isOpen });
+  },
+
   setZoomLevel: (zoomLevel) => {
     set({ zoomLevel });
     saveStoredZoom(zoomLevel);
@@ -252,6 +264,7 @@ export const useUIStore = create<UIState>((set, get) => ({
         _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
         isRightPanelOpen: false,
+        isContextPopoverOpen: false,
       });
     } else {
       // Exiting focus mode: restore previous panel states
@@ -271,6 +284,7 @@ export const useUIStore = create<UIState>((set, get) => ({
         _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
         isRightPanelOpen: false,
+        isContextPopoverOpen: false,
       });
     } else if (!isFocus && get().isFocusMode) {
       set({
@@ -294,6 +308,7 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({
       activeDestination: 'workspace',
       ...defaults,
+      isContextPopoverOpen: false,
       zoomLevel: 100,
       layoutMode: 'paginated',
       pageSize: 'A4',

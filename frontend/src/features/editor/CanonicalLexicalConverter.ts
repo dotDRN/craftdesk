@@ -62,6 +62,9 @@ const buildLexicalNode = (node: ElementNode | TextNode): any => {
     }
 
     if (elementNode) {
+        if (node.align && typeof elementNode.setFormat === 'function') {
+            elementNode.setFormat(node.align);
+        }
         for (const child of node.children) {
             const childLexical = buildLexicalNode(child);
             if (childLexical) {
@@ -116,6 +119,11 @@ const buildCanonicalNode = (node: any): ElementNode | TextNode | null => {
             type = 'listitem';
         } else if ($isCodeNode(node)) {
             type = 'codeblock';
+        }
+
+        const formatType = typeof node.getFormatType === 'function' ? node.getFormatType() : '';
+        if (formatType === 'center' || formatType === 'right' || formatType === 'justify') {
+            extraProps.align = formatType;
         }
         
         const children = node.getChildren().map(buildCanonicalNode).filter(Boolean) as any[];

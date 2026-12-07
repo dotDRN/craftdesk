@@ -15,6 +15,7 @@ import { useUIStore, type AppDestination } from '../stores/useUIStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useProviderStore } from '../store/useProviderStore';
 import { useThemeStore, THEMES, type ThemeMode } from '../stores/useThemeStore';
+import { ContextDropdown } from './context/ContextDropdown';
 
 export interface HeaderProps {
   currentView?: AppDestination | 'editor';
@@ -29,7 +30,7 @@ const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
 };
 
 export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => {
-  const { activeDestination, setActiveDestination } = useUIStore();
+  const { activeDestination, setActiveDestination, setContextPopoverOpen } = useUIStore();
   const { rootFolder, openTabs, activeTabPath } = useWorkspaceStore();
   const { providers } = useProviderStore();
   const { theme, setTheme } = useThemeStore();
@@ -137,7 +138,7 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
         </button>
       </nav>
 
-      {/* Right: Active AI Model Pill, Theme Selector & Settings Trigger */}
+      {/* Right: Active AI Model Pill, Context Dropdown, Theme Selector & Settings Trigger */}
       <div className="flex items-center justify-end gap-2 flex-1">
         {activeProvider && (
           <div
@@ -153,13 +154,19 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
           </div>
         )}
 
+        {/* Global Context & Story Canon Dropdown */}
+        <ContextDropdown onOpen={() => setIsThemeMenuOpen(false)} />
+
         {/* Theme Selector Dropdown */}
         <div ref={themeMenuRef} className="relative z-40">
           <button
             type="button"
             data-testid="header-theme-selector"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setIsThemeMenuOpen((prev) => !prev)}
+            onClick={() => {
+              setContextPopoverOpen(false);
+              setIsThemeMenuOpen((prev) => !prev);
+            }}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] border border-transparent transition-colors cursor-pointer"
             title={`Current theme: ${THEMES[theme]?.name || 'Theme'}`}
             aria-label="Select color theme"

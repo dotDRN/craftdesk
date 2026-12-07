@@ -19,7 +19,10 @@ import {
 import { FileConflictError } from '../core/filesystem/FileConflictError';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
 import { useContextStore } from '../stores/useContextStore';
+import { useAIAgentStore } from '../stores/useAIAgentStore';
 import { BottomAIBar } from './editor/BottomAIBar';
+import { AIEditFloatingBar } from './editor/AIEditFloatingBar';
+import { AIConfirmationModal } from './editor/AIConfirmationModal';
 import { extractCanonicalPlainText } from '../features/formats/CanonicalDocument';
 
 export const EditorWorkspace = () => {
@@ -83,6 +86,10 @@ export const EditorWorkspace = () => {
                 </div>
             )}
 
+            {/* Floating AI Edit Review Bar & Confirmation Dialog */}
+            <AIEditFloatingBar />
+            <AIConfirmationModal />
+
             {/* Universal AI Interaction Bar (Google Docs / Gemini style) */}
             <BottomAIBar />
         </div>
@@ -123,6 +130,7 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
         debounce(async (path: string) => {
             const storeState = useWorkspaceStore.getState();
             if (storeState.pendingConflict) return;
+            if (useAIAgentStore.getState().isBusyFileOp) return;
 
             const currentTab = storeState.openTabs.find(t => t.path === path);
             if (!currentTab || !currentTab.isDirty) return;

@@ -19,6 +19,7 @@ import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
 import { canonicalToLexical } from '../features/editor/CanonicalLexicalConverter';
 import { SelectionMenuPlugin } from './editor/plugins/SelectionMenuPlugin';
 import { ProposalPlugin } from './editor/plugins/ProposalPlugin';
+import { AIEditorCommandPlugin } from './editor/plugins/AIEditorCommandPlugin';
 import { CursorPositionPlugin } from './editor/plugins/CursorPositionPlugin';
 import { PaginationPlugin } from './editor/plugins/PaginationPlugin';
 import { GoogleDocsToolbar } from './editor/GoogleDocsToolbar';
@@ -170,6 +171,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
               <CursorPositionPlugin />
               <SelectionMenuPlugin />
               <ProposalPlugin />
+              <AIEditorCommandPlugin />
               <PaginationPlugin />
             </div>
           ) : (
@@ -292,6 +294,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                 <CursorPositionPlugin />
                 <SelectionMenuPlugin />
                 <ProposalPlugin />
+                <AIEditorCommandPlugin />
                 <PaginationPlugin />
               </div>
             </div>
