@@ -23,6 +23,14 @@ from services.context_assembler import (
 from services.conversation_service import conversation_service
 from services.intent_evaluator import intent_evaluator
 from services.project_service import project_service
+from services.prompt_budgeter import (
+    PromptBudgeter,
+    active_stream_tracker,
+    estimate_json_tokens,
+    estimate_messages_tokens,
+    token_calibrator,
+)
+from services.server_tool_executor import server_tool_executor
 from services.structured_context import (
     IntentPacket,
     StructuredContextPacket,
@@ -200,12 +208,22 @@ class OrchestratorService:
                 yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
                 return
 
-        # 2. Resolve active AI provider
+        # 2. Resolve active AI provider & real context window
         try:
             provider = await ai_service.get_active_provider()
         except ValueError as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
             return
+
+        resolved_context_window = 12288
+        if hasattr(ai_service, "get_active_provider_config") and hasattr(
+            ai_service, "resolve_context_window"
+        ):
+            try:
+                p_cfg = await ai_service.get_active_provider_config()
+                resolved_context_window = ai_service.resolve_context_window(p_cfg, provider)
+            except Exception:
+                resolved_context_window = 12288
 
         # Emit start & intent immediately so client stream opens before RAG / web search
         yield f"data: {json.dumps({'type': 'start', 'task_type': plan.capability_id, 'tools_used': plan.tools_used})}\n\n"
@@ -229,11 +247,12 @@ class OrchestratorService:
         if is_disconnected is not None and await is_disconnected():
             return
 
-        # 4. Extract Editor Scope & Assemble 5-Tier Universal Context
+        # 4. Extract Editor Scope & Assemble Prefix-Stable Context
         scope = req.editor_scope
         selected_text = (scope.selected_text or "").strip() if scope else ""
         active_doc_path = scope.document_path if scope else None
         active_excerpt = scope.active_document_excerpt if scope else None
+        has_doc_blocks = bool(scope and scope.document_blocks)
         active_range = (
             (scope.selection_start, scope.selection_end)
             if scope
@@ -244,7 +263,8 @@ class OrchestratorService:
         )
 
         explicit_parts: List[str] = []
-        if scope and (scope.surrounding_before or scope.surrounding_after):
+        # Skip duplicate surrounding_before/after when structured document_blocks already capture the document
+        if not has_doc_blocks and scope and (scope.surrounding_before or scope.surrounding_after):
             surrounding_block = (
                 f"[Surrounding Editor Text ({active_doc_path or 'Active Document'})]:\n"
                 f"{scope.surrounding_before or ''}\n"
@@ -256,18 +276,53 @@ class OrchestratorService:
             explicit_parts.append(req.explicit_context.strip())
 
         combined_explicit = "\n\n".join(explicit_parts) if explicit_parts else None
+        temp_context = (
+            req.temporary_context.strip()
+            if getattr(req, "temporary_context", None) and req.temporary_context.strip()
+            else None
+        )
 
         rag_query = f"{req.prompt} {selected_text[:300]}".strip()
         embed_fn = getattr(provider, "embed", None)
 
+        # Compute deterministic token budget from real provider context window
+        if plan.is_agentic:
+            _, excluded_domains_pre, _ = self._compute_permission_flags(req.permissions)
+            est_tools = tool_registry.to_openai_tools(
+                categories=plan.tool_categories,
+                excluded_domains=excluded_domains_pre,
+            )
+            agent_alloc = PromptBudgeter.allocate_agent_budgets(
+                context_window=resolved_context_window,
+                tool_schema_tokens=estimate_json_tokens(est_tools),
+            )
+            max_rag_budget = max(
+                1800,
+                agent_alloc.max_input_tokens - agent_alloc.active_doc_blocks_budget - 600,
+            )
+        else:
+            chat_alloc = PromptBudgeter.allocate_chat_budgets(
+                context_window=resolved_context_window,
+                has_attachments=bool(combined_explicit or temp_context),
+            )
+            max_rag_budget = max(2400, chat_alloc.static_prefix_budget + chat_alloc.rag_and_attachments_budget)
+
         assembled: Optional[AssembledContext] = None
         effective_context = combined_explicit or ""
+
+        # For agentic Interaction Bar runs, keep chat memory isolated unless explicitly requested
+        include_recent_chat_flag = (
+            bool(getattr(req, "include_recent_chat", False))
+            if plan.is_agentic
+            else plan.needs_recent_chat
+        )
 
         if (
             (req.project_id and req.project_id.strip())
             or web_results
             or combined_explicit
-            or active_excerpt
+            or temp_context
+            or (active_excerpt and not has_doc_blocks)
         ):
             existing_msgs = [
                 m.content for m in (req.messages or []) if m.role != "system" and m.content
@@ -278,13 +333,17 @@ class OrchestratorService:
                 project_id=req.project_id,
                 conversation_id=req.conversation_id,
                 explicit_context=combined_explicit,
+                temporary_context=temp_context,
                 active_doc_path=active_doc_path,
                 active_range=active_range,
                 active_document_excerpt=active_excerpt,
-                include_recent_chat=plan.needs_recent_chat,
+                include_recent_chat=include_recent_chat_flag,
+                skip_active_doc_excerpt=has_doc_blocks,
                 web_results=web_results,
+                max_token_budget=max_rag_budget,
                 embed_fn=embed_fn,
                 existing_message_contents=existing_msgs,
+                context_window=resolved_context_window,
             )
             effective_context = assembled.formatted_context
 
@@ -302,6 +361,7 @@ class OrchestratorService:
                 effective_context=effective_context,
                 active_doc_path=active_doc_path,
                 selected_text=selected_text,
+                context_window=resolved_context_window,
                 is_disconnected=is_disconnected,
             ):
                 yield sse_chunk
@@ -439,30 +499,45 @@ class OrchestratorService:
         accumulated_tokens: List[str] = []
         options = AIRequestOptions(
             temperature=plan.temperature,
-            num_ctx=12288,
+            num_ctx=resolved_context_window,
             think=False,
         )
 
         stream_iter = None
+        provider_key = token_calibrator.provider_key(provider)
+        est_prompt_tokens = (
+            estimate_messages_tokens(chat_messages, provider_key=provider_key)
+            if chat_messages is not None
+            else estimate_messages_tokens(
+                [{"role": "system", "content": system_prompt or ""}, {"role": "user", "content": prompt_str}],
+                provider_key=provider_key,
+            )
+        )
         try:
-            if (
-                chat_messages is not None
-                and plan.capability_id != "edit"
-                and hasattr(provider, "chat_stream")
-            ):
-                stream_iter = provider.chat_stream(chat_messages, options=options)
-            else:
-                stream_iter = provider.generate_stream(
-                    prompt_str,
-                    system_prompt=system_prompt,
-                    options=options,
-                )
+            async with active_stream_tracker.track():
+                if (
+                    chat_messages is not None
+                    and plan.capability_id != "edit"
+                    and hasattr(provider, "chat_stream")
+                ):
+                    stream_iter = provider.chat_stream(chat_messages, options=options)
+                else:
+                    stream_iter = provider.generate_stream(
+                        prompt_str,
+                        system_prompt=system_prompt,
+                        options=options,
+                    )
 
-            async for token in stream_iter:
-                if is_disconnected is not None and await is_disconnected():
-                    return
-                accumulated_tokens.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                async for token in stream_iter:
+                    if is_disconnected is not None and await is_disconnected():
+                        return
+                    accumulated_tokens.append(token)
+                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                usage_info = getattr(provider, "last_usage", None)
+                if isinstance(usage_info, dict) and usage_info.get("prompt_tokens"):
+                    token_calibrator.record_actual(
+                        provider_key, est_prompt_tokens, int(usage_info["prompt_tokens"])
+                    )
         except (asyncio.CancelledError, GeneratorExit):
             return
         except Exception as exc:
@@ -668,6 +743,7 @@ class OrchestratorService:
         tool_names: Optional[List[str]] = None,
         attached_filenames: Optional[List[str]] = None,
         user_prompt: str = "",
+        context_window: int = 12288,
         is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Executes a single LLM turn (native tool-calling or JSON fallback) and yields internal/SSE items."""
@@ -686,34 +762,42 @@ class OrchestratorService:
         fallback_active = use_fallback_mode or not hasattr(
             provider, "chat_with_tools_stream"
         ) or not openai_tools
+        provider_key = token_calibrator.provider_key(provider)
+        est_prompt_tokens = estimate_messages_tokens(messages, provider_key=provider_key) + estimate_json_tokens(
+            openai_tools, provider_key=provider_key
+        )
+        reported_prompt_tokens: Optional[int] = None
 
         if not fallback_active:
             stream_iter = None
             try:
                 opts = AIRequestOptions(
                     temperature=temperature,
-                    num_ctx=12288,
+                    num_ctx=context_window,
                     think=False,
                     tools=openai_tools,
                 )
-                stream_iter = provider.chat_with_tools_stream(
-                    messages, openai_tools, options=opts
-                )
-                async for ev in stream_iter:
-                    if is_disconnected is not None and await is_disconnected():
-                        return
-                    if ev.type == "text" and ev.text:
-                        text_chunks.append(ev.text)
-                        if not buffer_text:
-                            yield {"kind": "sse", "event": {"type": "token", "content": ev.text}}
-                    elif ev.type == "tool_call" and ev.tool_name:
-                        raw_tool_calls.append(
-                            {
-                                "id": ev.tool_call_id or f"call_{uuid.uuid4().hex[:12]}",
-                                "name": ev.tool_name,
-                                "arguments": ev.arguments or {},
-                            }
-                        )
+                async with active_stream_tracker.track():
+                    stream_iter = provider.chat_with_tools_stream(
+                        messages, openai_tools, options=opts
+                    )
+                    async for ev in stream_iter:
+                        if is_disconnected is not None and await is_disconnected():
+                            return
+                        if ev.type == "text" and ev.text:
+                            text_chunks.append(ev.text)
+                            if not buffer_text:
+                                yield {"kind": "sse", "event": {"type": "token", "content": ev.text}}
+                        elif ev.type == "tool_call" and ev.tool_name:
+                            raw_tool_calls.append(
+                                {
+                                    "id": ev.tool_call_id or f"call_{uuid.uuid4().hex[:12]}",
+                                    "name": ev.tool_name,
+                                    "arguments": ev.arguments or {},
+                                }
+                            )
+                        elif ev.type == "usage" and ev.prompt_tokens:
+                            reported_prompt_tokens = int(ev.prompt_tokens)
             except ToolCallingUnsupportedError:
                 fallback_active = True
                 text_chunks.clear()
@@ -724,6 +808,13 @@ class OrchestratorService:
                         await stream_iter.aclose()
                     except Exception:
                         pass
+
+            if reported_prompt_tokens is None:
+                u = getattr(provider, "last_usage", None)
+                if isinstance(u, dict) and u.get("prompt_tokens"):
+                    reported_prompt_tokens = int(u["prompt_tokens"])
+            if reported_prompt_tokens:
+                token_calibrator.record_actual(provider_key, est_prompt_tokens, reported_prompt_tokens)
 
             # Recover <tool_call> or <ai_commands> tags if a model leaked XML tool syntax into text
             if not fallback_active and not raw_tool_calls and text_chunks:
@@ -760,45 +851,46 @@ class OrchestratorService:
                     fallback_messages.insert(0, {"role": "system", "content": docs})
 
             raw_output = ""
-            opts = AIRequestOptions(temperature=temperature, num_ctx=12288, think=False)
-            if hasattr(provider, "chat_stream"):
-                stream_iter = provider.chat_stream(fallback_messages, options=opts)
-                try:
-                    async for tok in stream_iter:
-                        if is_disconnected is not None and await is_disconnected():
-                            return
-                        raw_output += tok
-                finally:
-                    if hasattr(stream_iter, "aclose"):
-                        try:
-                            await stream_iter.aclose()
-                        except Exception:
-                            pass
-            else:
-                flat_prompt = "\n\n".join(
-                    f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}"
-                    for m in fallback_messages
-                    if m.get("role") != "system"
-                )
-                sys_p = (
-                    fallback_messages[0]["content"]
-                    if fallback_messages and fallback_messages[0].get("role") == "system"
-                    else None
-                )
-                stream_iter = provider.generate_stream(
-                    flat_prompt, system_prompt=sys_p, options=opts
-                )
-                try:
-                    async for tok in stream_iter:
-                        if is_disconnected is not None and await is_disconnected():
-                            return
-                        raw_output += tok
-                finally:
-                    if hasattr(stream_iter, "aclose"):
-                        try:
-                            await stream_iter.aclose()
-                        except Exception:
-                            pass
+            opts = AIRequestOptions(temperature=temperature, num_ctx=context_window, think=False)
+            async with active_stream_tracker.track():
+                if hasattr(provider, "chat_stream"):
+                    stream_iter = provider.chat_stream(fallback_messages, options=opts)
+                    try:
+                        async for tok in stream_iter:
+                            if is_disconnected is not None and await is_disconnected():
+                                return
+                            raw_output += tok
+                    finally:
+                        if hasattr(stream_iter, "aclose"):
+                            try:
+                                await stream_iter.aclose()
+                            except Exception:
+                                pass
+                else:
+                    flat_prompt = "\n\n".join(
+                        f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}"
+                        for m in fallback_messages
+                        if m.get("role") != "system"
+                    )
+                    sys_p = (
+                        fallback_messages[0]["content"]
+                        if fallback_messages and fallback_messages[0].get("role") == "system"
+                        else None
+                    )
+                    stream_iter = provider.generate_stream(
+                        flat_prompt, system_prompt=sys_p, options=opts
+                    )
+                    try:
+                        async for tok in stream_iter:
+                            if is_disconnected is not None and await is_disconnected():
+                                return
+                            raw_output += tok
+                    finally:
+                        if hasattr(stream_iter, "aclose"):
+                            try:
+                                await stream_iter.aclose()
+                            except Exception:
+                                pass
 
             prose, parsed_calls, parse_error = tool_registry.extract_fallback_commands(
                 raw_output
@@ -872,12 +964,17 @@ class OrchestratorService:
                 }
                 continue
 
-            requires_confirm = self._should_require_confirmation(
-                spec.permission_domain,
-                spec.is_read_only,
-                spec.is_destructive,
-                turbo_mode,
-                perms,
+            is_srv = server_tool_executor.is_server_tool(spec.name)
+            requires_confirm = (
+                False
+                if is_srv
+                else self._should_require_confirmation(
+                    spec.permission_domain,
+                    spec.is_read_only,
+                    spec.is_destructive,
+                    turbo_mode,
+                    perms,
+                )
             )
             call_payload = {
                 "type": "tool_call",
@@ -890,8 +987,9 @@ class OrchestratorService:
                 "is_destructive": spec.is_destructive,
                 "requires_confirmation": requires_confirm,
             }
-            validated_calls.append({**call_payload, "id": raw_tc["id"]})
-            yield {"kind": "sse", "event": call_payload}
+            validated_calls.append({**call_payload, "id": raw_tc["id"], "is_server_tool": is_srv})
+            if not is_srv:
+                yield {"kind": "sse", "event": call_payload}
 
         # Append assistant turn to history for potential continuation
         assistant_msg: Dict[str, Any] = {
@@ -930,11 +1028,9 @@ class OrchestratorService:
         effective_context: str,
         active_doc_path: Optional[str],
         selected_text: str,
+        context_window: int = 12288,
         is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[str, None]:
-        if assembled is not None:
-            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'context_window': assembled.context_window, 'coverage_percent': assembled.coverage_percent, 'truncated': assembled.truncated, 'file_coverage': assembled.file_coverage})}\n\n"
-
         turbo_mode, excluded_domains, max_steps = self._compute_permission_flags(
             req.permissions
         )
@@ -981,7 +1077,7 @@ class OrchestratorService:
         messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         non_sys_history: List[Dict[str, Any]] = []
         if req.messages:
-            for m in req.messages[-8:]:
+            for m in req.messages[-6:]:
                 if m.role != "system":
                     non_sys_history.append({"role": m.role, "content": m.content})
         if (
@@ -1016,7 +1112,7 @@ class OrchestratorService:
             and (req.editor_scope.document_path or req.editor_scope.document_blocks)
         )
 
-        # Scope tools cleanly according to evaluated intent & permissions
+        # Scope tools stably according to evaluated intent category & permissions (no per-turn tool_names jitter)
         if intent_packet.action_kind == "read_only_qa":
             effective_tool_categories = ["editor_read", "file_read"]
             effective_tool_names: Optional[List[str]] = None
@@ -1049,11 +1145,8 @@ class OrchestratorService:
                 if intent_packet.tool_categories
                 else list(plan.tool_categories)
             )
-            effective_tool_names = (
-                list(intent_packet.preferred_tools)
-                if (intent_packet.preferred_tools and intent_packet.confidence >= 0.78)
-                else None
-            )
+            # Keep tool schemas prefix-stable across consecutive edits (preferred_tools stay in TASK INTENT BRIEF)
+            effective_tool_names = None
             enforce_write_tool = (
                 has_active_doc
                 and "inFileEdits" not in excluded_domains
@@ -1062,39 +1155,111 @@ class OrchestratorService:
                 in ("edit_existing", "insert_new", "replace_all", "format_only")
             )
 
-        turn_summary: Optional[Dict[str, Any]] = None
-        try:
-            async for item in self._run_agent_llm_turn(
-                provider=provider,
-                messages=messages,
-                tool_categories=effective_tool_categories,
-                excluded_domains=excluded_domains,
-                use_fallback_mode=False,
-                turbo_mode=turbo_mode,
-                perms=perms,
-                temperature=plan.temperature,
-                allow_tools=True,
-                buffer_text=enforce_write_tool,
-                tool_names=effective_tool_names,
-                attached_filenames=attached_filenames,
-                user_prompt=req.prompt,
-                is_disconnected=is_disconnected,
-            ):
-                if item["kind"] == "sse":
-                    yield f"data: {json.dumps(item['event'])}\n\n"
-                elif item["kind"] == "turn_summary":
-                    turn_summary = item
-        except (asyncio.CancelledError, GeneratorExit):
-            return
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
-            return
+        if session is not None and req.project_id and req.project_id.strip():
+            if "memory_read" not in effective_tool_categories:
+                effective_tool_categories = [*effective_tool_categories, "memory_read"]
 
-        if is_disconnected is not None and await is_disconnected():
-            return
-        if not turn_summary:
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            return
+        provider_key = token_calibrator.provider_key(provider)
+        tools_for_budget = tool_registry.to_openai_tools(
+            categories=effective_tool_categories,
+            excluded_domains=excluded_domains,
+            tool_names=effective_tool_names,
+        )
+        total_prompt_tokens = estimate_messages_tokens(
+            messages, provider_key=provider_key
+        ) + estimate_json_tokens(tools_for_budget, provider_key=provider_key)
+        # Compact multi-turn history if total prompt approaches context window
+        messages = PromptBudgeter.compact_tool_loop_messages(
+            messages,
+            max_input_tokens=max(2048, context_window - 1536),
+            tool_schema_tokens=estimate_json_tokens(tools_for_budget, provider_key=provider_key),
+            provider_key=provider_key,
+        )
+
+        if assembled is not None:
+            usage_pct = round(min(100.0, (total_prompt_tokens / max(1, context_window)) * 100.0), 1)
+            yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'prompt_tokens': total_prompt_tokens, 'context_window': context_window, 'usage_percent': usage_pct, 'coverage_percent': assembled.coverage_percent, 'truncated': assembled.truncated, 'file_coverage': assembled.file_coverage})}\n\n"
+
+        turn_summary: Optional[Dict[str, Any]] = None
+        for _srv_hop in range(4):
+            turn_summary = None
+            try:
+                async for item in self._run_agent_llm_turn(
+                    provider=provider,
+                    messages=messages,
+                    tool_categories=effective_tool_categories,
+                    excluded_domains=excluded_domains,
+                    use_fallback_mode=False,
+                    turbo_mode=turbo_mode,
+                    perms=perms,
+                    temperature=plan.temperature,
+                    allow_tools=True,
+                    buffer_text=enforce_write_tool,
+                    tool_names=effective_tool_names,
+                    attached_filenames=attached_filenames,
+                    user_prompt=req.prompt,
+                    context_window=context_window,
+                    is_disconnected=is_disconnected,
+                ):
+                    if item["kind"] == "sse":
+                        yield f"data: {json.dumps(item['event'])}\n\n"
+                    elif item["kind"] == "turn_summary":
+                        turn_summary = item
+            except (asyncio.CancelledError, GeneratorExit):
+                return
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                return
+
+            if is_disconnected is not None and await is_disconnected():
+                return
+            if not turn_summary:
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
+            srv_calls = [c for c in turn_summary["validated_calls"] if c.get("is_server_tool")]
+            cli_calls = [c for c in turn_summary["validated_calls"] if not c.get("is_server_tool")]
+            if not srv_calls:
+                break
+
+            messages.append(turn_summary["assistant_msg"])
+            obs_lines: List[str] = []
+            for sc in srv_calls:
+                tool_label = sc["tool_name"]
+                status_payload = {"type": "status", "phase": "tool", "message": f"Checking {tool_label}..."}
+                yield f"data: {json.dumps(status_payload)}\n\n"
+                res_obj = await server_tool_executor.execute(
+                    session=session,
+                    project_id=req.project_id,
+                    tool_name=sc["tool_name"],
+                    arguments=sc["arguments"],
+                    exclude_conversation_id=req.conversation_id,
+                )
+                payload_str = json.dumps(res_obj)
+                if turn_summary["use_fallback_mode"]:
+                    obs_lines.append(f"[{sc['tool_name']} result]: {payload_str[:4000]}")
+                else:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": sc["id"],
+                            "name": sc["tool_name"],
+                            "content": payload_str[:4000],
+                        }
+                    )
+            if turn_summary["use_fallback_mode"] and obs_lines:
+                messages.append({"role": "user", "content": "TOOL OBSERVATIONS:\n" + "\n".join(obs_lines)})
+
+            if cli_calls:
+                turn_summary["validated_calls"] = cli_calls
+                break
+
+            messages = PromptBudgeter.compact_tool_loop_messages(
+                messages,
+                max_input_tokens=max(2048, context_window - 1536),
+                tool_schema_tokens=estimate_json_tokens(tools_for_budget, provider_key=provider_key),
+                provider_key=provider_key,
+            )
 
         # 1-shot corrective retry if the user asked to write/edit/format/manage files but LLM replied only in chat text
         if (
@@ -1143,6 +1308,7 @@ class OrchestratorService:
                     tool_names=effective_tool_names,
                     attached_filenames=attached_filenames,
                     user_prompt=req.prompt,
+                    context_window=context_window,
                     is_disconnected=is_disconnected,
                 ):
                     if item["kind"] == "sse":
@@ -1200,6 +1366,7 @@ class OrchestratorService:
                 attached_filenames=attached_filenames,
                 tool_names=effective_tool_names,
                 persist_to_chat=req.persist_to_chat,
+                context_window=context_window,
             )
             yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
@@ -1242,6 +1409,16 @@ class OrchestratorService:
         run_sess = agent_session_service.get_session(req.run_id)
         if not run_sess:
             yield f"data: {json.dumps({'type': 'error', 'message': 'Agent session expired or not found.'})}\n\n"
+            return
+
+        if (
+            req.project_id
+            and req.project_id.strip()
+            and run_sess.project_id
+            and run_sess.project_id != req.project_id.strip()
+        ):
+            agent_session_service.delete_session(run_sess.run_id)
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Agent session does not belong to the active project.'})}\n\n"
             return
 
         try:
@@ -1299,6 +1476,18 @@ class OrchestratorService:
                 }
             )
 
+        cont_tools = tool_registry.to_openai_tools(
+            categories=run_sess.tool_categories,
+            excluded_domains=run_sess.excluded_domains,
+            tool_names=run_sess.tool_names,
+        )
+        run_sess.messages = PromptBudgeter.compact_tool_loop_messages(
+            run_sess.messages,
+            max_input_tokens=max(2048, run_sess.context_window - 1536),
+            tool_schema_tokens=estimate_json_tokens(cont_tools),
+            provider_key=token_calibrator.provider_key(provider),
+        )
+
         turn_summary: Optional[Dict[str, Any]] = None
         try:
             async for item in self._run_agent_llm_turn(
@@ -1314,6 +1503,7 @@ class OrchestratorService:
                 tool_names=run_sess.tool_names,
                 attached_filenames=run_sess.attached_filenames,
                 user_prompt=run_sess.original_prompt,
+                context_window=run_sess.context_window,
                 is_disconnected=is_disconnected,
             ):
                 if item["kind"] == "sse":

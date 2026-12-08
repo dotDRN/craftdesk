@@ -26,7 +26,7 @@ export const WordDiffView: React.FC<WordDiffViewProps> = ({
             <span
               key={index}
               data-diff-type="added"
-              className="bg-green-100 text-green-800 font-medium px-0.5 rounded-xs"
+              className="bg-[var(--status-success-bg)] text-[var(--status-success)] font-medium px-0.5 rounded-xs"
             >
               {chunk.value}
             </span>
@@ -37,14 +37,14 @@ export const WordDiffView: React.FC<WordDiffViewProps> = ({
             <span
               key={index}
               data-diff-type="removed"
-              className="bg-red-100 text-red-800 line-through px-0.5 rounded-xs opacity-75"
+              className="bg-[var(--status-error-bg)] text-[var(--status-error)] line-through px-0.5 rounded-xs opacity-80"
             >
               {chunk.value}
             </span>
           );
         }
         return (
-          <span key={index} data-diff-type="unchanged" className="text-gray-800">
+          <span key={index} data-diff-type="unchanged" className="text-[var(--text-primary)]">
             {chunk.value}
           </span>
         );

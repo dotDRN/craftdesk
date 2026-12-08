@@ -16,6 +16,7 @@ export interface AttachedContextFile {
   content: string;
   charCount: number;
   estimatedTokens: number; // Math.ceil(charCount / 4)
+  scope?: 'permanent' | 'temporary';
 }
 
 export function estimateTokenCount(text: string): number {
@@ -69,11 +70,19 @@ export interface ContextState {
   error: string | null;
   loading: boolean;
 
-  attachFile: (path: string, name: string, content: string) => void;
+  attachFile: (path: string, name: string, content: string, scope?: 'permanent' | 'temporary') => void;
+  attachTemporaryFile: (path: string, name: string, content: string) => void;
+  promoteToPermanent: (path: string) => void;
+  demoteToTemporary: (path: string) => void;
   detachFile: (path: string) => void;
   clearContext: () => void;
+  resetLocalContext: () => void;
   hydrateProjectPins: (projectId: string) => Promise<void>;
   getCompiledContext: (maxTokens?: number) => string;
+  getCompiledPermanentContext: (maxTokens?: number) => string;
+  getCompiledTemporaryContext: (maxTokens?: number) => string;
+  getPermanentFiles: () => AttachedContextFile[];
+  getTemporaryFiles: () => AttachedContextFile[];
   getTotalTokens: () => number;
   isAttached: (path: string) => boolean;
   setError: (error: string | null) => void;
@@ -81,7 +90,10 @@ export interface ContextState {
   setMaxTokenLimit: (limit: number) => void;
 
   // Import external files via native/browser file picker
-  importExternalFiles: () => Promise<void>;
+  importExternalFiles: (options?: {
+    scope?: 'permanent' | 'temporary';
+    onAttach?: (path: string, name: string, content: string) => void;
+  }) => Promise<void>;
 
   // Backwards-compatibility aliases
   externalFiles: AttachedContextFile[];
@@ -97,7 +109,7 @@ export const useContextStore = create<ContextState>((set, get) => ({
   error: null,
   loading: false,
 
-  attachFile: (path: string, name: string, content: string) => {
+  attachFile: (path: string, name: string, content: string, scope: 'permanent' | 'temporary' = 'permanent') => {
     const trimmed = content.trim();
     if (!trimmed) {
       set({
@@ -124,6 +136,7 @@ export const useContextStore = create<ContextState>((set, get) => ({
       content,
       charCount,
       estimatedTokens,
+      scope,
     };
 
     set((state) => {
@@ -145,12 +158,52 @@ export const useContextStore = create<ContextState>((set, get) => ({
       };
     });
 
-    if (import.meta.env.MODE !== 'test') {
+    if (scope === 'permanent' && import.meta.env.MODE !== 'test') {
       const projectId = workspaceIndexSync.getCurrentProjectId();
       if (projectId) {
         workspaceIndexSync
           .upsertPin(projectId, path, path.startsWith('external://'), content)
           .catch(() => {});
+      }
+    }
+  },
+
+  attachTemporaryFile: (path: string, name: string, content: string) => {
+    get().attachFile(path, name, content, 'temporary');
+  },
+
+  promoteToPermanent: (path: string) => {
+    const target = get().attachedFiles.find((f) => f.path === path);
+    if (!target) return;
+    set((state) => {
+      const updated = state.attachedFiles.map((f) =>
+        f.path === path ? { ...f, scope: 'permanent' as const } : f,
+      );
+      return { attachedFiles: updated, externalFiles: updated };
+    });
+    if (import.meta.env.MODE !== 'test') {
+      const projectId = workspaceIndexSync.getCurrentProjectId();
+      if (projectId) {
+        workspaceIndexSync
+          .upsertPin(projectId, target.path, target.path.startsWith('external://'), target.content)
+          .catch(() => {});
+      }
+    }
+  },
+
+  demoteToTemporary: (path: string) => {
+    const target = get().attachedFiles.find((f) => f.path === path);
+    if (!target) return;
+    set((state) => {
+      const updated = state.attachedFiles.map((f) =>
+        f.path === path ? { ...f, scope: 'temporary' as const } : f,
+      );
+      return { attachedFiles: updated, externalFiles: updated };
+    });
+    if (import.meta.env.MODE !== 'test') {
+      const projectId = workspaceIndexSync.getCurrentProjectId();
+      if (projectId) {
+        workspaceIndexSync.deletePin(projectId, target.path).catch(() => {});
       }
     }
   },
@@ -190,49 +243,44 @@ export const useContextStore = create<ContextState>((set, get) => ({
     }
   },
 
+  resetLocalContext: () => {
+    set({
+      attachedFiles: [],
+      externalFiles: [],
+      error: null,
+      loading: false,
+    });
+  },
+
   hydrateProjectPins: async (projectId: string) => {
     if (!projectId) return;
+    const startGen = workspaceIndexSync.getProjectGeneration();
     try {
       const res = await workspaceIndexSync.listPins(projectId);
+      if (workspaceIndexSync.getProjectGeneration() !== startGen) {
+        return;
+      }
       const pins = res?.pins || [];
-      const dbPinPaths = new Set(pins.map((p) => p.relative_path));
+      const hydrated: AttachedContextFile[] = [];
 
-      // Push any already-attached in-memory files that weren't synced yet before project resolution
-      if (import.meta.env.MODE !== 'test') {
-        for (const f of get().attachedFiles) {
-          if (!dbPinPaths.has(f.path)) {
-            workspaceIndexSync
-              .upsertPin(projectId, f.path, f.path.startsWith('external://'), f.content)
-              .catch(() => {});
-          }
-        }
+      for (const pin of pins) {
+        if (!pin.external_content || !pin.external_content.trim()) continue;
+        const content = pin.external_content;
+        const name = derivePinName(pin.relative_path);
+        hydrated.push({
+          path: pin.relative_path,
+          name,
+          content,
+          charCount: content.length,
+          estimatedTokens: estimateTokenCount(content),
+          scope: 'permanent',
+        });
       }
 
-      if (pins.length === 0) return;
-
-      set((state) => {
-        const byPath = new Map<string, AttachedContextFile>(
-          state.attachedFiles.map((f) => [f.path, f]),
-        );
-
-        for (const pin of pins) {
-          if (!pin.external_content || !pin.external_content.trim()) continue;
-          const content = pin.external_content;
-          const name = derivePinName(pin.relative_path);
-          byPath.set(pin.relative_path, {
-            path: pin.relative_path,
-            name,
-            content,
-            charCount: content.length,
-            estimatedTokens: estimateTokenCount(content),
-          });
-        }
-
-        const updated = Array.from(byPath.values());
-        return {
-          attachedFiles: updated,
-          externalFiles: updated,
-        };
+      set({
+        attachedFiles: hydrated,
+        externalFiles: hydrated,
+        error: null,
       });
     } catch {
       // Ignore background pin hydration errors
@@ -241,6 +289,28 @@ export const useContextStore = create<ContextState>((set, get) => ({
 
   getCompiledContext: (maxTokens?: number) => {
     return compileContextFiles(get().attachedFiles, maxTokens);
+  },
+
+  getPermanentFiles: () => {
+    return get().attachedFiles.filter((f) => f.scope !== 'temporary');
+  },
+
+  getTemporaryFiles: () => {
+    return get().attachedFiles.filter((f) => f.scope === 'temporary');
+  },
+
+  getCompiledPermanentContext: (maxTokens?: number) => {
+    return compileContextFiles(
+      get().attachedFiles.filter((f) => f.scope !== 'temporary'),
+      maxTokens,
+    );
+  },
+
+  getCompiledTemporaryContext: (maxTokens?: number) => {
+    return compileContextFiles(
+      get().attachedFiles.filter((f) => f.scope === 'temporary'),
+      maxTokens,
+    );
   },
 
   getTotalTokens: () => {
@@ -255,7 +325,18 @@ export const useContextStore = create<ContextState>((set, get) => ({
   clearError: () => set({ error: null }),
   setMaxTokenLimit: (limit: number) => set({ maxTokenLimit: limit }),
 
-  importExternalFiles: async () => {
+  importExternalFiles: async (options?: {
+    scope?: 'permanent' | 'temporary';
+    onAttach?: (path: string, name: string, content: string) => void;
+  }) => {
+    const targetScope = options?.scope ?? 'permanent';
+    const deliverFile = (path: string, name: string, content: string) => {
+      if (options?.onAttach) {
+        options.onAttach(path, name, content);
+      } else {
+        get().attachFile(path, name, content, targetScope);
+      }
+    };
     const processSelectedFile = async (file: File) => {
       if (!isContextSupportedFile(file.name)) {
         set({ error: `Unsupported file format: "${file.name}".` });
@@ -270,7 +351,7 @@ export const useContextStore = create<ContextState>((set, get) => ({
         set({ error: `File "${file.name}" contains no readable text.` });
         return;
       }
-      get().attachFile(`external://${file.name}`, file.name, text);
+      deliverFile(`external://${file.name}`, file.name, text);
     };
 
     const pickViaFileInput = (): Promise<void> =>
@@ -335,7 +416,7 @@ export const useContextStore = create<ContextState>((set, get) => ({
               set({ error: `File "${name}" contains no readable text.` });
               continue;
             }
-            get().attachFile(`external://${name}`, name, content);
+            deliverFile(`external://${name}`, name, content);
           } catch (fileErr: any) {
             set({
               error: `Failed to read "${filePath}": ${fileErr?.message || 'Unknown error'}`,

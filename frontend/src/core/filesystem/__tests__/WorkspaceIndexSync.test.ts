@@ -24,7 +24,7 @@ describe('WorkspaceIndexSync', () => {
         expect(hash1.length).toBe(64); // SHA-256 hex string
     });
 
-    it('resolves project and stores active project ID in localStorage', async () => {
+    it('resolves project and stores active project ID in memory without global localStorage bleed', async () => {
         const mockProject = {
             id: 'proj-123',
             name: 'SciFi Epic',
@@ -46,7 +46,10 @@ describe('WorkspaceIndexSync', () => {
         });
         expect(result.id).toBe('proj-123');
         expect(syncService.getCurrentProjectId()).toBe('proj-123');
-        expect(window.localStorage.getItem('writing-studio:active-project-id')).toBe('proj-123');
+        expect(window.localStorage.getItem('writing-studio:active-project-id')).toBeNull();
+
+        syncService.setCurrentProjectId(null);
+        expect(syncService.getCurrentProjectId()).toBeNull();
     });
 
     it('syncs document content and format extension to backend index', async () => {
@@ -73,6 +76,7 @@ describe('WorkspaceIndexSync', () => {
             format_ext: '.md',
             content: '# Chapter 1\nContent',
             last_modified_ms: 5000,
+            trigger_abstract: false,
         });
         expect(res.chunk_count).toBe(3);
     });

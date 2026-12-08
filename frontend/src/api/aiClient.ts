@@ -1,3 +1,5 @@
+import { getApiOrigin } from './client';
+
 export interface ContextSourceCitation {
   source_type: 'chunk' | 'memory' | 'explicit' | 'conversation' | 'web' | 'pin';
   label: string;
@@ -97,8 +99,14 @@ export interface AgentStepEventPayload {
   message?: string;
 }
 
+export interface StatusEventPayload {
+  phase: string;
+  message: string;
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
+  onStatus?: (status: StatusEventPayload) => void;
   onIntent?: (intent: IntentEventPayload) => void;
   onContextManifest?: (manifest: ContextManifestPayload) => void;
   onContextUsage?: (usage: ContextUsagePayload) => void;
@@ -135,6 +143,9 @@ export interface RewriteRequestPayload {
   active_selection_end?: number;
   allow_web_search?: boolean;
   include_context_usage?: boolean;
+  chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
+  is_temporary?: boolean;
+  temporary_context?: string;
 }
 
 export interface ChatMessage {
@@ -154,6 +165,9 @@ export interface ChatRequestPayload {
   active_selection_end?: number;
   allow_web_search?: boolean;
   include_context_usage?: boolean;
+  chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
+  is_temporary?: boolean;
+  temporary_context?: string;
 }
 
 export interface EditorScopePayload {
@@ -215,6 +229,7 @@ export interface InteractRequestPayload {
   operation_id?: string | null;
   editor_scope?: EditorScopePayload | null;
   explicit_context?: string | null;
+  temporary_context?: string | null;
   messages?: ChatMessage[] | null;
   allow_web_search?: boolean;
   temperature?: number | null;
@@ -222,11 +237,13 @@ export interface InteractRequestPayload {
   permissions?: Record<string, unknown> | null;
   execution_mode?: 'autonomous' | 'review';
   persist_to_chat?: boolean;
+  include_recent_chat?: boolean;
   chat_reference_messages?: ChatMessage[] | null;
 }
 
 export interface InteractContinuePayload {
   run_id: string;
+  project_id?: string | null;
   tool_results: Array<{
     call_id: string;
     tool_name: string;
@@ -238,6 +255,7 @@ export interface InteractContinuePayload {
 
 export type SSEEvent =
   | { type: 'start'; task_type?: string; tools_used?: string[] }
+  | ({ type: 'status' } & StatusEventPayload)
   | ({ type: 'intent' } & IntentEventPayload)
   | {
       type: 'context_manifest';
@@ -339,6 +357,11 @@ export async function readEventStream(
         const data: SSEEvent = JSON.parse(jsonStr);
         if (data.type === 'start') {
           callbacks.onStart?.();
+        } else if (data.type === 'status') {
+          callbacks.onStatus?.({
+            phase: data.phase || 'working',
+            message: data.message || '',
+          });
         } else if (data.type === 'intent') {
           callbacks.onIntent?.({
             capability: data.capability,
@@ -509,11 +532,6 @@ export async function readEventStream(
   return accumulatedText;
 }
 
-const DEFAULT_BACKEND_ORIGIN =
-  (typeof import.meta !== 'undefined' &&
-    (import.meta as { env?: Record<string, string> }).env?.VITE_API_ORIGIN) ||
-  'http://localhost:8000';
-
 function shouldFallbackToBackendOrigin(
   baseUrl: string | undefined,
   response: Response,
@@ -521,6 +539,13 @@ function shouldFallbackToBackendOrigin(
   if (baseUrl || response.status !== 404) return false;
   const contentType = response.headers?.get('content-type') || '';
   return !contentType.includes('application/json');
+}
+
+function getBackendEndpoint(path: string, baseUrl?: string): string {
+  if (baseUrl) {
+    return `${baseUrl.replace(/\/+$/, '')}${path}`;
+  }
+  return path;
 }
 
 /**
@@ -537,9 +562,7 @@ export async function streamRewrite(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/rewrite`
-    : '/api/ai/rewrite';
+  const endpoint = getBackendEndpoint('/api/ai/rewrite', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -553,7 +576,7 @@ export async function streamRewrite(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/rewrite`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/rewrite`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -583,9 +606,7 @@ export async function streamChat(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/chat`
-    : '/api/ai/chat';
+  const endpoint = getBackendEndpoint('/api/ai/chat', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -599,7 +620,7 @@ export async function streamChat(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/chat`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/chat`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -630,9 +651,7 @@ export async function streamInteract(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact`
-    : '/api/ai/interact';
+  const endpoint = getBackendEndpoint('/api/ai/interact', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -646,7 +665,7 @@ export async function streamInteract(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/interact`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -676,9 +695,7 @@ export async function streamInteractContinue(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact/continue`
-    : '/api/ai/interact/continue';
+  const endpoint = getBackendEndpoint('/api/ai/interact/continue', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -692,7 +709,7 @@ export async function streamInteractContinue(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact/continue`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/interact/continue`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 

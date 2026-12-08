@@ -54,8 +54,17 @@ export function computeChatContextUsage(params: {
   messages: Pick<ChatMessage, 'role' | 'content'>[];
   draftInput: string;
   serverUsage?: ServerContextUsage | null;
+  providerContextWindow?: number | null;
 }): ChatContextMetrics {
-  const { attachedFiles, openTabs, activeTabPath, messages, draftInput, serverUsage } = params;
+  const {
+    attachedFiles,
+    openTabs,
+    activeTabPath,
+    messages,
+    draftInput,
+    serverUsage,
+    providerContextWindow,
+  } = params;
 
   const attachedPaths = new Set(attachedFiles.map((f) => f.path));
 
@@ -85,7 +94,10 @@ export function computeChatContextUsage(params: {
   }
 
   const systemTokens = SYSTEM_OVERHEAD_TOKENS;
-  const contextWindow = serverUsage?.context_window || DEFAULT_CHAT_CONTEXT_WINDOW;
+  const contextWindow =
+    serverUsage?.context_window ||
+    (providerContextWindow && providerContextWindow > 0 ? providerContextWindow : 0) ||
+    DEFAULT_CHAT_CONTEXT_WINDOW;
   const usableInputTokens = Math.max(1024, contextWindow - RESPONSE_RESERVE_TOKENS);
 
   const estimatedUsedTokens = systemTokens + attachedTokens + workspaceTokens + historyTokens;

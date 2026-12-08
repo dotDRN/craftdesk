@@ -148,5 +148,50 @@ describe('useChatStore', () => {
       'Describe the neon district architecture',
     );
   });
+
+  it('supports chat modes, temporary chat isolation without saving to conversations, and thread attachment promotion', () => {
+    useChatStore.setState({
+      conversations: [],
+      activeConversationId: null,
+      messages: [],
+      isTemporaryChat: false,
+      chatMode: 'auto',
+      threadAttachments: [],
+    });
+
+    const regularConvId = useChatStore.getState().createNewConversation('Persistent Thread');
+    useChatStore.getState().addMessage({ role: 'user', content: 'Regular saved message' });
+
+    useChatStore.getState().setChatMode('research');
+    expect(useChatStore.getState().chatMode).toBe('research');
+
+    // Entering temporary chat starts blank in-memory without touching persistent conversations
+    useChatStore.getState().toggleTemporaryChat(true);
+    expect(useChatStore.getState().isTemporaryChat).toBe(true);
+    expect(useChatStore.getState().messages).toHaveLength(0);
+
+    useChatStore.getState().addMessage({ role: 'user', content: 'Off the record secret' });
+    useChatStore.getState().appendStreamToken('Secret reply.');
+    useChatStore.getState().finishStream();
+
+    expect(useChatStore.getState().messages).toHaveLength(2);
+    expect(useChatStore.getState().conversations).toHaveLength(1);
+    expect(useChatStore.getState().conversations[0].messages).toHaveLength(1);
+
+    // Exiting temporary chat restores the saved thread cleanly
+    useChatStore.getState().toggleTemporaryChat(false);
+    expect(useChatStore.getState().isTemporaryChat).toBe(false);
+    expect(useChatStore.getState().activeConversationId).toBe(regularConvId);
+    expect(useChatStore.getState().messages).toHaveLength(1);
+    expect(useChatStore.getState().messages[0].content).toBe('Regular saved message');
+
+    // Thread attachments stay scoped and can be promoted to permanent project pins
+    useChatStore.getState().attachThreadFile('notes/draft.md', 'draft.md', 'Temp draft details');
+    expect(useChatStore.getState().threadAttachments).toHaveLength(1);
+    expect(useChatStore.getState().getCompiledThreadContext()).toContain('Temp draft details');
+
+    useChatStore.getState().promoteThreadFileToPin('notes/draft.md');
+    expect(useChatStore.getState().threadAttachments).toHaveLength(0);
+  });
 });
 

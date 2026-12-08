@@ -59,7 +59,16 @@ class WebEvidenceItem:
 
 @dataclass
 class StructuredContextPacket:
+    # Zone 1: Static Prefix (byte-for-byte cacheable across turns)
+    project_rules: Optional[str] = None
+    always_on_canon: List[CanonRuleItem] = field(default_factory=list)
+    tier0_manifest: Optional[str] = None
+    static_pinned_sources: List[AttachedSourceItem] = field(default_factory=list)
+    # Zone 2: Semi-Stable Middle
+    rolling_summary: Optional[str] = None
+    # Zone 3: Volatile Tail (query- and turn-specific)
     attached_sources: List[AttachedSourceItem] = field(default_factory=list)
+    temporary_sources: List[AttachedSourceItem] = field(default_factory=list)
     retrieved_passages: List[RetrievedPassageItem] = field(default_factory=list)
     canon_rules: List[CanonRuleItem] = field(default_factory=list)
     past_discussions: List[str] = field(default_factory=list)
@@ -67,12 +76,15 @@ class StructuredContextPacket:
     ai_chat_reference: List[str] = field(default_factory=list)
     web_evidence: List[WebEvidenceItem] = field(default_factory=list)
     workspace_inventory: List[str] = field(default_factory=list)
-    project_rules: Optional[str] = None
     surrounding_context: Optional[str] = None
 
     @property
     def has_attachments(self) -> bool:
-        return len(self.attached_sources) > 0
+        return (
+            len(self.attached_sources) > 0
+            or len(self.temporary_sources) > 0
+            or len(self.static_pinned_sources) > 0
+        )
 
 
 @dataclass
@@ -156,8 +168,12 @@ def format_agent_user_turn(
     attached_files_block: str = "",
     attached_filenames: Optional[List[str]] = None,
 ) -> str:
-    """Formats attached source material cleanly in the final user turn based on agent intent."""
-    sources = structured_ctx.attached_sources if structured_ctx else []
+    """Formats attached/temporary source material cleanly in the final user turn based on agent intent."""
+    # Combine volatile attached + temporary sources in user turn; static permanent pins stay in cached prefix
+    sources: List[AttachedSourceItem] = []
+    if structured_ctx:
+        sources.extend(structured_ctx.attached_sources)
+        sources.extend(structured_ctx.temporary_sources)
     block_fallback = (attached_files_block or "").strip()
 
     if not sources and not block_fallback:
@@ -199,7 +215,44 @@ def format_agent_user_turn(
 
 
 class StructuredPromptBuilder:
-    """Compiles structured RAG context, spatial state, and intent analysis into an LLM system prompt."""
+    """Compiles structured RAG context, spatial state, and intent analysis into a prefix-stable 3-zone system prompt."""
+
+    @classmethod
+    def build_static_prefix(
+        cls,
+        *,
+        structured_ctx: Optional[StructuredContextPacket],
+    ) -> str:
+        """Zone 1 (Static Prefix): Byte-for-byte identical across turns for KV-cache & BYOK prompt caching."""
+        prefix_sections: List[str] = [STRUCTURED_AGENT_ROLE_PROMPT]
+        if structured_ctx is None:
+            return "\n\n".join(prefix_sections)
+
+        if structured_ctx.project_rules:
+            prefix_sections.append(
+                f"[Project Writing Rules]\n{structured_ctx.project_rules}"
+            )
+        if structured_ctx.always_on_canon:
+            canon_lines = [
+                f"- [{c.category.upper()}: {c.subject}] ({c.authority}): {c.content}"
+                for c in structured_ctx.always_on_canon
+            ]
+            prefix_sections.append("[Core Project Canon (Always On)]\n" + "\n".join(canon_lines))
+        if structured_ctx.tier0_manifest:
+            prefix_sections.append(
+                f"[Project File Manifest (Tier 0)]\n{structured_ctx.tier0_manifest}"
+            )
+        if structured_ctx.static_pinned_sources:
+            pin_blocks = [
+                f"=== PINNED FILE: {src.name} ===\n{src.content.strip()}"
+                for src in structured_ctx.static_pinned_sources
+                if src.content and src.content.strip()
+            ]
+            if pin_blocks:
+                prefix_sections.append(
+                    "[Permanent Pinned Files]\n" + "\n\n".join(pin_blocks)
+                )
+        return "\n\n".join(prefix_sections)
 
     @classmethod
     def build_system_prompt(
@@ -213,9 +266,29 @@ class StructuredPromptBuilder:
         workspace_tree: Optional[List[Dict[str, Any]]] = None,
         fallback_context_text: str = "",
     ) -> str:
-        sections: List[str] = [STRUCTURED_AGENT_ROLE_PROMPT]
+        # ZONE 1: Static Prefix (Role -> Rules -> Always-On Canon -> Tier 0 Manifest -> Static Pinned Files)
+        sections: List[str] = [cls.build_static_prefix(structured_ctx=structured_ctx)]
 
-        # 1. Task Intent Brief
+        # ZONE 2: Semi-Stable Middle (Document Outline / Rolling Summary)
+        doc_blocks = getattr(editor_scope, "document_blocks", None) if editor_scope else None
+        doc_outline = getattr(editor_scope, "document_outline", None) if editor_scope else None
+        doc_excerpt = getattr(editor_scope, "active_document_excerpt", None) if editor_scope else None
+        cursor_block_id = getattr(editor_scope, "cursor_block_id", None) if editor_scope else None
+        selected_block_ids = set(getattr(editor_scope, "selected_block_ids", None) or [])
+
+        if intent.action_kind != "file_manage" and doc_outline:
+            outline_lines = [
+                f"- [{o.get('block_id')}] ({o.get('type')}) {o.get('preview', '')}"
+                for o in doc_outline[:80]
+            ]
+            sections.append("DOCUMENT OUTLINE:\n" + "\n".join(outline_lines))
+
+        if structured_ctx and structured_ctx.rolling_summary:
+            sections.append(
+                f"[Earlier Thread Summary]\n{structured_ctx.rolling_summary}"
+            )
+
+        # ZONE 3: Volatile Tail (Intent -> Active Doc State & Focus Blocks -> Workspace Tree -> Retrieved RAG/Chat)
         intent_lines = [
             f"- ACTION KIND: {intent.action_kind}",
             f"- TARGET SCOPE: {intent.target_scope}",
@@ -227,12 +300,6 @@ class StructuredPromptBuilder:
             intent_lines.append(f"- EXECUTION GUIDANCE: {intent.reasoning_hint}")
         sections.append("TASK INTENT BRIEF:\n" + "\n".join(intent_lines))
 
-        # 2. Active Document Spatial & Style State
-        doc_blocks = getattr(editor_scope, "document_blocks", None) if editor_scope else None
-        doc_outline = getattr(editor_scope, "document_outline", None) if editor_scope else None
-        doc_excerpt = getattr(editor_scope, "active_document_excerpt", None) if editor_scope else None
-        cursor_block_id = getattr(editor_scope, "cursor_block_id", None) if editor_scope else None
-        selected_block_ids = set(getattr(editor_scope, "selected_block_ids", None) or [])
         is_empty_doc = getattr(editor_scope, "is_empty_document", None) if editor_scope else None
         if is_empty_doc is None and doc_blocks is not None:
             is_empty_doc = len(doc_blocks) == 0 or (
@@ -267,15 +334,7 @@ class StructuredPromptBuilder:
         state_lines.append(f"- DOCUMENT STYLE: {', '.join(style_parts)}")
         sections.append("ACTIVE DOCUMENT STATE:\n" + "\n".join(state_lines))
 
-        # 3. Document Outline & Annotated Blocks (omitted for pure file_manage so model stays focused on file ops)
         if intent.action_kind != "file_manage":
-            if doc_outline:
-                outline_lines = [
-                    f"- [{o.get('block_id')}] ({o.get('type')}) {o.get('preview', '')}"
-                    for o in doc_outline[:80]
-                ]
-                sections.append("DOCUMENT OUTLINE:\n" + "\n".join(outline_lines))
-
             if doc_blocks:
                 block_lines: List[str] = []
                 for b in doc_blocks:
@@ -295,7 +354,6 @@ class StructuredPromptBuilder:
             if selected_text:
                 sections.append(f"CURRENTLY SELECTED TEXT (exact substring):\n{selected_text}")
 
-        # 4. Workspace Inventory (prioritized for file_manage / compound, compact otherwise)
         if workspace_tree:
             limit = 150 if intent.action_kind in ("file_manage", "compound") else 50
             tree_lines = [
@@ -306,13 +364,8 @@ class StructuredPromptBuilder:
             if tree_lines:
                 sections.append("WORKSPACE FILES & FOLDERS:\n" + "\n".join(tree_lines))
 
-        # 5. Structured Knowledge Context (from RAG & Project Memory)
         knowledge_parts: List[str] = []
         if structured_ctx is not None:
-            if structured_ctx.project_rules:
-                knowledge_parts.append(
-                    f"[Project Writing Rules]\n{structured_ctx.project_rules}"
-                )
             if structured_ctx.canon_rules:
                 canon_lines = [
                     f"- [{c.category.upper()}: {c.subject}] ({c.authority}): {c.content}"

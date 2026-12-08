@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.dependencies import get_db
+from retrieval.abstract_worker import abstract_worker
 from retrieval.embedding_worker import embedding_worker
 from services.project_service import project_service
 
@@ -34,6 +35,7 @@ class SyncDocumentRequest(BaseModel):
     content: str
     last_modified_ms: Optional[int] = None
     auto_embed: bool = True
+    trigger_abstract: bool = False
 
 
 class PinUpsertRequest(BaseModel):
@@ -56,11 +58,18 @@ class MemoryUpsertRequest(BaseModel):
     subject: str = Field(..., min_length=1, description="Entity or topic name")
     content: str = Field(..., min_length=1, description="Fact or canon description")
     authority: str = Field("user_confirmed", description="user_confirmed or ephemeral_brainstorm")
+    priority: Optional[str] = Field(None, description="always_on or retrievable")
 
 
 class EmbedProjectRequest(BaseModel):
     model: str = Field("nomic-embed-text", description="Local embedding model name")
     base_url: Optional[str] = Field("http://localhost:11434", description="Ollama base URL")
+
+
+@router.get("", status_code=status.HTTP_200_OK)
+async def list_projects(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
+    projects = await project_service.list_projects(db)
+    return {"projects": projects}
 
 
 @router.post("/resolve", status_code=status.HTTP_200_OK)
@@ -104,6 +113,19 @@ async def get_project(
         "created_at": project.created_at,
         "updated_at": project.updated_at,
     }
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_200_OK)
+async def delete_project(
+    project_id: str, db: AsyncSession = Depends(get_db)
+) -> Dict[str, Any]:
+    deleted = await project_service.delete_project(db, project_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found",
+        )
+    return {"success": True, "id": project_id}
 
 
 @router.post("/{project_id}/index/check", status_code=status.HTTP_200_OK)
@@ -151,8 +173,10 @@ async def sync_document(
         content=payload.content,
         last_modified_ms=payload.last_modified_ms,
     )
-    if payload.auto_embed:
+    if payload.auto_embed and res.get("changed", True):
         embedding_worker.enqueue_project(project_id)
+    if payload.trigger_abstract and res.get("changed", True) and res.get("document_id"):
+        abstract_worker.enqueue_document(project_id, res["document_id"])
     return res
 
 
@@ -192,7 +216,9 @@ async def upsert_memory(
         subject=payload.subject,
         content=payload.content,
         authority=payload.authority,
+        priority=payload.priority,
     )
+    embedding_worker.enqueue_project(project_id)
     return {
         "id": mem.id,
         "project_id": mem.project_id,
@@ -200,6 +226,7 @@ async def upsert_memory(
         "subject": mem.subject,
         "content": mem.content,
         "authority": mem.authority,
+        "priority": mem.priority,
         "status": mem.status,
         "source_type": mem.source_type,
         "supersedes_id": mem.supersedes_id,
@@ -227,6 +254,7 @@ async def list_memories(
                 "subject": m.subject,
                 "content": m.content,
                 "authority": m.authority,
+                "priority": getattr(m, "priority", "retrievable"),
                 "status": m.status,
                 "source_type": m.source_type,
                 "supersedes_id": m.supersedes_id,

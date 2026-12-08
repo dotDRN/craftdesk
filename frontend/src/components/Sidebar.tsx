@@ -20,7 +20,7 @@ import { extractTextFromWorkspaceFile } from '../features/formats/extractContext
 import { useUIStore } from '../stores/useUIStore';
 
 export const Sidebar = () => {
-    const { rootFolder, rootHandle, openWorkspace, initWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
+    const { rootFolder, rootHandle, openWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
     const isLeftSidebarOpen = useUIStore((s) => s.isLeftSidebarOpen);
 
     const [contextMenu, setContextMenu] = useState<{
@@ -38,10 +38,6 @@ export const Sidebar = () => {
     const [dialogInput, setDialogInput] = useState('');
     const [dialogError, setDialogError] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
-
-    useEffect(() => {
-        initWorkspace();
-    }, [initWorkspace]);
 
     useEffect(() => {
         const handleClick = () => setContextMenu(null);
@@ -185,7 +181,7 @@ export const Sidebar = () => {
                     </button>
                     {error && <p className="text-[var(--status-error)] text-xs mt-4">{error}</p>}
                     {rootHandle && error?.includes('Permission') && (
-                        <button onClick={requestPermission} className="px-4 py-2 mt-2 bg-yellow-500 text-white rounded text-sm hover:bg-yellow-600 cursor-pointer">
+                        <button onClick={requestPermission} className="px-4 py-2 mt-2 bg-[var(--status-warning)] text-white rounded-md text-sm hover:opacity-90 cursor-pointer">
                             Grant Permission
                         </button>
                     )}
@@ -282,7 +278,7 @@ export const Sidebar = () => {
                             <button className="w-full text-left px-4 py-1.5 hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'renameFile' : 'renameFolder', target: contextMenu.target }); setDialogInput(contextMenu.target.name); }}>
                                 <Pencil size={14} /> Rename
                             </button>
-                            <button className="w-full text-left px-4 py-1.5 text-[var(--status-error)] hover:bg-red-50 flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'deleteFile' : 'deleteFolder', target: contextMenu.target }); }}>
+                            <button className="w-full text-left px-4 py-1.5 text-[var(--status-error)] hover:bg-[var(--status-error-bg)] flex items-center gap-2 cursor-pointer" onClick={() => { setDialog({ type: contextMenu.type === 'file' ? 'deleteFile' : 'deleteFolder', target: contextMenu.target }); }}>
                                 <Trash2 size={14} /> Delete
                             </button>
                         </>
@@ -299,14 +295,14 @@ export const Sidebar = () => {
             {/* Dialog Overlay */}
             {dialog && (
                 <div 
-                    className="fixed inset-0 bg-black/30 z-50 flex items-center justify-center p-4"
+                    className="fixed inset-0 bg-[var(--bg-overlay)] backdrop-blur-xs z-50 flex items-center justify-center p-4"
                     onClick={closeDialog}
                 >
                     <div 
-                        className="bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg shadow-xl w-full max-w-sm p-4"
+                        className="bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-xl shadow-2xl w-full max-w-sm p-5"
                         onClick={(e) => e.stopPropagation()}
                     >
-                        <h3 className="font-semibold text-lg mb-4">
+                        <h3 className="font-semibold text-base mb-4">
                             {dialog.type === 'newFile' && 'Create New File'}
                             {dialog.type === 'newFolder' && 'Create New Folder'}
                             {dialog.type === 'renameFile' && 'Rename File'}
@@ -318,7 +314,7 @@ export const Sidebar = () => {
                         <form onSubmit={handleDialogSubmit}>
                             {dialog.type.startsWith('delete') ? (
                                 <p className="text-[var(--text-secondary)] text-sm mb-4">
-                                    Are you sure you want to delete <span className="font-semibold">"{dialog.target.name}"</span>?
+                                    Are you sure you want to delete <span className="font-semibold text-[var(--text-primary)]">"{dialog.target.name}"</span>?
                                     {dialog.type === 'deleteFolder' && ' This will permanently delete all contents.'}
                                     {hasUnsavedChanges(dialog.target) && ' WARNING: There are unsaved changes!'}
                                     <br/><br/>This action cannot be undone.
@@ -329,7 +325,7 @@ export const Sidebar = () => {
                                         autoFocus
                                         type="text" 
                                         disabled={isSubmitting}
-                                        className="w-full border border-gray-300 rounded px-3 py-2 focus:outline-none focus:border-blue-500 disabled:bg-gray-100 disabled:text-gray-500"
+                                        className="w-full bg-[var(--bg-canvas)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-focus)] disabled:opacity-50"
                                         value={dialogInput}
                                         onChange={(e) => setDialogInput(e.target.value)}
                                         placeholder="Name..."
@@ -337,21 +333,21 @@ export const Sidebar = () => {
                                 </div>
                             )}
 
-                            {dialogError && <p className="text-red-500 text-xs mb-3">{dialogError}</p>}
+                            {dialogError && <p className="text-[var(--status-error)] text-xs mb-3">{dialogError}</p>}
 
                             <div className="flex justify-end gap-2">
                                 <button 
                                     type="button" 
                                     onClick={closeDialog} 
                                     disabled={isSubmitting}
-                                    className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded text-sm font-medium disabled:opacity-50"
+                                    className="cursor-pointer px-4 py-2 text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg text-xs font-medium disabled:opacity-50 transition-colors"
                                 >
                                     Cancel
                                 </button>
                                 <button 
                                     type="submit" 
                                     disabled={isSubmitting}
-                                    className={`px-4 py-2 text-white rounded text-sm font-medium disabled:opacity-50 ${dialog.type.startsWith('delete') ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}
+                                    className={`cursor-pointer px-4 py-2 text-white rounded-lg text-xs font-semibold disabled:opacity-50 transition-opacity ${dialog.type.startsWith('delete') ? 'bg-[var(--status-error)] hover:opacity-90' : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'}`}
                                 >
                                     {isSubmitting 
                                         ? (dialog.type.startsWith('delete') ? 'Deleting...' : 'Saving...') 

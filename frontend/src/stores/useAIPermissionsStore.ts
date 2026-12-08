@@ -26,7 +26,12 @@ export interface AIPermissionsConfig {
   showEditHighlights: boolean;
 }
 
-const STORAGE_KEY = 'writing-studio-ai-permissions';
+const STORAGE_KEY_PREFIX = 'writing-studio-ai-permissions';
+
+function getPermissionsStorageKey(projectId: string | null): string {
+  const trimmed = projectId?.trim();
+  return trimmed ? `${STORAGE_KEY_PREFIX}:${trimmed}` : STORAGE_KEY_PREFIX;
+}
 
 export const PRESET_CONFIGS: Record<
   Exclude<AuthorityPreset, 'custom'>,
@@ -75,10 +80,10 @@ function clampSteps(n: number): number {
   return Math.max(1, Math.min(12, Math.round(n)));
 }
 
-function loadStoredPermissions(): AIPermissionsConfig {
+function loadStoredPermissions(projectId: string | null = null): AIPermissionsConfig {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const raw = window.localStorage.getItem(getPermissionsStorageKey(projectId));
       if (raw) {
         const parsed = JSON.parse(raw);
         const validPreset: AuthorityPreset =
@@ -125,10 +130,13 @@ function loadStoredPermissions(): AIPermissionsConfig {
   return { ...DEFAULT_AI_PERMISSIONS };
 }
 
-function saveStoredPermissions(config: AIPermissionsConfig): void {
+function saveStoredPermissions(
+  config: AIPermissionsConfig,
+  projectId: string | null = null,
+): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+      window.localStorage.setItem(getPermissionsStorageKey(projectId), JSON.stringify(config));
     }
   } catch {
     // Ignore storage write errors
@@ -156,6 +164,8 @@ export function evaluateToolPermission(
 }
 
 export interface AIPermissionsState extends AIPermissionsConfig {
+  activeProjectId: string | null;
+  switchProject: (projectId: string | null) => void;
   applyPreset: (preset: Exclude<AuthorityPreset, 'custom'>) => void;
   setTurboMode: (enabled: boolean) => void;
   setDomainPermission: <K extends PermissionDomain>(
@@ -188,6 +198,18 @@ const initialConfig = loadStoredPermissions();
 
 export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
   ...initialConfig,
+  activeProjectId: null,
+
+  switchProject: (projectId) => {
+    const cleanId = projectId?.trim() || null;
+    const nextConfig = cleanId
+      ? loadStoredPermissions(cleanId)
+      : { ...DEFAULT_AI_PERMISSIONS };
+    set({
+      ...nextConfig,
+      activeProjectId: cleanId,
+    });
+  },
 
   applyPreset: (preset) => {
     const base = PRESET_CONFIGS[preset];
@@ -196,7 +218,7 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
       ...base,
     };
     set(next);
-    saveStoredPermissions(next);
+    saveStoredPermissions(next, get().activeProjectId);
   },
 
   setTurboMode: (enabled) => {
@@ -206,7 +228,7 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
         ...PRESET_CONFIGS.turbo,
       };
       set(next);
-      saveStoredPermissions(next);
+      saveStoredPermissions(next, get().activeProjectId);
     } else {
       const current = extractConfig(get());
       const next: AIPermissionsConfig = {
@@ -217,7 +239,7 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
         folderDelete: current.preset === 'turbo' ? 'ask' : current.folderDelete,
       };
       set(next);
-      saveStoredPermissions(next);
+      saveStoredPermissions(next, get().activeProjectId);
     }
   },
 
@@ -230,7 +252,7 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
       preset: 'custom',
     };
     set(next);
-    saveStoredPermissions(next);
+    saveStoredPermissions(next, get().activeProjectId);
   },
 
   setMaxAgentSteps: (steps) => {
@@ -239,7 +261,7 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
       maxAgentSteps: clampSteps(steps),
     };
     set(next);
-    saveStoredPermissions(next);
+    saveStoredPermissions(next, get().activeProjectId);
   },
 
   setShowEditHighlights: (show) => {
@@ -248,13 +270,13 @@ export const useAIPermissionsStore = create<AIPermissionsState>((set, get) => ({
       showEditHighlights: show,
     };
     set(next);
-    saveStoredPermissions(next);
+    saveStoredPermissions(next, get().activeProjectId);
   },
 
   resetDefaults: () => {
     const next: AIPermissionsConfig = { ...DEFAULT_AI_PERMISSIONS };
     set(next);
-    saveStoredPermissions(next);
+    saveStoredPermissions(next, get().activeProjectId);
   },
 
   getConfigSnapshot: () => extractConfig(get()),

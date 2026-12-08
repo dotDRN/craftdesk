@@ -540,7 +540,7 @@ describe('ChatContainer Component', () => {
     useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
   });
 
-  it('renders live context usage & readability bar and updates from server onContextUsage telemetry', async () => {
+  it('renders compact context usage ring icon beside message bar and opens breakdown popover on click', async () => {
     let capturedCallbacks: StreamCallbacks | null = null;
     vi.spyOn(aiClient, 'streamChat').mockImplementation(async (_payload, callbacks) => {
       capturedCallbacks = callbacks;
@@ -570,13 +570,23 @@ describe('ChatContainer Component', () => {
       root.render(<ChatContainer />);
     });
 
-    const usageBar = container.querySelector('[data-testid="chat-context-usage-bar"]');
+    // Full-width bar above composer is removed; compact trigger icon + % is beside message bar
+    expect(container.querySelector('[data-testid="chat-context-usage-bar"]')).toBeNull();
+    const trigger = container.querySelector('[data-testid="chat-context-usage-trigger"]') as HTMLButtonElement;
     const usagePercent = container.querySelector('[data-testid="chat-context-usage-percent"]');
-    const readability = container.querySelector('[data-testid="chat-context-readability"]');
+    expect(trigger).not.toBeNull();
+    expect(usagePercent?.textContent).toContain('%');
 
-    expect(usageBar).not.toBeNull();
-    expect(usagePercent?.textContent).toContain('% context');
-    expect(readability?.textContent).toContain('100% readable');
+    // Click icon to inspect detailed context breakdown
+    act(() => {
+      trigger.click();
+    });
+    const popover = container.querySelector('[data-testid="chat-context-usage-popover"]');
+    expect(popover).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-context-readability"]')?.textContent).toContain(
+      '100% readable',
+    );
+    expect(container.querySelector('[data-testid="chat-manage-context-btn"]')).not.toBeNull();
 
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
     act(() => {
@@ -588,9 +598,11 @@ describe('ChatContainer Component', () => {
     });
 
     expect(capturedCallbacks).not.toBeNull();
-    expect(usagePercent?.textContent).toContain('75% context');
-    expect(usagePercent?.textContent).toContain('9,200 / 12,288 tok');
-    expect(readability?.textContent).toContain('62% direct fit');
+    expect(usagePercent?.textContent).toContain('75%');
+    expect(popover?.textContent).toContain('9,200 / 12,288 tok');
+    expect(container.querySelector('[data-testid="chat-context-readability"]')?.textContent).toContain(
+      '62% direct fit',
+    );
   });
 });
 

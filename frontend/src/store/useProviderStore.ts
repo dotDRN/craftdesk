@@ -8,6 +8,9 @@ export interface AIProvider {
     base_url?: string;
     default_model: string;
     is_active: boolean;
+    context_window?: number | null;
+    utility_model?: string | null;
+    is_utility?: boolean;
 }
 
 export interface ProviderTestResult {
@@ -27,6 +30,11 @@ interface ProviderStore {
     testResults: Record<string, ProviderTestResult>;
     fetchProviders: () => Promise<void>;
     addProvider: (data: Omit<AIProvider, 'id' | 'is_active'> & { api_key?: string }) => Promise<void>;
+    updateProvider: (
+        id: string,
+        data: Partial<Pick<AIProvider, 'name' | 'base_url' | 'default_model' | 'context_window' | 'utility_model' | 'is_utility'>> & { api_key?: string }
+    ) => Promise<void>;
+    setUtilityProvider: (id: string) => Promise<void>;
     setActiveProvider: (id: string) => Promise<void>;
     deleteProvider: (id: string) => Promise<void>;
     testProvider: (id: string) => Promise<ProviderTestResult | null>;
@@ -53,6 +61,26 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
         set({ loading: true, error: null });
         try {
             await apiClient.post('/providers', data);
+            await get().fetchProviders();
+        } catch (err: any) {
+            set({ error: err.message, loading: false });
+        }
+    },
+
+    updateProvider: async (id, data) => {
+        set({ loading: true, error: null });
+        try {
+            await apiClient.patch(`/providers/${id}`, data);
+            await get().fetchProviders();
+        } catch (err: any) {
+            set({ error: err.message, loading: false });
+        }
+    },
+
+    setUtilityProvider: async (id) => {
+        set({ loading: true, error: null });
+        try {
+            await apiClient.put(`/providers/${id}/utility`);
             await get().fetchProviders();
         } catch (err: any) {
             set({ error: err.message, loading: false });

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.dependencies import get_ai_service, get_db
 from retrieval.chunker import estimate_token_count
 from services.ai_service import AIService
+from services.chat_modes import resolve_chat_mode
 from services.context_assembler import (
     DEFAULT_MODEL_CONTEXT_WINDOW,
     context_assembler,
@@ -20,6 +21,14 @@ from services.orchestrator_service import (
     orchestrator_service,
 )
 from services.project_service import project_service
+from services.prompt_budgeter import (
+    PromptBudgeter,
+    active_stream_tracker,
+    estimate_json_tokens,
+    estimate_messages_tokens,
+    token_calibrator,
+)
+from services.server_tool_executor import server_tool_executor
 from services.web_search_service import web_search_service
 from api.schemas.ai import (
     RewriteRequest,
@@ -27,6 +36,7 @@ from api.schemas.ai import (
     InteractRequest,
     InteractContinueRequest,
 )
+from ai.providers.exceptions import ToolCallingUnsupportedError
 from ai.tools.registry import tool_registry
 from ai.capabilities.registry import REMEMBER_PREFIX_REGEX, parse_memory_statement
 from ai.options import AIRequestOptions
@@ -373,34 +383,44 @@ async def chat_endpoint(
                     ack_msg += " *(Updated and superseded previous rule)*"
                 yield f"data: {json.dumps({'type': 'token', 'content': ack_msg})}\n\n"
 
-                conv = await conversation_service.get_or_create_conversation(
-                    db,
-                    conversation_id=req.conversation_id,
-                    project_id=clean_pid,
-                    title=rag_query[:60],
-                )
-                await conversation_service.append_message(
-                    db,
-                    conversation_id=conv.id,
-                    project_id=clean_pid,
-                    role="user",
-                    content=rag_query,
-                    task_type="remember",
-                    authority_tier="user_confirmed",
-                    active_document_path=req.active_doc_path,
-                )
-                saved_msg = await conversation_service.append_message(
-                    db,
-                    conversation_id=conv.id,
-                    project_id=clean_pid,
-                    role="assistant",
-                    content=ack_msg,
-                    task_type="remember",
-                    authority_tier="user_confirmed",
-                    active_document_path=req.active_doc_path,
-                )
-                await db.commit()
-                yield f"data: {json.dumps({'type': 'done', 'conversation_id': conv.id, 'message_id': saved_msg.id})}\n\n"
+                saved_msg_id = None
+                resolved_conv_id = None
+                if not req.is_temporary:
+                    conv = await conversation_service.get_or_create_conversation(
+                        db,
+                        conversation_id=req.conversation_id,
+                        project_id=clean_pid,
+                        title=rag_query[:60],
+                    )
+                    await conversation_service.append_message(
+                        db,
+                        conversation_id=conv.id,
+                        project_id=clean_pid,
+                        role="user",
+                        content=rag_query,
+                        task_type="remember",
+                        authority_tier="user_confirmed",
+                        active_document_path=req.active_doc_path,
+                    )
+                    saved_msg = await conversation_service.append_message(
+                        db,
+                        conversation_id=conv.id,
+                        project_id=clean_pid,
+                        role="assistant",
+                        content=ack_msg,
+                        task_type="remember",
+                        authority_tier="user_confirmed",
+                        active_document_path=req.active_doc_path,
+                    )
+                    resolved_conv_id = conv.id
+                    saved_msg_id = saved_msg.id
+                    await db.commit()
+                done_payload: dict[str, object] = {"type": "done"}
+                if resolved_conv_id:
+                    done_payload["conversation_id"] = resolved_conv_id
+                if saved_msg_id:
+                    done_payload["message_id"] = saved_msg_id
+                yield f"data: {json.dumps(done_payload)}\n\n"
             except Exception as exc:
                 yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
@@ -421,15 +441,48 @@ async def chat_endpoint(
 
     assembled = None
     effective_context = req.context
+    has_explicit_attachments = bool(
+        (req.context and req.context.strip())
+        or (req.temporary_context and req.temporary_context.strip())
+    )
+    mode_spec = resolve_chat_mode(
+        req.chat_mode,
+        rag_query,
+        has_attachments=has_explicit_attachments,
+    )
 
     web_results = None
-    if req.allow_web_search:
+    if bool(req.allow_web_search or mode_spec.force_web_search):
         distilled_q = web_search_service.distill_query(rag_query)
         web_results = await web_search_service.search(distilled_q, max_results=4)
 
-    num_ctx = DEFAULT_MODEL_CONTEXT_WINDOW
-    response_reserve = 2048
-    usable_input_budget = num_ctx - response_reserve
+    provider_cfg = (
+        await ai_service.get_active_provider_config()
+        if hasattr(ai_service, "get_active_provider_config")
+        else None
+    )
+    num_ctx = (
+        ai_service.resolve_context_window(provider_cfg, provider)
+        if hasattr(ai_service, "resolve_context_window")
+        else DEFAULT_MODEL_CONTEXT_WINDOW
+    )
+    provider_key = token_calibrator.provider_key(provider)
+    openai_tools = (
+        tool_registry.to_openai_tools(categories=["memory_read"])
+        if has_project
+        else []
+    )
+    tool_schema_tokens = (
+        estimate_json_tokens(openai_tools, provider_key=provider_key)
+        if openai_tools
+        else 0
+    )
+
+    chat_alloc = PromptBudgeter.allocate_chat_budgets(
+        context_window=num_ctx,
+        has_attachments=has_explicit_attachments,
+        tool_schema_tokens=tool_schema_tokens,
+    )
 
     raw_non_system_messages = [
         {"role": m.role, "content": m.content}
@@ -437,27 +490,48 @@ async def chat_endpoint(
         if m.role != "system"
     ]
 
+    existing_conv = None
+    if not req.is_temporary and req.conversation_id and req.conversation_id.strip():
+        existing_conv = await conversation_service.get_conversation(
+            db,
+            req.conversation_id.strip(),
+            project_id=req.project_id if has_project else None,
+        )
+
+    summarized_offset = (
+        int(existing_conv.summarized_up_to_seq or 0) if existing_conv else 0
+    )
+    if 0 < summarized_offset < len(raw_non_system_messages):
+        unsummarized_raw = raw_non_system_messages[summarized_offset:]
+    else:
+        unsummarized_raw = raw_non_system_messages
+
+    raw_unsummarized_tokens = estimate_messages_tokens(
+        unsummarized_raw, provider_key=provider_key
+    )
+    needs_compaction = bool(
+        not req.is_temporary
+        and has_project
+        and len(unsummarized_raw) > 6
+        and raw_unsummarized_tokens >= int(chat_alloc.history_budget * 0.70)
+    )
+
     has_document_context = bool(
         has_project
-        or (req.context and req.context.strip())
+        or has_explicit_attachments
         or (req.active_document_excerpt and req.active_document_excerpt.strip())
         or web_results
     )
-    history_cap = 3000 if has_document_context else int(usable_input_budget * 0.75)
-    non_system_messages = trim_chat_history_to_budget(
-        raw_non_system_messages, max_tokens=history_cap
+    context_budget = max(
+        3500,
+        chat_alloc.static_prefix_budget + chat_alloc.rag_and_attachments_budget,
     )
-    history_tokens = sum(
-        estimate_token_count(m.get("content", "")) + 6 for m in non_system_messages
-    )
-    context_budget = max(3500, usable_input_budget - history_tokens - 350)
 
     if (
         has_project
-        or (req.context and req.context.strip())
+        or has_explicit_attachments
         or (req.active_document_excerpt and req.active_document_excerpt.strip())
         or web_results
-        or (req.conversation_id and req.conversation_id.strip())
     ):
         embed_fn = getattr(provider, "embed", None)
         active_range = (
@@ -472,131 +546,330 @@ async def chat_endpoint(
             query=rag_query,
             project_id=req.project_id if has_project else None,
             explicit_context=req.context,
+            temporary_context=req.temporary_context,
             active_doc_path=req.active_doc_path,
             active_range=active_range,
             embed_fn=embed_fn,
             active_document_excerpt=req.active_document_excerpt,
-            conversation_id=req.conversation_id,
+            conversation_id=None if req.is_temporary else req.conversation_id,
             web_results=web_results,
             max_token_budget=context_budget,
-            existing_message_contents=[m["content"] for m in non_system_messages],
+            existing_message_contents=[m["content"] for m in unsummarized_raw],
             context_window=num_ctx,
+            include_recent_chat=False,
         )
         has_attachments = bool(assembled.attached_files_block)
         effective_context = (
             assembled.system_context
             if has_attachments
-            else (assembled.formatted_context or req.context or None)
+            else (assembled.formatted_context or req.context or req.temporary_context or None)
         )
     else:
         has_attachments = False
 
-    system_parts = []
-    if effective_context:
-        max_ctx_chars = 48000 if assembled is not None else 12000
-        bounded_context = ai_service.prompt_builder.truncate_context(
-            effective_context, max_chars=max_ctx_chars
-        )
-        if bounded_context:
-            system_parts.append(UNIVERSAL_SYSTEM_PROMPT)
-            system_parts.append(f"Context:\n{bounded_context}")
-    elif req.active_document_excerpt and req.active_document_excerpt.strip():
-        doc_label = req.active_doc_path or "Active Document"
-        system_parts.append(UNIVERSAL_SYSTEM_PROMPT)
-        system_parts.append(
-            f"Active Document ({doc_label}):\n{req.active_document_excerpt.strip()[:6000]}"
-        )
-
-    for m in req.messages:
-        if m.role == "system":
-            system_parts.append(m.content)
-
-    system_prompt = "\n\n".join(system_parts) if system_parts else None
-
-    if assembled and assembled.attached_files_block:
-        non_system_messages = sanitize_chat_history_for_attachments(
-            non_system_messages, True
-        )
-        for idx in range(len(non_system_messages) - 1, -1, -1):
-            if non_system_messages[idx]["role"] == "user":
-                non_system_messages[idx] = {
-                    "role": "user",
-                    "content": format_user_message_with_attachments(
-                        non_system_messages[idx]["content"],
-                        assembled.attached_files_block,
-                        assembled.attached_filenames,
-                    ),
-                }
-                break
-
-    if not non_system_messages:
-        prompt = ""
-    elif len(non_system_messages) == 1 and non_system_messages[0]["role"] == "user":
-        prompt = non_system_messages[0]["content"]
-    else:
-        prompt = "\n\n".join(
-            f"{m['role'].capitalize()}: {m['content']}" for m in non_system_messages
-        )
-
     if req.temperature is not None:
         temperature = req.temperature
+    elif mode_spec.is_explicit:
+        temperature = mode_spec.default_temperature
     elif has_document_context or has_attachments:
         temperature = 0.25
     else:
         temperature = 0.7
 
-    prompt_tokens = (
-        (estimate_token_count(system_prompt) + 6 if system_prompt else 0)
-        + sum(estimate_token_count(m.get("content", "")) + 6 for m in non_system_messages)
-    )
-    usage_percent = round(min(100.0, (prompt_tokens / num_ctx) * 100.0), 1)
-    coverage_percent = assembled.coverage_percent if assembled is not None else 100.0
-    is_truncated = assembled.truncated if assembled is not None else False
-    file_coverage = assembled.file_coverage if assembled is not None else []
-    context_tokens = assembled.total_tokens if assembled is not None else 0
+    explicit_system_msgs = [m.content for m in req.messages if m.role == "system" and m.content.strip()]
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
+
+        working_history = list(unsummarized_raw)
+        rolling_summary = (
+            (existing_conv.rolling_summary or "").strip() if existing_conv else ""
+        )
+
+        if needs_compaction and has_project:
+            yield f"data: {json.dumps({'type': 'status', 'phase': 'compacting', 'message': 'Compacting earlier turns...'})}\n\n"
+            comp_conv = existing_conv or await conversation_service.get_or_create_conversation(
+                db,
+                conversation_id=req.conversation_id,
+                project_id=req.project_id,
+                title=user_msgs[0][:60] if user_msgs else "Conversation",
+            )
+            utility_provider = (
+                await ai_service.get_utility_provider()
+                if hasattr(ai_service, "get_utility_provider")
+                else provider
+            )
+            to_compact = working_history[:-6]
+            rolling_summary = (
+                await conversation_service.compact_conversation_history(
+                    db,
+                    comp_conv,
+                    to_compact,
+                    utility_provider=utility_provider,
+                    summarized_count_override=summarized_offset + len(to_compact),
+                )
+            ).strip()
+            working_history = working_history[-6:]
+
+        non_system_messages = trim_chat_history_to_budget(
+            working_history, max_tokens=chat_alloc.history_budget
+        )
+        history_tokens = estimate_messages_tokens(
+            non_system_messages, provider_key=provider_key
+        )
+
+        if assembled and assembled.attached_files_block:
+            non_system_messages = sanitize_chat_history_for_attachments(
+                non_system_messages, True
+            )
+            for idx in range(len(non_system_messages) - 1, -1, -1):
+                if non_system_messages[idx]["role"] == "user":
+                    non_system_messages[idx] = {
+                        "role": "user",
+                        "content": format_user_message_with_attachments(
+                            non_system_messages[idx]["content"],
+                            assembled.attached_files_block,
+                            assembled.attached_filenames,
+                        ),
+                    }
+                    break
+
+        # Build strictly prefix-stable 3-zone system_prompt:
+        # Zone 1: Role + Mode + Static Prefix (Rules, Always-On Canon, Tier 0 Manifest, Permanent Pins) + Custom System
+        # Zone 2: Semi-Stable Middle (Rolling Thread Summary)
+        # Zone 3: Volatile Tail (Attachment Manifest + Volatile RAG/Temp/Focus Context)
+        zone1_parts: list[str] = []
+        zone2_parts: list[str] = []
+        zone3_parts: list[str] = []
+
+        if assembled is not None:
+            zone1_parts.append(UNIVERSAL_SYSTEM_PROMPT)
+            if mode_spec.is_explicit or mode_spec.name != "ask":
+                zone1_parts.append(mode_spec.system_instruction)
+            if assembled.static_prefix_context and assembled.static_prefix_context.strip():
+                zone1_parts.append(assembled.static_prefix_context.strip())
+            elif effective_context and not assembled.volatile_context:
+                bounded_fallback = ai_service.prompt_builder.truncate_context(
+                    effective_context, max_chars=48000
+                )
+                if bounded_fallback:
+                    zone1_parts.append(f"Context:\n{bounded_fallback}")
+            zone1_parts.extend(explicit_system_msgs)
+
+            if rolling_summary:
+                zone2_parts.append(f"=== EARLIER THREAD SUMMARY ===\n{rolling_summary}")
+
+            if assembled.attached_files_block:
+                manifest_names = (
+                    ", ".join(assembled.attached_filenames)
+                    if assembled.attached_filenames
+                    else "attached documents"
+                )
+                zone3_parts.append(
+                    f"=== ATTACHED & PINNED CONTEXT FILES (PROVIDED IN USER MESSAGE) ===\n"
+                    f"Included files: {manifest_names}"
+                )
+            if assembled.volatile_context and assembled.volatile_context.strip():
+                bounded_volatile = ai_service.prompt_builder.truncate_context(
+                    assembled.volatile_context, max_chars=48000
+                )
+                if bounded_volatile:
+                    zone3_parts.append(bounded_volatile)
+        elif effective_context:
+            bounded_context = ai_service.prompt_builder.truncate_context(
+                effective_context, max_chars=12000
+            )
+            if bounded_context:
+                zone1_parts.append(UNIVERSAL_SYSTEM_PROMPT)
+                if mode_spec.is_explicit or mode_spec.name != "ask":
+                    zone1_parts.append(mode_spec.system_instruction)
+                zone1_parts.extend(explicit_system_msgs)
+                if rolling_summary:
+                    zone2_parts.append(f"=== EARLIER THREAD SUMMARY ===\n{rolling_summary}")
+                zone3_parts.append(f"Context:\n{bounded_context}")
+        elif req.active_document_excerpt and req.active_document_excerpt.strip():
+            doc_label = req.active_doc_path or "Active Document"
+            zone1_parts.append(UNIVERSAL_SYSTEM_PROMPT)
+            if mode_spec.is_explicit or mode_spec.name != "ask":
+                zone1_parts.append(mode_spec.system_instruction)
+            zone1_parts.extend(explicit_system_msgs)
+            if rolling_summary:
+                zone2_parts.append(f"=== EARLIER THREAD SUMMARY ===\n{rolling_summary}")
+            zone3_parts.append(
+                f"Active Document ({doc_label}):\n{req.active_document_excerpt.strip()[:6000]}"
+            )
+        else:
+            if mode_spec.is_explicit or mode_spec.name != "ask" or explicit_system_msgs or rolling_summary:
+                if mode_spec.is_explicit or mode_spec.name != "ask":
+                    zone1_parts.append(mode_spec.system_instruction)
+                zone1_parts.extend(explicit_system_msgs)
+                if rolling_summary:
+                    zone2_parts.append(f"=== EARLIER THREAD SUMMARY ===\n{rolling_summary}")
+
+        system_parts = zone1_parts + zone2_parts + zone3_parts
+        system_prompt = "\n\n".join(p for p in system_parts if p and p.strip()) or None
+
+        if not non_system_messages:
+            prompt = ""
+        elif len(non_system_messages) == 1 and non_system_messages[0]["role"] == "user":
+            prompt = non_system_messages[0]["content"]
+        else:
+            prompt = "\n\n".join(
+                f"{m['role'].capitalize()}: {m['content']}" for m in non_system_messages
+            )
+
+        prompt_tokens = (
+            (estimate_token_count(system_prompt) + 6 if system_prompt else 0)
+            + history_tokens
+            + tool_schema_tokens
+        )
+        usage_percent = round(min(100.0, (prompt_tokens / max(1, num_ctx)) * 100.0), 1)
+        coverage_percent = assembled.coverage_percent if assembled is not None else 100.0
+        is_truncated = assembled.truncated if assembled is not None else False
+        file_coverage = assembled.file_coverage if assembled is not None else []
+        context_tokens = assembled.total_tokens if assembled is not None else 0
+
         if req.include_context_usage:
             yield f"data: {json.dumps({'type': 'context_usage', 'prompt_tokens': prompt_tokens, 'context_tokens': context_tokens, 'history_tokens': history_tokens, 'context_window': num_ctx, 'usage_percent': usage_percent, 'coverage_percent': coverage_percent, 'truncated': is_truncated, 'file_coverage': file_coverage})}\n\n"
         if has_project and assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'prompt_tokens': prompt_tokens, 'context_window': num_ctx, 'usage_percent': usage_percent, 'coverage_percent': coverage_percent, 'truncated': is_truncated, 'file_coverage': file_coverage})}\n\n"
         if web_results:
             yield f"data: {json.dumps({'type': 'web_sources', 'results': [w.to_dict() for w in web_results]})}\n\n"
+
         collected_tokens: list[str] = []
         stream_iter = None
         try:
-            chat_options = AIRequestOptions(
-                temperature=temperature, num_ctx=num_ctx, think=False
-            )
-            if hasattr(provider, "chat_stream"):
-                chat_messages = []
-                if system_prompt:
-                    chat_messages.append({"role": "system", "content": system_prompt})
-                chat_messages.extend(non_system_messages)
-                stream_iter = provider.chat_stream(
-                    chat_messages,
-                    options=chat_options,
-                )
-            else:
-                stream_iter = provider.generate_stream(
-                    prompt,
-                    system_prompt=system_prompt,
-                    options=chat_options,
-                )
+            chat_messages: list[dict[str, object]] = []
+            if system_prompt:
+                chat_messages.append({"role": "system", "content": system_prompt})
+            chat_messages.extend(non_system_messages)
 
-            async for token in stream_iter:
-                if await request.is_disconnected():
-                    return
-                collected_tokens.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            reported_prompt_tokens: int | None = None
+            used_tools_stream = False
+            fallback_to_plain = False
+
+            if has_project and openai_tools and hasattr(provider, "chat_with_tools_stream"):
+                used_tools_stream = True
+                loop_messages = list(chat_messages)
+                for _step in range(3):
+                    step_text: list[str] = []
+                    step_tool_calls: list[dict[str, object]] = []
+                    tool_opts = AIRequestOptions(
+                        temperature=temperature,
+                        num_ctx=num_ctx,
+                        think=False,
+                        tools=openai_tools,
+                    )
+                    try:
+                        async with active_stream_tracker.track():
+                            stream_iter = provider.chat_with_tools_stream(
+                                loop_messages, openai_tools, options=tool_opts
+                            )
+                            async for ev in stream_iter:
+                                if await request.is_disconnected():
+                                    return
+                                ev_type = getattr(ev, "type", "")
+                                if ev_type == "text" and getattr(ev, "text", ""):
+                                    step_text.append(ev.text)
+                                    collected_tokens.append(ev.text)
+                                    yield f"data: {json.dumps({'type': 'token', 'content': ev.text})}\n\n"
+                                elif ev_type == "tool_call" and getattr(ev, "tool_name", ""):
+                                    step_tool_calls.append(
+                                        {
+                                            "id": getattr(ev, "tool_call_id", "") or f"call_{len(step_tool_calls)+1}",
+                                            "name": ev.tool_name,
+                                            "arguments": getattr(ev, "arguments", None) or {},
+                                        }
+                                    )
+                                elif ev_type == "usage" and getattr(ev, "prompt_tokens", None):
+                                    reported_prompt_tokens = int(ev.prompt_tokens)
+                    except ToolCallingUnsupportedError:
+                        fallback_to_plain = True
+                        break
+                    finally:
+                        if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                            try:
+                                await stream_iter.aclose()
+                            except Exception:
+                                pass
+                        stream_iter = None
+
+                    if not step_tool_calls:
+                        break
+
+                    loop_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "".join(step_text),
+                            "tool_calls": [
+                                {
+                                    "id": tc["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc["name"],
+                                        "arguments": json.dumps(tc["arguments"]),
+                                    },
+                                }
+                                for tc in step_tool_calls
+                            ],
+                        }
+                    )
+                    for tc in step_tool_calls:
+                        tc_name = str(tc["name"])
+                        status_msg = f"Checking {tc_name.replace('_', ' ')}..."
+                        yield f"data: {json.dumps({'type': 'status', 'phase': 'tool', 'message': status_msg})}\n\n"
+                        result_str = await server_tool_executor.execute(
+                            session=db,
+                            project_id=req.project_id or "",
+                            tool_name=tc_name,
+                            arguments=tc["arguments"],  # type: ignore[arg-type]
+                            exclude_conversation_id=req.conversation_id,
+                        )
+                        loop_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "name": tc_name,
+                                "content": result_str,
+                            }
+                        )
+
+            if not used_tools_stream or (fallback_to_plain and not collected_tokens):
+                chat_options = AIRequestOptions(
+                    temperature=temperature, num_ctx=num_ctx, think=False
+                )
+                async with active_stream_tracker.track():
+                    if hasattr(provider, "chat_stream"):
+                        stream_iter = provider.chat_stream(
+                            chat_messages,
+                            options=chat_options,
+                        )
+                    else:
+                        stream_iter = provider.generate_stream(
+                            prompt,
+                            system_prompt=system_prompt,
+                            options=chat_options,
+                        )
+
+                    async for token in stream_iter:
+                        if await request.is_disconnected():
+                            return
+                        collected_tokens.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+
+            if reported_prompt_tokens is None:
+                u = getattr(provider, "last_usage", None)
+                if isinstance(u, dict) and u.get("prompt_tokens"):
+                    reported_prompt_tokens = int(u["prompt_tokens"])
+            if reported_prompt_tokens:
+                token_calibrator.record_actual(provider_key, prompt_tokens, reported_prompt_tokens)
 
             if await request.is_disconnected():
                 return
 
-            resolved_conv_id = req.conversation_id
+            resolved_conv_id = None if req.is_temporary else req.conversation_id
             saved_msg_id = None
-            if (req.conversation_id or req.project_id) and user_msgs:
+            if not req.is_temporary and (req.conversation_id or req.project_id) and user_msgs:
                 conv = await conversation_service.get_or_create_conversation(
                     db,
                     conversation_id=req.conversation_id,
@@ -619,7 +892,7 @@ async def chat_endpoint(
                     project_id=req.project_id,
                     role="user",
                     content=user_msgs[-1],
-                    task_type="answer",
+                    task_type=mode_spec.name,
                     active_document_path=req.active_doc_path,
                 )
                 asst_msg = await conversation_service.append_message(
@@ -628,17 +901,17 @@ async def chat_endpoint(
                     project_id=req.project_id,
                     role="assistant",
                     content="".join(collected_tokens),
-                    task_type="answer",
+                    task_type=mode_spec.name,
                     active_document_path=req.active_doc_path,
                     context_receipt=receipt_dict,
                 )
                 saved_msg_id = asst_msg.id
                 await db.commit()
 
-            done_evt = {"type": "done"}
-            if resolved_conv_id:
+            done_evt: dict[str, object] = {"type": "done"}
+            if resolved_conv_id and not req.is_temporary:
                 done_evt["conversation_id"] = resolved_conv_id
-            if saved_msg_id:
+            if saved_msg_id and not req.is_temporary:
                 done_evt["message_id"] = saved_msg_id
             yield f"data: {json.dumps(done_evt)}\n\n"
         except (asyncio.CancelledError, GeneratorExit):

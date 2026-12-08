@@ -16,6 +16,11 @@ class ConversationCreateRequest(BaseModel):
     title: str = "New Conversation"
 
 
+class ConversationUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    project_id: Optional[str] = None
+
+
 class MessageAppendRequest(BaseModel):
     role: str = Field(..., pattern="^(system|user|assistant)$")
     content: str
@@ -75,10 +80,13 @@ async def create_or_resolve_conversation(
 @router.get("/{conversation_id}/messages", status_code=status.HTTP_200_OK)
 async def get_conversation_messages(
     conversation_id: str,
+    project_id: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    conv = await conversation_service.get_conversation(session=db, conversation_id=conversation_id)
+    conv = await conversation_service.get_conversation(
+        session=db, conversation_id=conversation_id, project_id=project_id
+    )
     if not conv:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -145,13 +153,58 @@ async def append_conversation_message(
     }
 
 
+@router.patch("/{conversation_id}", status_code=status.HTTP_200_OK)
+async def rename_conversation(
+    conversation_id: str,
+    payload: ConversationUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    conv = await conversation_service.rename_conversation(
+        session=db,
+        conversation_id=conversation_id,
+        title=payload.title,
+        project_id=payload.project_id,
+    )
+    if not conv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversation '{conversation_id}' not found",
+        )
+    return {
+        "id": conv.id,
+        "project_id": conv.project_id,
+        "title": conv.title,
+        "updated_at": conv.updated_at,
+    }
+
+
+@router.delete("/{conversation_id}/messages", status_code=status.HTTP_200_OK)
+async def clear_conversation_messages(
+    conversation_id: str,
+    project_id: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    cleared = await conversation_service.clear_conversation_messages(
+        session=db,
+        conversation_id=conversation_id,
+        project_id=project_id,
+    )
+    if not cleared:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversation '{conversation_id}' not found",
+        )
+    return {"success": True, "id": conversation_id}
+
+
 @router.delete("/{conversation_id}", status_code=status.HTTP_200_OK)
 async def delete_conversation(
     conversation_id: str,
+    project_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     deleted = await conversation_service.delete_conversation(
-        session=db, conversation_id=conversation_id
+        session=db, conversation_id=conversation_id, project_id=project_id
     )
     if not deleted:
         raise HTTPException(

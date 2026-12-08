@@ -52,8 +52,15 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     useContextStore.getState().clearContext();
     useProviderStore.setState({ providers: [], loading: false, error: null });
     useWorkspaceStore.setState({
-      rootFolder: null,
-      rootHandle: null,
+      activeProjectId: 'proj-phase6',
+      rootFolder: {
+        path: '',
+        name: 'Phase6Novel',
+        handle: {} as any,
+        parentHandle: null,
+        children: [],
+      },
+      rootHandle: {} as any,
       openTabs: [makeTab('Chapter 1.md', 'Alpha beta gamma'), makeTab('Chapter 2.md', 'Delta')],
       activeTabPath: 'Chapter 1.md',
       loading: false,
@@ -67,6 +74,10 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     root = createRoot(container);
     await act(async () => {
       root.render(<App />);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="paper-sheet"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="chat-input"]')).not.toBeNull();
     });
   });
 

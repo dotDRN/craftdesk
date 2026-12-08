@@ -9,6 +9,7 @@ import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 
 export interface WorkspaceContextSnapshot {
   pinnedContext: string;
+  temporaryContext: string;
   activeTabPath: string | null;
   activeDocumentExcerpt: string;
   otherOpenTabsContext: string;
@@ -22,7 +23,13 @@ export function buildWorkspaceContext(options?: {
   const proseMode = options?.proseMode ?? 'prose';
   const activeEditor = options?.activeEditor ?? null;
 
-  const pinnedContext = useContextStore.getState().getCompiledContext();
+  const ctxStoreState = useContextStore.getState();
+  const pinnedContext = ctxStoreState.getCompiledPermanentContext
+    ? ctxStoreState.getCompiledPermanentContext()
+    : ctxStoreState.getCompiledContext();
+  const temporaryContext = ctxStoreState.getCompiledTemporaryContext
+    ? ctxStoreState.getCompiledTemporaryContext()
+    : '';
   const wsState = useWorkspaceStore.getState();
   const activeTabPath = wsState.activeTabPath;
   const openTabs = wsState.openTabs;
@@ -88,6 +95,7 @@ export function buildWorkspaceContext(options?: {
 
   return {
     pinnedContext,
+    temporaryContext,
     activeTabPath,
     activeDocumentExcerpt,
     otherOpenTabsContext,

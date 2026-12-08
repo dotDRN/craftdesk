@@ -14,27 +14,69 @@ class AIService:
         self.provider_repo = provider_repo
         self.prompt_builder = PromptBuilder()
 
-    async def _get_active_provider_instance(self) -> BaseAIProvider:
-        provider_config = await self.provider_repo.get_active()
-        if not provider_config:
-            raise ValueError("No active AI provider configured.")
-
+    def _build_provider_instance(
+        self, provider_config, model_override: Optional[str] = None
+    ) -> BaseAIProvider:
+        model_name = (model_override or "").strip() or provider_config.default_model
         if provider_config.provider_type == "ollama":
             return OllamaProvider(
                 base_url=provider_config.base_url or "",
-                model=provider_config.default_model,
+                model=model_name,
             )
         elif provider_config.provider_type == "openai_compatible":
             return OpenAICompatibleProvider(
                 base_url=provider_config.base_url or "",
                 api_key=decrypt_api_key(provider_config.api_key) or "",
-                model=provider_config.default_model,
+                model=model_name,
             )
         else:
             raise ValueError(f"Unknown provider type: {provider_config.provider_type}")
 
+    async def _get_active_provider_instance(self) -> BaseAIProvider:
+        provider_config = await self.provider_repo.get_active()
+        if not provider_config:
+            raise ValueError("No active AI provider configured.")
+        return self._build_provider_instance(provider_config)
+
+    async def get_active_provider_config(self):
+        return await self.provider_repo.get_active()
+
     async def get_active_provider(self) -> BaseAIProvider:
         return await self._get_active_provider_instance()
+
+    async def get_utility_provider(self) -> BaseAIProvider:
+        """Resolves the utility model provider:
+        1. Explicit utility provider (`is_utility=True`) using its `utility_model or default_model`.
+        2. Active provider with `utility_model` override if configured.
+        3. Active provider default model.
+        """
+        utility_cfg = await self.provider_repo.get_utility()
+        if utility_cfg is not None:
+            return self._build_provider_instance(
+                utility_cfg, model_override=utility_cfg.utility_model
+            )
+        active_cfg = await self.provider_repo.get_active()
+        if not active_cfg:
+            raise ValueError("No active AI provider configured.")
+        return self._build_provider_instance(
+            active_cfg, model_override=active_cfg.utility_model
+        )
+
+    def resolve_context_window(
+        self, provider_config: Any = None, provider: Any = None
+    ) -> int:
+        if provider_config is not None:
+            cfg_ctx = getattr(provider_config, "context_window", None)
+            if isinstance(cfg_ctx, int) and cfg_ctx >= 2048:
+                return cfg_ctx
+        if provider is not None and hasattr(provider, "infer_context_window"):
+            try:
+                inferred = int(provider.infer_context_window())
+                if inferred >= 2048:
+                    return inferred
+            except Exception:
+                pass
+        return 12288
 
     async def validate_active_provider(self) -> bool:
         try:

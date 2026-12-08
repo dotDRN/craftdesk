@@ -372,6 +372,8 @@ class AssembledContext:
     attached_files_block: str = ""
     attached_filenames: List[str] = field(default_factory=list)
     system_context: str = ""
+    static_prefix_context: str = ""
+    volatile_context: str = ""
     context_window: int = DEFAULT_MODEL_CONTEXT_WINDOW
     coverage_percent: float = 100.0
     truncated: bool = False
@@ -404,10 +406,13 @@ class ContextAssembler:
         project_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         explicit_context: Optional[str] = None,
+        temporary_context: Optional[str] = None,
         active_doc_path: Optional[str] = None,
         active_range: Optional[tuple[int, int]] = None,
         active_document_excerpt: Optional[str] = None,
         include_recent_chat: bool = True,
+        include_project_manifest: bool = True,
+        skip_active_doc_excerpt: bool = False,
         web_results: Optional[List[WebSearchResultItem]] = None,
         top_k: int = 6,
         max_token_budget: Optional[int] = None,
@@ -419,6 +424,8 @@ class ContextAssembler:
         used_tokens = 0
         sections: List[str] = []
         system_sections: List[str] = []
+        static_prefix_sections: List[str] = []
+        volatile_sections: List[str] = []
         sources: List[ContextSourceCitation] = []
         retrieval_mode = "explicit_only"
         resolved_conv_id = conversation_id
@@ -435,11 +442,179 @@ class ContextAssembler:
                 if fname not in attached_filenames:
                     attached_filenames.append(fname)
 
-        # Tier 1A: Explicit Context (surrounding text or manually attached files)
-        if explicit_context and explicit_context.strip():
-            cleaned_explicit = sanitize_indexable_content(explicit_context).strip()
+        # Tier 0 & Project Rules (Zone 1 Static Prefix — deterministic, cacheable across turns)
+        workspace_docs: List[WorkspaceDocument] = []
+        if session is not None and project_id and project_id.strip():
+            clean_pid = project_id.strip()
+            try:
+                proj_obj = await project_service.get_project(session, clean_pid)
+                if (
+                    proj_obj
+                    and proj_obj.system_instructions
+                    and proj_obj.system_instructions.strip()
+                ):
+                    inst_block = (
+                        "=== PROJECT WRITING RULES ===\n"
+                        f"{proj_obj.system_instructions.strip()}"
+                    )
+                    inst_tokens = estimate_token_count(inst_block)
+                    if used_tokens + inst_tokens <= budget:
+                        sections.append(inst_block)
+                        system_sections.append(inst_block)
+                        static_prefix_sections.append(inst_block)
+                        used_tokens += inst_tokens
+                        structured_packet.project_rules = proj_obj.system_instructions.strip()
+
+                docs_res = await session.execute(
+                    select(WorkspaceDocument)
+                    .where(WorkspaceDocument.project_id == clean_pid)
+                    .order_by(WorkspaceDocument.relative_path.asc())
+                )
+                workspace_docs = list(docs_res.scalars().all())
+                if workspace_docs:
+                    inv_lines = [
+                        f"- {d.relative_path} (filename: {d.filename}, format: {d.format_ext}, {d.word_count} words)"
+                        + (" [CURRENTLY OPEN TAB]" if d.relative_path == active_doc_path else "")
+                        for d in workspace_docs
+                    ]
+                    structured_packet.workspace_inventory = inv_lines
+                    if include_project_manifest and hasattr(project_service, "build_project_manifest"):
+                        manifest_text = await project_service.build_project_manifest(
+                            session, clean_pid, max_tokens=min(1200, max(300, int(budget * 0.14)))
+                        )
+                    else:
+                        manifest_text = "\n".join(inv_lines)
+                    if manifest_text:
+                        inv_block = (
+                            f"=== WORKSPACE DOCUMENT INVENTORY ({len(workspace_docs)} files indexed) ===\n"
+                            + manifest_text
+                        )
+                        inv_tokens = estimate_token_count(inv_block)
+                        if used_tokens + inv_tokens <= budget:
+                            sections.append(inv_block)
+                            system_sections.append(inv_block)
+                            static_prefix_sections.append(inv_block)
+                            used_tokens += inv_tokens
+                            structured_packet.tier0_manifest = manifest_text
+            except Exception:
+                pass
+
+        # Tier 1C: Persistent SQLite Project Context Pins (Zone 1 Static Prefix — deterministic slicing, NEVER query-ranked!)
+        if session is not None and project_id and project_id.strip():
+            clean_pin_pid = project_id.strip()
+            try:
+                pins = await project_service.list_pins(session, clean_pin_pid)
+                pin_blocks: List[str] = []
+                static_pin_cap = max(400, int(budget * 0.35))
+                pin_used_tokens = 0
+                for p in pins:
+                    stripped_rel = p.relative_path.replace("external://", "")
+                    pin_basename = stripped_rel.rsplit("/", 1)[-1]
+                    if explicit_context and (
+                        p.relative_path in explicit_context
+                        or f"=== FILE: {pin_basename} ===" in explicit_context
+                    ):
+                        continue
+
+                    raw_pin_content = (p.external_content or "").strip()
+                    if not raw_pin_content and not p.is_external:
+                        chunk_stmt = (
+                            select(DocumentChunk.content)
+                            .join(
+                                WorkspaceDocument,
+                                DocumentChunk.document_id == WorkspaceDocument.id,
+                            )
+                            .where(
+                                WorkspaceDocument.project_id == clean_pin_pid,
+                                WorkspaceDocument.relative_path == p.relative_path,
+                            )
+                            .order_by(DocumentChunk.chunk_index.asc())
+                        )
+                        chunk_rows = (await session.execute(chunk_stmt)).scalars().all()
+                        raw_pin_content = "\n\n".join(
+                            c.strip() for c in chunk_rows if c and c.strip()
+                        )
+
+                    pin_content = sanitize_indexable_content(raw_pin_content).strip()
+                    if not pin_content:
+                        continue
+
+                    remaining_for_pin = min(budget - used_tokens, static_pin_cap - pin_used_tokens)
+                    if remaining_for_pin <= 120:
+                        break
+                    pin_tok_total = estimate_token_count(pin_content)
+                    if pin_tok_total <= remaining_for_pin - 20:
+                        selected_pin = pin_content
+                        inc_chars = len(pin_content)
+                        tot_chars = inc_chars
+                        pin_truncated = False
+                    else:
+                        # Deterministic prefix slice for KV/BYOK cache stability (never query-dependent in Zone 1)
+                        char_cap = max(240, (remaining_for_pin - 45) * 3)
+                        selected_pin = (
+                            pin_content[:char_cap].rstrip()
+                            + f'\n\n[... truncated deterministic prefix of "{pin_basename}"; query or read_file for later sections ...]'
+                        )
+                        inc_chars = min(len(pin_content), char_cap)
+                        tot_chars = len(pin_content)
+                        pin_truncated = True
+
+                    cov_pct = (
+                        100.0
+                        if not pin_truncated
+                        else round(min(99.9, (inc_chars / max(1, tot_chars)) * 100.0), 1)
+                    )
+                    file_coverage.append(
+                        {
+                            "name": pin_basename,
+                            "included_chars": inc_chars,
+                            "total_chars": tot_chars,
+                            "coverage_percent": cov_pct,
+                            "truncated": pin_truncated,
+                        }
+                    )
+                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{selected_pin}"
+                    p_tokens = estimate_token_count(p_text)
+
+                    pin_blocks.append(p_text)
+                    used_tokens += p_tokens
+                    pin_used_tokens += p_tokens
+                    structured_packet.static_pinned_sources.append(
+                        AttachedSourceItem(
+                            name=pin_basename,
+                            content=selected_pin,
+                            truncated=pin_truncated,
+                            coverage_percent=cov_pct,
+                        )
+                    )
+                    sources.append(
+                        ContextSourceCitation(
+                            source_type="pin",
+                            label=f"Pinned: {p.relative_path}",
+                            relative_path=p.relative_path,
+                            token_count=p_tokens,
+                            preview=selected_pin[:140],
+                        )
+                    )
+                if pin_blocks:
+                    joined_pins = "\n\n".join(pin_blocks)
+                    sections.append(joined_pins)
+                    static_prefix_sections.append(joined_pins)
+                    attached_parts.append(joined_pins)
+                    _append_attached_names(joined_pins)
+            except Exception:
+                pass
+
+        # Tier 1A: Explicit & Temporary Context (surrounding text or manually attached files -> Zone 3 Volatile)
+        combined_temp_explicit = "\n\n".join(
+            part.strip()
+            for part in (explicit_context, temporary_context)
+            if part and part.strip()
+        )
+        if combined_temp_explicit:
+            cleaned_explicit = sanitize_indexable_content(combined_temp_explicit).strip()
             blocks = _split_explicit_context_blocks(cleaned_explicit)
-            explicit_cap = int(budget * 0.75)
+            explicit_cap = max(300, min(budget - used_tokens, int(budget * 0.75)))
 
             file_blocks = [b for b in blocks if b[3]]
             non_file_blocks = [b for b in blocks if not b[3]]
@@ -449,7 +624,7 @@ class ContextAssembler:
             for _hdr, body, _name, _is_file in non_file_blocks:
                 b_tok = estimate_token_count(body)
                 if b_tok > remaining_explicit and remaining_explicit > 100:
-                    body = body[: remaining_explicit * 4] + "\n[... truncated]"
+                    body = body[: remaining_explicit * 3] + "\n[... truncated]"
                     b_tok = estimate_token_count(body)
                 if b_tok <= remaining_explicit:
                     kept_non_file.append(body)
@@ -460,6 +635,7 @@ class ContextAssembler:
                 non_file_joined = "\n\n".join(kept_non_file)
                 sections.append(non_file_joined)
                 system_sections.append(non_file_joined)
+                volatile_sections.append(non_file_joined)
                 structured_packet.surrounding_context = non_file_joined
 
             kept_file_sections: List[str] = []
@@ -505,14 +681,13 @@ class ContextAssembler:
                 used_tokens += final_tok
                 if short_name and short_name not in attached_filenames:
                     attached_filenames.append(short_name)
-                structured_packet.attached_sources.append(
-                    AttachedSourceItem(
-                        name=short_name,
-                        content=selected_body,
-                        truncated=was_truncated,
-                        coverage_percent=cov_pct,
-                    )
+                item = AttachedSourceItem(
+                    name=short_name,
+                    content=selected_body,
+                    truncated=was_truncated,
+                    coverage_percent=cov_pct,
                 )
+                structured_packet.attached_sources.append(item)
 
             if kept_file_sections:
                 joined_files = "\n\n".join(kept_file_sections)
@@ -547,8 +722,8 @@ class ContextAssembler:
                     )
                 )
 
-        # Tier 1B: Active Document Excerpt (when chatting with an open editor tab)
-        if active_document_excerpt and active_document_excerpt.strip():
+        # Tier 1B: Active Document Excerpt (skipped when structured document_blocks already present)
+        if not skip_active_doc_excerpt and active_document_excerpt and active_document_excerpt.strip():
             cleaned_excerpt = sanitize_indexable_content(active_document_excerpt).strip()
             if cleaned_excerpt and (
                 not explicit_context or cleaned_excerpt[:400] not in explicit_context
@@ -578,6 +753,7 @@ class ContextAssembler:
                     )
                     sections.append(doc_header)
                     system_sections.append(doc_header)
+                    volatile_sections.append(doc_header)
                     used_tokens += exc_tokens
                     sources.append(
                         ContextSourceCitation(
@@ -589,144 +765,9 @@ class ContextAssembler:
                         )
                     )
 
-        # Tier 1C: Persistent SQLite Project Context Pins
-        if session is not None and project_id and project_id.strip():
-            clean_pin_pid = project_id.strip()
-            try:
-                pins = await project_service.list_pins(session, clean_pin_pid)
-                pin_blocks: List[str] = []
-                for p in pins:
-                    stripped_rel = p.relative_path.replace("external://", "")
-                    pin_basename = stripped_rel.rsplit("/", 1)[-1]
-                    if explicit_context and (
-                        p.relative_path in explicit_context
-                        or f"=== FILE: {pin_basename} ===" in explicit_context
-                    ):
-                        continue
-
-                    raw_pin_content = (p.external_content or "").strip()
-                    if not raw_pin_content and not p.is_external:
-                        chunk_stmt = (
-                            select(DocumentChunk.content)
-                            .join(
-                                WorkspaceDocument,
-                                DocumentChunk.document_id == WorkspaceDocument.id,
-                            )
-                            .where(
-                                WorkspaceDocument.project_id == clean_pin_pid,
-                                WorkspaceDocument.relative_path == p.relative_path,
-                            )
-                            .order_by(DocumentChunk.chunk_index.asc())
-                        )
-                        chunk_rows = (await session.execute(chunk_stmt)).scalars().all()
-                        raw_pin_content = "\n\n".join(
-                            c.strip() for c in chunk_rows if c and c.strip()
-                        )
-
-                    pin_content = sanitize_indexable_content(raw_pin_content).strip()
-                    if not pin_content:
-                        continue
-
-                    remaining_for_pin = budget - used_tokens
-                    if remaining_for_pin <= 100:
-                        break
-                    selected_pin, inc_chars, tot_chars, pin_truncated = _select_relevant_excerpts(
-                        pin_content,
-                        query,
-                        max(120, remaining_for_pin - 20),
-                        filename=pin_basename,
-                    )
-                    cov_pct = (
-                        100.0
-                        if not pin_truncated
-                        else round(min(99.9, (inc_chars / max(1, tot_chars)) * 100.0), 1)
-                    )
-                    file_coverage.append(
-                        {
-                            "name": pin_basename,
-                            "included_chars": inc_chars,
-                            "total_chars": tot_chars,
-                            "coverage_percent": cov_pct,
-                            "truncated": pin_truncated,
-                        }
-                    )
-                    p_text = f"=== PINNED FILE: {p.relative_path} ===\n{selected_pin}"
-                    p_tokens = estimate_token_count(p_text)
-
-                    pin_blocks.append(p_text)
-                    used_tokens += p_tokens
-                    structured_packet.attached_sources.append(
-                        AttachedSourceItem(
-                            name=pin_basename,
-                            content=selected_pin,
-                            truncated=pin_truncated,
-                            coverage_percent=cov_pct,
-                        )
-                    )
-                    sources.append(
-                        ContextSourceCitation(
-                            source_type="pin",
-                            label=f"Pinned: {p.relative_path}",
-                            relative_path=p.relative_path,
-                            token_count=p_tokens,
-                            preview=selected_pin[:140],
-                        )
-                    )
-                if pin_blocks:
-                    joined_pins = "\n\n".join(pin_blocks)
-                    sections.append(joined_pins)
-                    attached_parts.append(joined_pins)
-                    _append_attached_names(joined_pins)
-            except Exception:
-                pass
-
         # Tier 2 & 3: Project-wide RAG Retrieval (Memories + Document Chunks + Past Chats)
         if session is not None and project_id and project_id.strip() and query.strip():
             clean_pid = project_id.strip()
-            # Check project-level system instructions & workspace document inventory
-            workspace_docs: List[WorkspaceDocument] = []
-            try:
-                proj_obj = await project_service.get_project(session, clean_pid)
-                if (
-                    proj_obj
-                    and proj_obj.system_instructions
-                    and proj_obj.system_instructions.strip()
-                ):
-                    inst_block = (
-                        "=== PROJECT WRITING RULES ===\n"
-                        f"{proj_obj.system_instructions.strip()}"
-                    )
-                    inst_tokens = estimate_token_count(inst_block)
-                    if used_tokens + inst_tokens <= budget:
-                        sections.append(inst_block)
-                        system_sections.append(inst_block)
-                        used_tokens += inst_tokens
-                        structured_packet.project_rules = proj_obj.system_instructions.strip()
-
-                docs_res = await session.execute(
-                    select(WorkspaceDocument)
-                    .where(WorkspaceDocument.project_id == clean_pid)
-                    .order_by(WorkspaceDocument.relative_path.asc())
-                )
-                workspace_docs = list(docs_res.scalars().all())
-                if workspace_docs:
-                    inv_lines = [
-                        f"- {d.relative_path} (filename: {d.filename}, format: {d.format_ext}, {d.word_count} words)"
-                        + (" [CURRENTLY OPEN TAB]" if d.relative_path == active_doc_path else "")
-                        for d in workspace_docs
-                    ]
-                    structured_packet.workspace_inventory = inv_lines
-                    inv_block = (
-                        f"=== WORKSPACE DOCUMENT INVENTORY ({len(workspace_docs)} files indexed) ===\n"
-                        + "\n".join(inv_lines)
-                    )
-                    inv_tokens = estimate_token_count(inv_block)
-                    if used_tokens + inv_tokens <= budget:
-                        sections.append(inv_block)
-                        system_sections.append(inv_block)
-                        used_tokens += inv_tokens
-            except Exception:
-                pass
 
             search_res = await self.retriever.retrieve(
                 session=session,
@@ -809,23 +850,27 @@ class ContextAssembler:
                 except Exception:
                     pass
 
-            # Pack Tier 2: Project Memories (Canon)
+            # Pack Tier 2: Project Memories (Always-On in Static Prefix; Retrievable in Volatile Tail)
+            always_on_lines: List[str] = []
             memory_lines: List[str] = []
             for mem in search_res.memories:
                 mem_block = f"- [{mem.category.upper()}: {mem.subject}] ({mem.authority}): {mem.content}"
                 mem_tokens = estimate_token_count(mem_block)
                 if used_tokens + mem_tokens > budget:
                     break
-                memory_lines.append(mem_block)
                 used_tokens += mem_tokens
-                structured_packet.canon_rules.append(
-                    CanonRuleItem(
-                        category=mem.category,
-                        subject=mem.subject,
-                        authority=mem.authority,
-                        content=mem.content,
-                    )
+                rule_item = CanonRuleItem(
+                    category=mem.category,
+                    subject=mem.subject,
+                    authority=mem.authority,
+                    content=mem.content,
                 )
+                if getattr(mem, "priority", "retrievable") == "always_on":
+                    always_on_lines.append(mem_block)
+                    structured_packet.always_on_canon.append(rule_item)
+                else:
+                    memory_lines.append(mem_block)
+                    structured_packet.canon_rules.append(rule_item)
                 sources.append(
                     ContextSourceCitation(
                         source_type="memory",
@@ -836,10 +881,17 @@ class ContextAssembler:
                     )
                 )
 
+            if always_on_lines:
+                always_section = "=== CORE PROJECT CANON (ALWAYS ON) ===\n" + "\n".join(always_on_lines)
+                sections.append(always_section)
+                system_sections.append(always_section)
+                static_prefix_sections.append(always_section)
+
             if memory_lines:
                 mem_section = "=== PROJECT CANON & MEMORIES ===\n" + "\n".join(memory_lines)
                 sections.append(mem_section)
                 system_sections.append(mem_section)
+                volatile_sections.append(mem_section)
 
             # Pack Tier 3A: Hybrid Retrieved Document Chunks
             chunk_blocks: List[str] = []
@@ -920,6 +972,7 @@ class ContextAssembler:
                 )
                 sections.append(chunks_section)
                 system_sections.append(chunks_section)
+                volatile_sections.append(chunks_section)
 
             # Pack Tier 3B: Relevant Past Conversation Messages (from messages_fts)
             past_msg_lines: List[str] = []
@@ -947,6 +1000,7 @@ class ContextAssembler:
                 past_section = "=== RELEVANT PAST DISCUSSIONS ===\n" + "\n".join(past_msg_lines)
                 sections.append(past_section)
                 system_sections.append(past_section)
+                volatile_sections.append(past_section)
 
         # Tier 4: Online Web Research Evidence
         if web_results:
@@ -979,12 +1033,14 @@ class ContextAssembler:
                 web_section = "=== ONLINE WEB RESEARCH EVIDENCE ===\n" + "\n".join(web_blocks)
                 sections.append(web_section)
                 system_sections.append(web_section)
+                volatile_sections.append(web_section)
 
         # Tier 5: Episodic Conversation Memory (Active Project Thread)
         if (
             include_recent_chat
             and session is not None
-            and ((project_id and project_id.strip()) or (conversation_id and conversation_id.strip()))
+            and project_id
+            and project_id.strip()
         ):
             try:
                 conv, recent_msgs = await conversation_service.get_recent_project_messages(
@@ -997,6 +1053,7 @@ class ContextAssembler:
                     resolved_conv_id = conv.id
                 chat_lines: List[str] = []
                 if conv and conv.rolling_summary and conv.rolling_summary.strip():
+                    structured_packet.rolling_summary = conv.rolling_summary.strip()
                     chat_lines.append(
                         f"[Earlier Discussion Summary]:\n{conv.rolling_summary.strip()}"
                     )
@@ -1023,6 +1080,7 @@ class ContextAssembler:
                     if used_tokens + c_tokens <= budget:
                         sections.append(chat_block)
                         system_sections.append(chat_block)
+                        volatile_sections.append(chat_block)
                         used_tokens += c_tokens
                         structured_packet.recent_history = list(chat_lines)
                         sources.append(
@@ -1038,14 +1096,18 @@ class ContextAssembler:
 
         formatted = "\n\n".join(sections)
         attached_files_block = "\n\n".join(p for p in attached_parts if p.strip()).strip()
+        # Keep system_context strictly prefix-stable: Static Prefix (Zone 1) -> Attachment Manifest -> Volatile Tail (Zone 3)
+        ordered_system_parts: List[str] = [s for s in static_prefix_sections if s and s.strip()]
         if attached_files_block:
             manifest_names = ", ".join(attached_filenames) if attached_filenames else "attached documents"
-            system_sections.insert(
-                0,
+            ordered_system_parts.append(
                 f"=== ATTACHED & PINNED CONTEXT FILES (PROVIDED IN USER MESSAGE) ===\n"
-                f"Included files: {manifest_names}",
+                f"Included files: {manifest_names}"
             )
-        system_context = "\n\n".join(s for s in system_sections if s and s.strip())
+        ordered_system_parts.extend(s for s in volatile_sections if s and s.strip())
+        system_context = "\n\n".join(ordered_system_parts)
+        static_prefix_context = "\n\n".join(s for s in static_prefix_sections if s and s.strip())
+        volatile_context = "\n\n".join(s for s in volatile_sections if s and s.strip())
 
         if file_coverage:
             total_file_chars = sum(fc["total_chars"] for fc in file_coverage)
@@ -1070,6 +1132,8 @@ class ContextAssembler:
             attached_files_block=attached_files_block,
             attached_filenames=attached_filenames,
             system_context=system_context,
+            static_prefix_context=static_prefix_context,
+            volatile_context=volatile_context,
             context_window=context_window,
             coverage_percent=coverage_percent,
             truncated=any_truncated,

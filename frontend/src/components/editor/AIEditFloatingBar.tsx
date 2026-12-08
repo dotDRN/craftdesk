@@ -43,7 +43,7 @@ export const AIEditFloatingBar: React.FC = () => {
         <div
           role="status"
           data-testid="ai-edit-undo-toast"
-          className="no-print fixed bottom-24 right-6 z-40 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] shadow-xl"
+          className="no-print pointer-events-auto flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] shadow-lg"
         >
           <RotateCcw size={13} className="text-[var(--accent-primary)]" />
           <span>{undoNotice}</span>
@@ -53,9 +53,9 @@ export const AIEditFloatingBar: React.FC = () => {
       {matchesActiveDoc && activeEditSession && (
         <div
           data-testid="ai-edit-floating-bar"
-          className="no-print pointer-events-auto absolute top-[88px] left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs shadow-xl backdrop-blur-md"
+          className="no-print pointer-events-auto flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs shadow-lg backdrop-blur-md"
         >
-          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-500">
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[var(--status-success-bg)] text-[var(--status-success)]">
             <Sparkles size={12} />
           </span>
           <span className="font-medium text-[var(--text-primary)] whitespace-nowrap">
@@ -68,10 +68,10 @@ export const AIEditFloatingBar: React.FC = () => {
             type="button"
             data-testid="ai-edit-keep-btn"
             onClick={keepChanges}
-            className="cursor-pointer inline-flex items-center gap-1 rounded-full bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors"
+            className="cursor-pointer inline-flex items-center gap-1 rounded-full bg-[var(--status-success)] hover:opacity-90 px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity"
           >
             <Check size={12} />
-            <span>Keep</span>
+            <span>Accept</span>
           </button>
 
           <button
@@ -88,10 +88,10 @@ export const AIEditFloatingBar: React.FC = () => {
             type="button"
             data-testid="ai-edit-undo-btn"
             onClick={undoAllChanges}
-            className="cursor-pointer inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold text-red-500 transition-colors"
+            className="cursor-pointer inline-flex items-center gap-1 rounded-full border border-[var(--status-error-border)] bg-[var(--status-error-bg)] hover:opacity-90 px-2.5 py-1 text-[11px] font-semibold text-[var(--status-error)] transition-opacity"
           >
             <RotateCcw size={12} />
-            <span>Undo All</span>
+            <span>Undo</span>
           </button>
         </div>
       )}
@@ -102,7 +102,7 @@ export const AIEditFloatingBar: React.FC = () => {
           aria-modal="true"
           aria-label="AI Changes Diff Review"
           data-testid="ai-edit-diff-modal"
-          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          className="no-print pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs"
         >
           <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60">
@@ -136,19 +136,19 @@ export const AIEditFloatingBar: React.FC = () => {
                 type="button"
                 data-testid="ai-diff-undo-btn"
                 onClick={undoAllChanges}
-                className="cursor-pointer inline-flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 px-3 py-1.5 text-xs font-semibold text-red-500"
+                className="cursor-pointer inline-flex items-center gap-1.5 rounded-md border border-[var(--status-error-border)] bg-[var(--status-error-bg)] hover:opacity-90 px-3 py-1.5 text-xs font-semibold text-[var(--status-error)] transition-opacity"
               >
                 <RotateCcw size={13} />
-                <span>Undo All</span>
+                <span>Undo</span>
               </button>
               <button
                 type="button"
                 data-testid="ai-diff-keep-btn"
                 onClick={keepChanges}
-                className="cursor-pointer inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white"
+                className="cursor-pointer inline-flex items-center gap-1.5 rounded-md bg-[var(--status-success)] hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-white transition-opacity"
               >
                 <Check size={13} />
-                <span>Keep Changes</span>
+                <span>Accept Changes</span>
               </button>
             </div>
           </div>

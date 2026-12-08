@@ -60,6 +60,9 @@ class ChatRequest(BaseModel):
     include_context_usage: bool = Field(
         False, description="Emit context_usage SSE event with exact token & coverage telemetry"
     )
+    chat_mode: Literal["auto", "brainstorm", "research", "plan", "ask"] = "auto"
+    is_temporary: bool = False
+    temporary_context: Optional[str] = None
 
 
 class EditorScopePayload(BaseModel):
@@ -103,6 +106,7 @@ class InteractRequest(BaseModel):
     operation_id: Optional[str] = None
     editor_scope: Optional[EditorScopePayload] = None
     explicit_context: Optional[str] = None
+    temporary_context: Optional[str] = None
     messages: Optional[List[ChatMessage]] = None
     allow_web_search: bool = False
     temperature: Optional[float] = Field(None, ge=0.0, le=1.0)
@@ -110,6 +114,7 @@ class InteractRequest(BaseModel):
     permissions: Optional[Dict[str, Any]] = None
     execution_mode: Literal["autonomous", "review"] = "autonomous"
     persist_to_chat: bool = True
+    include_recent_chat: bool = False
     chat_reference_messages: Optional[List[ChatMessage]] = None
 
 
@@ -123,4 +128,5 @@ class ToolResultPayload(BaseModel):
 
 class InteractContinueRequest(BaseModel):
     run_id: str = Field(..., min_length=1)
+    project_id: Optional[str] = None
     tool_results: List[ToolResultPayload] = Field(default_factory=list)

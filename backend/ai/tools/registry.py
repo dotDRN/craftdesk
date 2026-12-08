@@ -16,12 +16,14 @@ from ai.tools.schemas import (
     FindAndReplaceArgs,
     FormatBlocksArgs,
     FormatInlineArgs,
+    GetDocumentOutlineArgs,
     InsertBlocksArgs,
     ListWorkspaceFilesArgs,
     MoveFileArgs,
     OpenFileArgs,
     ReadDocumentBlocksArgs,
     ReadFileArgs,
+    ReadIndexedDocumentArgs,
     RenameFileArgs,
     ReorderBlocksArgs,
     ReplaceBlockArgs,
@@ -29,6 +31,7 @@ from ai.tools.schemas import (
     ReplaceDocumentArgs,
     ReplaceSelectionArgs,
     SearchDocumentArgs,
+    SearchPastChatsArgs,
 )
 
 THINK_TAG_REGEX = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -418,6 +421,31 @@ class ToolRegistry:
                 permission_domain="folderDelete",
                 args_model=DeleteFolderArgs,
                 is_destructive=True,
+            ),
+            # Server-side Progressive Memory & Past Chat Read
+            ToolSpec(
+                name="search_past_chats",
+                description="Search prior AI Chat threads in this project for past brainstorming, decisions, or discussions.",
+                category="memory_read",
+                permission_domain=None,
+                args_model=SearchPastChatsArgs,
+                is_read_only=True,
+            ),
+            ToolSpec(
+                name="get_document_outline",
+                description="Tier 1 progressive read: inspect a workspace document's heading/section outline, word count, and abstract before reading full chunks.",
+                category="memory_read",
+                permission_domain=None,
+                args_model=GetDocumentOutlineArgs,
+                is_read_only=True,
+            ),
+            ToolSpec(
+                name="read_indexed_document",
+                description="Tier 2 progressive read: read verbatim passages/chunks from an indexed workspace document.",
+                category="memory_read",
+                permission_domain=None,
+                args_model=ReadIndexedDocumentArgs,
+                is_read_only=True,
             ),
         ]
         for spec in builtins:

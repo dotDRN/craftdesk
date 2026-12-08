@@ -10,11 +10,13 @@ import {
   BookOpen,
   Leaf,
   Check,
+  Home,
 } from 'lucide-react';
 import { useUIStore, type AppDestination } from '../stores/useUIStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useProviderStore } from '../store/useProviderStore';
 import { useThemeStore, THEMES, type ThemeMode } from '../stores/useThemeStore';
+import { useAppBootStore } from '../stores/useAppBootStore';
 import { ContextDropdown } from './context/ContextDropdown';
 
 export interface HeaderProps {
@@ -31,9 +33,10 @@ const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
 
 export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => {
   const { activeDestination, setActiveDestination, setContextPopoverOpen } = useUIStore();
-  const { rootFolder, openTabs, activeTabPath } = useWorkspaceStore();
+  const { rootFolder, openTabs, activeTabPath, closeWorkspace } = useWorkspaceStore();
   const { providers } = useProviderStore();
   const { theme, setTheme } = useThemeStore();
+  const backendStatus = useAppBootStore((s) => s.backendStatus);
 
   const [isThemeMenuOpen, setIsThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
@@ -58,9 +61,25 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
   const resolvedDestination: AppDestination =
     currentView === 'editor' ? 'workspace' : (currentView ?? activeDestination);
 
+  const hasOpenProject = Boolean(rootFolder);
+
   const handleSelectDestination = (dest: AppDestination) => {
     setActiveDestination(dest);
     onViewChange?.(dest);
+  };
+
+  const handleReturnHome = () => {
+    const hasDirty = openTabs.some((t) => t.isDirty);
+    if (
+      hasDirty &&
+      typeof window !== 'undefined' &&
+      typeof window.confirm === 'function' &&
+      !window.confirm('You have unsaved changes in open tabs. Close this project and return to Home?')
+    ) {
+      return;
+    }
+    closeWorkspace();
+    onViewChange?.('home');
   };
 
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
@@ -71,19 +90,33 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
       data-testid="global-header"
       className="h-12 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] text-[var(--text-primary)] flex items-center justify-between px-4 shrink-0 select-none relative z-40 overflow-visible transition-colors duration-150"
     >
-      {/* Left: Branding & Optional Document Breadcrumb */}
+      {/* Left: Branding, Home Switch & Optional Document Breadcrumb */}
       <div className="flex items-center gap-2 min-w-0 flex-1">
         <div className="flex items-center gap-2 font-semibold text-sm text-[var(--text-primary)] shrink-0">
           <div className="w-7 h-7 rounded-md bg-[var(--accent-primary)] text-white flex items-center justify-center shadow-2xs">
             <PenTool size={15} />
           </div>
-          <span className="tracking-tight font-medium">Local AI Writing Studio</span>
+          <span className="tracking-tight font-medium hidden sm:inline">Local AI Writing Studio</span>
         </div>
+
+        {hasOpenProject && resolvedDestination !== 'home' && (
+          <button
+            type="button"
+            data-testid="header-home-btn"
+            onClick={handleReturnHome}
+            className="ml-1 flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] border border-[var(--border-subtle)]/70 transition-colors cursor-pointer shrink-0"
+            title="Switch Project / Home Screen"
+            aria-label="Return to Projects Home"
+          >
+            <Home size={13} />
+            <span className="hidden lg:inline">Projects</span>
+          </button>
+        )}
 
         {resolvedDestination === 'workspace' && rootFolder && (
           <div
             data-testid="header-breadcrumb"
-            className="hidden md:flex items-center gap-1 text-xs text-[var(--text-secondary)] min-w-0 ml-2 pl-2 border-l border-[var(--border-subtle)] truncate"
+            className="hidden md:flex items-center gap-1 text-xs text-[var(--text-secondary)] min-w-0 ml-1 pl-2 border-l border-[var(--border-subtle)] truncate"
           >
             <span className="truncate max-w-[140px]" title={rootFolder.name}>
               {rootFolder.name}
@@ -103,59 +136,75 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
         )}
       </div>
 
-      {/* Center: Segmented Destination Switch (Workspace | AI Chat) */}
-      <nav
-        aria-label="Primary Navigation"
-        data-testid="primary-navigation"
-        className="flex items-center bg-[var(--bg-canvas)] p-0.5 rounded-lg border border-[var(--border-subtle)] shrink-0"
-      >
-        <button
-          type="button"
-          data-testid="nav-workspace-btn"
-          onClick={() => handleSelectDestination('workspace')}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-            resolvedDestination === 'workspace'
-              ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
+      {/* Center: Segmented Destination Switch (Workspace | AI Chat) when a project is open */}
+      {hasOpenProject && resolvedDestination !== 'home' ? (
+        <nav
+          aria-label="Primary Navigation"
+          data-testid="primary-navigation"
+          className="flex items-center bg-[var(--bg-canvas)] p-0.5 rounded-lg border border-[var(--border-subtle)] shrink-0"
         >
-          <PenTool size={13} />
-          <span>Workspace</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid="nav-chat-btn"
-          onClick={() => handleSelectDestination('chat')}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-            resolvedDestination === 'chat'
-              ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <MessageSquare size={13} />
-          <span>AI Chat</span>
-        </button>
-      </nav>
-
-      {/* Right: Active AI Model Pill, Context Dropdown, Theme Selector & Settings Trigger */}
-      <div className="flex items-center justify-end gap-2 flex-1">
-        {activeProvider && (
-          <div
-            data-testid="header-model-pill"
-            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-xs"
-            title={`Active AI Provider: ${activeProvider.name} (${activeProvider.default_model})`}
+          <button
+            type="button"
+            data-testid="nav-workspace-btn"
+            onClick={() => handleSelectDestination('workspace')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              resolvedDestination === 'workspace'
+                ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-            <Sparkles size={11} className="text-[var(--accent-primary)] shrink-0" />
-            <span className="truncate max-w-[130px] font-medium">
-              {activeProvider.default_model || activeProvider.name}
-            </span>
+            <PenTool size={13} />
+            <span>Workspace</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="nav-chat-btn"
+            onClick={() => handleSelectDestination('chat')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              resolvedDestination === 'chat'
+                ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <MessageSquare size={13} />
+            <span>AI Chat</span>
+          </button>
+        </nav>
+      ) : (
+        <div className="shrink-0" />
+      )}
+
+      {/* Right: Active AI Model / Engine Status, Context Dropdown (when in project), Theme Selector & Settings */}
+      <div className="flex items-center justify-end gap-2 flex-1">
+        {backendStatus === 'starting' ? (
+          <div
+            data-testid="header-engine-status"
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-xs"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-warning)] animate-pulse shrink-0" />
+            <span className="font-medium">Starting engine...</span>
           </div>
+        ) : (
+          activeProvider && (
+            <div
+              data-testid="header-model-pill"
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-xs"
+              title={`Active AI Provider: ${activeProvider.name} (${activeProvider.default_model})`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-success)] shrink-0" />
+              <Sparkles size={11} className="text-[var(--accent-primary)] shrink-0" />
+              <span className="truncate max-w-[130px] font-medium">
+                {activeProvider.default_model || activeProvider.name}
+              </span>
+            </div>
+          )
         )}
 
-        {/* Global Context & Story Canon Dropdown */}
-        <ContextDropdown onOpen={() => setIsThemeMenuOpen(false)} />
+        {/* Global Context & Story Canon Dropdown (only when a project is open) */}
+        {hasOpenProject && resolvedDestination !== 'home' && (
+          <ContextDropdown onOpen={() => setIsThemeMenuOpen(false)} />
+        )}
 
         {/* Theme Selector Dropdown */}
         <div ref={themeMenuRef} className="relative z-40">
@@ -227,7 +276,11 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
           data-testid="nav-settings-btn"
           onClick={() =>
             handleSelectDestination(
-              resolvedDestination === 'settings' ? 'workspace' : 'settings',
+              resolvedDestination === 'settings'
+                ? hasOpenProject
+                  ? 'workspace'
+                  : 'home'
+                : 'settings',
             )
           }
           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${

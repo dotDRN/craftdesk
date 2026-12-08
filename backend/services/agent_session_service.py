@@ -22,6 +22,7 @@ class AgentRunSession:
     attached_filenames: List[str] = field(default_factory=list)
     tool_names: Optional[List[str]] = None
     persist_to_chat: bool = True
+    context_window: int = 12288
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -62,6 +63,7 @@ class AgentSessionService:
         attached_filenames: Optional[List[str]] = None,
         tool_names: Optional[List[str]] = None,
         persist_to_chat: bool = True,
+        context_window: int = 12288,
     ) -> AgentRunSession:
         self._prune_expired()
         clamped_max = max(1, min(self.HARD_MAX_STEPS, int(max_steps or 6)))
@@ -83,6 +85,7 @@ class AgentSessionService:
             attached_filenames=list(attached_filenames or []),
             tool_names=list(tool_names) if tool_names is not None else None,
             persist_to_chat=persist_to_chat,
+            context_window=max(4096, int(context_window or 12288)),
         )
         self._sessions[run_id] = session
         return session

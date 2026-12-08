@@ -314,7 +314,7 @@ describe('aiClient - SSE Streaming & Abort Handling', () => {
     );
     expect(globalThis.fetch).toHaveBeenNthCalledWith(
       2,
-      'http://localhost:8000/api/ai/chat',
+      'http://127.0.0.1:8000/api/ai/chat',
       expect.anything(),
     );
     expect(onDone).toHaveBeenCalledWith('Fallback succeeded');
