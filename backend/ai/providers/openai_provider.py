@@ -82,6 +82,15 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 payload["tools"] = options.tools
             if options.tool_choice is not None:
                 payload["tool_choice"] = options.tool_choice
+            if options.json_schema is not None:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "structured_output",
+                        "strict": False,
+                        "schema": options.json_schema,
+                    },
+                }
             if options.temperature is not None:
                 payload["temperature"] = options.temperature
             if options.top_p is not None:
@@ -105,6 +114,20 @@ class OpenAICompatibleProvider(BaseAIProvider):
                     headers=self.headers,
                     json=payload,
                 )
+                if (
+                    response.status_code == 400
+                    and options
+                    and options.json_schema is not None
+                    and "response_format" in payload
+                ):
+                    # Fallback for OpenAI-compatible backends that only accept json_object
+                    fallback_payload = dict(payload)
+                    fallback_payload["response_format"] = {"type": "json_object"}
+                    response = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self.headers,
+                        json=fallback_payload,
+                    )
                 response.raise_for_status()
                 try:
                     data = response.json()

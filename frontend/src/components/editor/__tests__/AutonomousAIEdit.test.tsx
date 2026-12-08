@@ -568,4 +568,44 @@ describe('Autonomous Google-Docs Style AI Editing & File Management', () => {
       expect(children[0].getTextContent()).toBe('');
     });
   });
+
+  it('surfaces real error details instead of generic applied text when delete_file fails', async () => {
+    useAIPermissionsStore.getState().setTurboMode(true);
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(
+        createMockStream([
+          { type: 'start', task_type: 'agent' },
+          {
+            type: 'tool_call',
+            call_id: 'del-missing-1',
+            tool_name: 'delete_file',
+            arguments: { path: 'NonExistent.md' },
+            is_read_only: false,
+            is_destructive: true,
+            requires_confirmation: false,
+          },
+          { type: 'token', content: 'Applied edits directly to the document.' },
+          { type: 'done' },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+
+    renderUI();
+
+    const input = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
+    const submitBtn = container.querySelector('[data-testid="bottom-ai-submit-btn"]') as HTMLButtonElement;
+
+    act(() => {
+      setReactInputValue(input, 'Delete NonExistent.md');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('NonExistent.md');
+      expect(container.textContent).not.toContain('Applied edits directly to the document.');
+    });
+  });
 });

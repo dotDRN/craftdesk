@@ -12,6 +12,12 @@ export type AIBlockType =
 
 export type AIEditorOperation =
   | {
+      type: 'replace_selection';
+      block_id: string;
+      selected_text: string;
+      replacement_text: string;
+    }
+  | {
       type: 'replace_block';
       block_id: string;
       content_markdown: string;
@@ -45,6 +51,8 @@ export type AIEditorOperation =
       block_ids: string[];
       block_type?: AIBlockType | null;
       alignment?: TextAlign | null;
+      font_family?: string | null;
+      font_size?: string | null;
     }
   | {
       type: 'format_inline';
@@ -62,6 +70,9 @@ export type AIEditorOperation =
   | {
       type: 'replace_document';
       content_markdown: string;
+    }
+  | {
+      type: 'clear_document';
     };
 
 export interface IndexedBlock {
@@ -83,6 +94,16 @@ export interface DocumentOutlineEntry {
   preview: string;
 }
 
+export interface DocumentStyleProfile {
+  word_count: number;
+  paragraph_count: number;
+  has_headings: boolean;
+  heading_levels: number[];
+  has_lists: boolean;
+  dominant_font_family?: string;
+  dominant_font_size?: string;
+}
+
 export interface DocumentBlocksSnapshot {
   blocks: IndexedBlock[];
   outline: DocumentOutlineEntry[];
@@ -90,6 +111,10 @@ export interface DocumentBlocksSnapshot {
   totalChars: number;
   estimatedTokens: number;
   focusBlockIndex?: number;
+  cursorBlockId?: string;
+  selectedBlockIds: string[];
+  isEmptyDocument: boolean;
+  documentStyle: DocumentStyleProfile;
 }
 
 export interface AIEditorExecutionResult {

@@ -181,6 +181,18 @@ export interface EditorScopePayload {
     preview: string;
   }> | null;
   total_blocks?: number | null;
+  cursor_block_id?: string | null;
+  selected_block_ids?: string[] | null;
+  is_empty_document?: boolean | null;
+  document_style?: {
+    word_count: number;
+    paragraph_count: number;
+    has_headings: boolean;
+    heading_levels: number[];
+    has_lists: boolean;
+    dominant_font_family?: string;
+    dominant_font_size?: string;
+  } | null;
 }
 
 export type InteractMode =
@@ -209,6 +221,8 @@ export interface InteractRequestPayload {
   workspace_tree?: Array<{ path: string; type: 'file' | 'folder' }> | null;
   permissions?: Record<string, unknown> | null;
   execution_mode?: 'autonomous' | 'review';
+  persist_to_chat?: boolean;
+  chat_reference_messages?: ChatMessage[] | null;
 }
 
 export interface InteractContinuePayload {

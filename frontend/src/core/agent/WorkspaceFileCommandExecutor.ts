@@ -116,9 +116,76 @@ async function readWorkspaceFileCanonical(
   return { canonical, lastModified: res.lastModified };
 }
 
+function stripWrappingQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('`') && trimmed.endsWith('`')))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveWorkspaceNodeFlexibly(
+  rawPath: string,
+  expectedKind: 'file' | 'folder',
+): WorkspaceFile | WorkspaceFolder | null {
+  const ws = useWorkspaceStore.getState();
+  let safe = assertSafeRelativePath(stripWrappingQuotes(rawPath));
+  const rootName = ws.rootFolder?.name;
+  if (rootName && safe.toLowerCase().startsWith(`${rootName.toLowerCase()}/`)) {
+    safe = safe.slice(rootName.length + 1);
+  }
+  const direct = ws.findNodeByRelativePath(safe);
+  if (direct) {
+    const isDir = 'children' in direct;
+    if ((expectedKind === 'folder' && isDir) || (expectedKind === 'file' && !isDir)) {
+      return direct;
+    }
+  }
+
+  const tree = ws.getCompactWorkspaceTree?.() || [];
+  const lower = safe.toLowerCase();
+  const candidates = tree.filter((item) => item.type === expectedKind);
+
+  // 1. Case-insensitive full path match
+  const exactCI = candidates.find((c) => c.path.toLowerCase() === lower);
+  if (exactCI) {
+    return ws.findNodeByRelativePath(exactCI.path);
+  }
+
+  // 2. Unique basename match (e.g. "Notes.md" matching "Folder/Notes.md")
+  const baseLower = lower.split('/').pop() || lower;
+  const baseMatches = candidates.filter((c) => {
+    const cBase = (c.path.split('/').pop() || c.path).toLowerCase();
+    return cBase === baseLower;
+  });
+  if (baseMatches.length === 1) {
+    return ws.findNodeByRelativePath(baseMatches[0].path);
+  }
+
+  // 3. Unique stem match without extension (e.g. "Notes" matching "Notes.md")
+  if (!baseLower.includes('.')) {
+    const stemMatches = candidates.filter((c) => {
+      const cBase = (c.path.split('/').pop() || c.path).toLowerCase();
+      const dotIdx = cBase.lastIndexOf('.');
+      const stem = dotIdx > 0 ? cBase.slice(0, dotIdx) : cBase;
+      return stem === baseLower;
+    });
+    if (stemMatches.length === 1) {
+      return ws.findNodeByRelativePath(stemMatches[0].path);
+    }
+  }
+
+  return direct;
+}
+
 function getFileOrThrow(relPath: string): WorkspaceFile {
-  const safe = assertSafeRelativePath(relPath);
-  const node = useWorkspaceStore.getState().findNodeByRelativePath(safe);
+  const safe = assertSafeRelativePath(stripWrappingQuotes(relPath));
+  const node = resolveWorkspaceNodeFlexibly(safe, 'file');
   if (!node) {
     throw new Error(`File "${safe}" not found in workspace.`);
   }
@@ -130,7 +197,7 @@ function getFileOrThrow(relPath: string): WorkspaceFile {
 
 function getFolderOrThrow(relPath: string): WorkspaceFolder {
   const safe = assertSafeRelativePath(relPath);
-  const node = useWorkspaceStore.getState().findNodeByRelativePath(safe);
+  const node = resolveWorkspaceNodeFlexibly(safe, 'folder');
   if (!node) {
     throw new Error(`Folder "${safe}" not found in workspace.`);
   }
@@ -310,11 +377,17 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
       summary: `Rename "${String(args.path || '')}" to "${String(args.new_name || '')}"`,
       targetPath: String(args.path || ''),
     }),
-    execute: async (args) => {
-      const file = getFileOrThrow(String(args.path || ''));
-      const newName = String(args.new_name || '').trim();
+    execute: async (args, ctx) => {
+      const targetArg = String(args.path || '').trim() || ctx.activeTabPath || '';
+      const file = getFileOrThrow(targetArg);
+      let newName = stripWrappingQuotes(String(args.new_name || ''));
       if (!newName || newName.includes('/') || newName.includes('\\')) {
         throw new Error(`Invalid new filename "${newName}".`);
+      }
+      // Preserve existing file extension if caller omitted one (e.g., rename "Draft.md" -> "Final")
+      if (!newName.includes('.') && file.name.includes('.')) {
+        const ext = file.name.slice(file.name.lastIndexOf('.'));
+        newName = `${newName}${ext}`;
       }
       useAIAgentStore.getState().setBusyFileOp(true);
       try {
@@ -464,8 +537,9 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
       summary: `Permanently delete file "${String(args.path || '')}" from workspace?`,
       targetPath: String(args.path || ''),
     }),
-    execute: async (args) => {
-      const file = getFileOrThrow(String(args.path || ''));
+    execute: async (args, ctx) => {
+      const targetArg = String(args.path || '').trim() || ctx.activeTabPath || '';
+      const file = getFileOrThrow(targetArg);
       useAIAgentStore.getState().setBusyFileOp(true);
       try {
         await useWorkspaceStore.getState().deleteFile(file);

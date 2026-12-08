@@ -14,3 +14,4 @@ class AIRequestOptions:
     think: Optional[bool] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
+    json_schema: Optional[Dict[str, Any]] = None

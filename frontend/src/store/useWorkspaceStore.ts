@@ -337,7 +337,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             }
 
             // @ts-ignore
-            const dirHandle = await window.showDirectoryPicker();
+            const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' }).catch(() =>
+                // @ts-ignore
+                window.showDirectoryPicker()
+            );
             
             await idbSet('workspace-root', dirHandle);
             const rootFolder = await buildTree(dirHandle);
@@ -1247,6 +1250,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 return;
             }
 
+            if (typeof file.parentHandle.queryPermission === 'function') {
+                const perm = await file.parentHandle.queryPermission({ mode: 'readwrite' });
+                if (perm !== 'granted' && typeof file.parentHandle.requestPermission === 'function') {
+                    const granted = await file.parentHandle.requestPermission({ mode: 'readwrite' });
+                    if (granted !== 'granted') {
+                        throw new Error('Write permission is required to delete files from this folder.');
+                    }
+                }
+            }
             await file.parentHandle.removeEntry(file.name);
             await draftManager.clearDraft(file.path);
             get().closeTab(file.path);
@@ -1256,7 +1268,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
                 }
             }
-            get().refreshWorkspace();
+            await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to delete file: " + e.message);
         }

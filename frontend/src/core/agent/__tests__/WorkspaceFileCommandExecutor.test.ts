@@ -272,4 +272,38 @@ describe('WorkspaceFileCommandExecutor', () => {
     expect(res[1].ok).toBe(false);
     expect(res[1].error).toContain('protected');
   });
+
+  it('resolves files flexibly by case/stem and preserves extension on rename', async () => {
+    const ctx = { activeEditor: null, activeTabPath: null, bufferVersion: 1 };
+    const res = await toolExecutorRegistry.executeBatch(
+      [
+        {
+          call_id: 'ren-flex',
+          tool_name: 'rename_file',
+          arguments: { path: 'lore', new_name: 'WorldLore' },
+        },
+      ],
+      ctx,
+    );
+    expect(res[0].ok).toBe(true);
+    expect((res[0].result as any).new_name).toBe('WorldLore.md');
+    expect(memFs.files.has('D:/TestWS/Notes/WorldLore.md')).toBe(true);
+    expect(memFs.files.has('D:/TestWS/Notes/Lore.md')).toBe(false);
+
+    // Supports quoted path and root-folder-prefixed paths + activeTabPath fallback when Turbo is enabled
+    useAIPermissionsStore.getState().setTurboMode(true);
+    const delQuoted = await toolExecutorRegistry.executeBatch(
+      [{ call_id: 'd-q', tool_name: 'delete_file', arguments: { path: '"TestWS/Notes/WorldLore.md"' } }],
+      ctx,
+    );
+    expect(delQuoted[0].ok).toBe(true);
+    expect(memFs.files.has('D:/TestWS/Notes/WorldLore.md')).toBe(false);
+
+    const delActiveFallback = await toolExecutorRegistry.executeBatch(
+      [{ call_id: 'd-a', tool_name: 'delete_file', arguments: { path: '' } }],
+      { ...ctx, activeTabPath: 'Chapter1.md' },
+    );
+    expect(delActiveFallback[0].ok).toBe(true);
+    expect(memFs.files.has('D:/TestWS/Chapter1.md')).toBe(false);
+  });
 });

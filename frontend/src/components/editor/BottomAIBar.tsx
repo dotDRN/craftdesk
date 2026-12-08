@@ -94,6 +94,7 @@ export const BottomAIBar: React.FC = () => {
   const abortControllerRef = useRef<AbortController | null>(null);
   const previousExpandedSizeRef = useRef<'default' | 'maximized'>('default');
   const pendingFocusRef = useRef(false);
+  const barHistoryRef = useRef<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
 
   const liveSelection = useProposalStore((state) => state.liveSelection);
   const activeEditor = useProposalStore((state) => state.activeEditor);
@@ -104,7 +105,6 @@ export const BottomAIBar: React.FC = () => {
   const openTabs = useWorkspaceStore((state) => state.openTabs);
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
 
-  const activeConversationId = useChatStore((state) => state.activeConversationId);
   const turboMode = useAIPermissionsStore((state) => state.turboMode);
   const agentSteps = useAIAgentStore((state) => state.steps);
 
@@ -252,10 +252,12 @@ export const BottomAIBar: React.FC = () => {
 
     const projectId = workspaceIndexSync.getCurrentProjectId() || undefined;
     const wsCtx = buildWorkspaceContext({ activeEditor, proseMode: 'prose' });
-    const recentMessages = useChatStore
+    // Read-only snapshot of AI Chat for background context; Interaction Bar maintains its own separate history
+    const chatRefMessages = useChatStore
       .getState()
       .messages.slice(-10)
       .map((m) => ({ role: m.role, content: m.content }));
+    const localBarHistory = barHistoryRef.current.slice(-6);
 
     const blockSnapshot = captureDocumentBlocks(activeEditor, currentBufferVersion);
     const hasBlockSnapshot = blockSnapshot.blocks.length > 0;
@@ -285,7 +287,6 @@ export const BottomAIBar: React.FC = () => {
     let turnToolCalls: ToolCallEventPayload[] = [];
     let awaitingContinuation: AwaitingToolResultsPayload | null = null;
     let finalFullText = '';
-    let finalConvId: string | undefined;
     let turnHadError = false;
 
     const buildCallbacks = () => ({
@@ -343,16 +344,9 @@ export const BottomAIBar: React.FC = () => {
       },
       onDone: (
         fullText: string,
-        meta?: {
-          conversation_id?: string;
-          message_id?: string;
-          awaiting_continuation?: boolean;
-          run_id?: string;
-        },
       ) => {
         if (isStaleOrAborted()) return;
         finalFullText = fullText;
-        if (meta?.conversation_id) finalConvId = meta.conversation_id;
       },
       onError: (err: Error) => {
         if (isStaleOrAborted()) return;
@@ -371,11 +365,12 @@ export const BottomAIBar: React.FC = () => {
       {
         prompt: trimmed,
         project_id: projectId,
-        conversation_id: activeConversationId,
         mode: 'agent',
+        persist_to_chat: false,
         allow_web_search: allowWebSearch,
         explicit_context: wsCtx.combinedExplicitContext || undefined,
-        messages: recentMessages.length > 0 ? recentMessages : undefined,
+        messages: localBarHistory.length > 0 ? localBarHistory : undefined,
+        chat_reference_messages: chatRefMessages.length > 0 ? chatRefMessages : undefined,
         execution_mode: permSnapshot.inFileEdits === 'review_first' ? 'review' : 'autonomous',
         permissions: permSnapshot as unknown as Record<string, unknown>,
         ...(workspaceTree.length > 0 ? { workspace_tree: workspaceTree } : {}),
@@ -396,6 +391,14 @@ export const BottomAIBar: React.FC = () => {
                 total_blocks: blockSnapshot.blocks.length,
               }
             : {}),
+          ...(blockSnapshot.cursorBlockId
+            ? { cursor_block_id: blockSnapshot.cursorBlockId }
+            : {}),
+          ...(blockSnapshot.selectedBlockIds.length > 0
+            ? { selected_block_ids: blockSnapshot.selectedBlockIds }
+            : {}),
+          is_empty_document: blockSnapshot.isEmptyDocument,
+          document_style: blockSnapshot.documentStyle,
         },
       },
       buildCallbacks(),
@@ -453,14 +456,48 @@ export const BottomAIBar: React.FC = () => {
     }
 
     if (!isStaleOrAborted()) {
+      const allSteps = useAIAgentStore.getState().steps;
+      const completedLabels = allSteps
+        .filter((s) => s.status === 'done')
+        .map((s) => s.label)
+        .filter(Boolean);
+      const failedSteps = allSteps.filter((s) => s.status === 'error');
+      const skippedSteps = allSteps.filter((s) => s.status === 'skipped');
+      const isGenericAck =
+        !finalFullText.trim() ||
+        finalFullText.trim() === 'Applied edits directly to the document.' ||
+        finalFullText.trim().startsWith('Executed ') ||
+        finalFullText.trim().startsWith('Completed ');
+
+      if (failedSteps.length > 0 && completedLabels.length === 0) {
+        const errDetail = failedSteps.map((s) => s.detail || s.label).join(' • ');
+        setErrorText(errDetail);
+        if (isGenericAck) {
+          setResponseText('');
+          finalFullText = '';
+        }
+      } else if (skippedSteps.length > 0 && completedLabels.length === 0 && isGenericAck) {
+        const skipSummary = skippedSteps
+          .map((s) => `${s.label} (${s.detail || 'cancelled'})`)
+          .join(' • ');
+        setResponseText(skipSummary);
+        finalFullText = skipSummary;
+      } else if (!turnHadError && completedLabels.length > 0 && isGenericAck) {
+        const receipt = completedLabels.join(' • ');
+        setResponseText(receipt);
+        finalFullText = receipt;
+      }
+
       abortControllerRef.current = null;
       setIsStreaming(false);
       useAIAgentStore.getState().finishRun(turnHadError ? 'error' : 'completed');
       if (!turnHadError) {
         setPrompt('');
-        useChatStore
-          .getState()
-          .recordInteractionTurn(trimmed, finalFullText, finalConvId);
+        barHistoryRef.current = [
+          ...barHistoryRef.current.slice(-10),
+          { role: 'user', content: trimmed },
+          ...(finalFullText ? [{ role: 'assistant' as const, content: finalFullText }] : []),
+        ];
       }
     }
   };

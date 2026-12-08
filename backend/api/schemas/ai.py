@@ -78,6 +78,10 @@ class EditorScopePayload(BaseModel):
     document_blocks: Optional[List[Dict[str, Any]]] = None
     document_outline: Optional[List[Dict[str, Any]]] = None
     total_blocks: Optional[int] = None
+    cursor_block_id: Optional[str] = None
+    selected_block_ids: Optional[List[str]] = None
+    is_empty_document: Optional[bool] = None
+    document_style: Optional[Dict[str, Any]] = None
 
 
 class InteractRequest(BaseModel):
@@ -105,6 +109,8 @@ class InteractRequest(BaseModel):
     workspace_tree: Optional[List[Dict[str, Any]]] = None
     permissions: Optional[Dict[str, Any]] = None
     execution_mode: Literal["autonomous", "review"] = "autonomous"
+    persist_to_chat: bool = True
+    chat_reference_messages: Optional[List[ChatMessage]] = None
 
 
 class ToolResultPayload(BaseModel):

@@ -357,10 +357,10 @@ async def test_agent_injects_attached_files_scopes_tools_and_enforces_write_tool
     assert resp.status_code == 200
     events = parse_sse_events(resp.text)
 
-    # First call should have wrapped attached file inside <attached_context_files> and omitted file_destructive tools
+    # First call should have wrapped attached file inside <source_documents> and omitted file_destructive tools
     first_call = provider.tool_calls_received[0]
     last_user_msg = first_call["messages"][-1]["content"]
-    assert "<attached_context_files" in last_user_msg
+    assert "<source_documents" in last_user_msg
     assert "Report.txt" in last_user_msg
     tool_names = {t["function"]["name"] for t in first_call["tools"]}
     assert "insert_blocks" in tool_names

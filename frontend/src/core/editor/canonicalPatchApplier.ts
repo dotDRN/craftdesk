@@ -185,6 +185,31 @@ export async function applyOperationsToCanonical(
   let appliedCount = 0;
 
   for (const op of operations) {
+    if (op.type === 'clear_document') {
+      doc.children = createEmptyDocument().children;
+      appliedCount += 1;
+      continue;
+    }
+
+    if (op.type === 'replace_selection') {
+      const idx = parseBlockIndex(op.block_id, doc.children.length);
+      if (idx !== -1) {
+        const blk = doc.children[idx];
+        const res = replaceTextInChildren(
+          blk.children,
+          op.selected_text,
+          op.replacement_text,
+          true,
+          false,
+        );
+        if (res.count > 0) {
+          doc.children[idx] = { ...blk, children: res.children };
+          appliedCount += 1;
+        }
+      }
+      continue;
+    }
+
     if (op.type === 'replace_document') {
       const parsed = await mdAdapter.import(op.content_markdown);
       doc.children = parsed.children.length > 0 ? parsed.children : createEmptyDocument().children;

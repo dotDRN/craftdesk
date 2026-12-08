@@ -46,6 +46,8 @@ class OllamaProvider(BaseAIProvider):
         if options:
             if options.think is not None:
                 payload["think"] = options.think
+            if options.json_schema is not None:
+                payload["format"] = options.json_schema
             ollama_opts: Dict[str, Any] = {}
             if options.temperature is not None:
                 ollama_opts["temperature"] = options.temperature
@@ -78,6 +80,8 @@ class OllamaProvider(BaseAIProvider):
                 payload["tools"] = options.tools
             if options.think is not None:
                 payload["think"] = options.think
+            if options.json_schema is not None:
+                payload["format"] = options.json_schema
             ollama_opts: Dict[str, Any] = {}
             if options.temperature is not None:
                 ollama_opts["temperature"] = options.temperature

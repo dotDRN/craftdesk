@@ -69,6 +69,7 @@ export const RESTORE_AI_SNAPSHOT_COMMAND: LexicalCommand<RestoreAISnapshotPayloa
 
 function getReferencedBlockIds(op: AIEditorOperation): string[] {
   switch (op.type) {
+    case 'replace_selection':
     case 'replace_block':
       return [op.block_id];
     case 'replace_block_range':
@@ -91,6 +92,7 @@ function getReferencedBlockIds(op: AIEditorOperation): string[] {
     case 'reorder_blocks':
       return [...op.block_ids, op.target_anchor_id];
     case 'replace_document':
+    case 'clear_document':
       return [];
   }
 }
@@ -287,10 +289,113 @@ function applyFindAndReplaceOnNodes(
   return { hitCount, affectedKeys };
 }
 
+const FONT_STACK_MAP: Record<string, string> = {
+  inter: 'Inter, system-ui, sans-serif',
+  georgia: 'Georgia, serif',
+  garamond: 'Garamond, serif',
+  'jetbrains mono': '"JetBrains Mono", monospace',
+};
+
+function resolveFontStack(fontFamily: string): string {
+  const clean = fontFamily.trim();
+  const mapped = FONT_STACK_MAP[clean.toLowerCase()];
+  return mapped || clean;
+}
+
+function patchBlockTextStyle(
+  blockNode: LexicalNode,
+  fontFamily?: string | null,
+  fontSize?: string | null,
+): void {
+  if (!fontFamily && !fontSize) return;
+  const textNodes = collectTextNodes(blockNode);
+  if (textNodes.length === 0) return;
+
+  for (const tn of textNodes) {
+    const styleMap = new Map<string, string>();
+    const rawStyle = typeof tn.getStyle === 'function' ? tn.getStyle() : '';
+    if (rawStyle) {
+      for (const decl of rawStyle.split(';')) {
+        const colonIdx = decl.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+        const val = decl.slice(colonIdx + 1).trim();
+        if (prop && val) styleMap.set(prop, val);
+      }
+    }
+    if (fontFamily) {
+      styleMap.set('font-family', resolveFontStack(fontFamily));
+    }
+    if (fontSize) {
+      styleMap.set('font-size', fontSize.trim());
+    }
+    const serialized = Array.from(styleMap.entries())
+      .map(([k, v]) => `${k}: ${v}`)
+      .join('; ');
+    if (typeof tn.setStyle === 'function') {
+      tn.setStyle(serialized ? `${serialized};` : '');
+    }
+  }
+}
+
+function replaceSelectionTextInBlock(
+  blockNode: LexicalNode,
+  selectedText: string,
+  replacementText: string,
+): boolean {
+  if (!selectedText) return false;
+  const textNodes = collectTextNodes(blockNode);
+  if (textNodes.length === 0) return false;
+
+  let cumulative = '';
+  const entries: Array<{ node: TextNode; start: number; end: number }> = [];
+  for (const tn of textNodes) {
+    const start = cumulative.length;
+    cumulative += tn.getTextContent();
+    entries.push({ node: tn, start, end: cumulative.length });
+  }
+
+  let matchStart = cumulative.indexOf(selectedText);
+  if (matchStart === -1) {
+    const lowerCum = cumulative.toLowerCase();
+    matchStart = lowerCum.indexOf(selectedText.toLowerCase());
+  }
+  if (matchStart === -1) return false;
+  const matchEnd = matchStart + selectedText.length;
+
+  let insertedReplacement = false;
+  for (const entry of entries) {
+    if (entry.end <= matchStart || entry.start >= matchEnd) {
+      continue;
+    }
+    const text = entry.node.getTextContent();
+    const localStart = Math.max(0, matchStart - entry.start);
+    const localEnd = Math.min(text.length, matchEnd - entry.start);
+    const before = text.slice(0, localStart);
+    const after = text.slice(localEnd);
+
+    if (!insertedReplacement) {
+      entry.node.setTextContent(`${before}${replacementText}${after}`);
+      insertedReplacement = true;
+    } else {
+      const remaining = `${before}${after}`;
+      if (remaining.length > 0) {
+        entry.node.setTextContent(remaining);
+      } else {
+        entry.node.remove();
+      }
+    }
+  }
+
+  return insertedReplacement;
+}
+
 function describeOperations(commands: AIEditorOperation[], appliedCount: number): string {
   if (commands.length === 1) {
     const cmd = commands[0];
     switch (cmd.type) {
+      case 'replace_selection':
+        return `Rewrote selected text in ${cmd.block_id}`;
       case 'replace_block':
       case 'replace_block_range':
         return 'Updated document section';
@@ -300,14 +405,25 @@ function describeOperations(commands: AIEditorOperation[], appliedCount: number)
         return `Removed ${cmd.block_ids.length} block(s)`;
       case 'find_and_replace':
         return `Replaced "${cmd.find}"`;
-      case 'format_blocks':
-        return `Formatted ${cmd.block_ids.length} block(s)`;
+      case 'format_blocks': {
+        const parts = [
+          cmd.block_type,
+          cmd.font_family,
+          cmd.font_size,
+          cmd.alignment,
+        ].filter(Boolean);
+        return parts.length > 0
+          ? `Formatted ${cmd.block_ids.length} block(s) (${parts.join(', ')})`
+          : `Formatted ${cmd.block_ids.length} block(s)`;
+      }
       case 'format_inline':
         return `Styled "${cmd.target_text}"`;
       case 'reorder_blocks':
         return 'Reordered sections';
       case 'replace_document':
         return 'Rewrote document';
+      case 'clear_document':
+        return 'Cleared document content';
     }
   }
   return `Applied ${appliedCount} AI edits`;
@@ -432,6 +548,17 @@ export function executeAIEditorCommands(
       };
 
       for (const op of payload.commands) {
+        if (op.type === 'clear_document') {
+          root.clear();
+          const emptyP = $createParagraphNode();
+          root.append(emptyP);
+          affectedKeysSet.add(emptyP.getKey());
+          idToKey.clear();
+          idToKey.set('b0', emptyP.getKey());
+          appliedCount += 1;
+          continue;
+        }
+
         if (op.type === 'replace_document') {
           root.clear();
           const newNodes = markdownToLexicalBlocks(op.content_markdown, supportsRichBlocks);
@@ -444,6 +571,27 @@ export function executeAIEditorCommands(
             idToKey.set(`b${idx}`, child.getKey());
           });
           appliedCount += 1;
+          continue;
+        }
+
+        if (op.type === 'replace_selection') {
+          let target = resolveNode(op.block_id);
+          let ok = target
+            ? replaceSelectionTextInBlock(target, op.selected_text, op.replacement_text)
+            : false;
+          if (!ok) {
+            for (const candidate of root.getChildren()) {
+              if (replaceSelectionTextInBlock(candidate, op.selected_text, op.replacement_text)) {
+                target = candidate;
+                ok = true;
+                break;
+              }
+            }
+          }
+          if (ok && target) {
+            affectedKeysSet.add(target.getKey());
+            appliedCount += 1;
+          }
           continue;
         }
 
@@ -653,6 +801,10 @@ export function executeAIEditorCommands(
 
             if (op.alignment && $isElementNode(activeNode)) {
               activeNode.setFormat(op.alignment as TextAlign);
+            }
+
+            if (op.font_family || op.font_size) {
+              patchBlockTextStyle(activeNode, op.font_family, op.font_size);
             }
 
             affectedKeysSet.add(activeNode.getKey());

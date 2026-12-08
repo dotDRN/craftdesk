@@ -11,6 +11,13 @@ from retrieval.hybrid_retriever import HybridRetrievalService, hybrid_retrieval_
 from retrieval.vector_service import EmbedCallback
 from services.conversation_service import conversation_service
 from services.project_service import project_service, sanitize_indexable_content
+from services.structured_context import (
+    AttachedSourceItem,
+    CanonRuleItem,
+    RetrievedPassageItem,
+    StructuredContextPacket,
+    WebEvidenceItem,
+)
 from services.web_search_service import WebSearchResultItem
 
 DEFAULT_MODEL_CONTEXT_WINDOW = 12288
@@ -369,6 +376,7 @@ class AssembledContext:
     coverage_percent: float = 100.0
     truncated: bool = False
     file_coverage: List[Dict[str, Any]] = field(default_factory=list)
+    structured: Optional[StructuredContextPacket] = None
 
 
 class ContextAssembler:
@@ -417,6 +425,7 @@ class ContextAssembler:
         attached_parts: List[str] = []
         attached_filenames: List[str] = []
         file_coverage: List[Dict[str, Any]] = []
+        structured_packet = StructuredContextPacket()
         existing_msg_set = {
             m.strip() for m in (existing_message_contents or []) if m and m.strip()
         }
@@ -451,6 +460,7 @@ class ContextAssembler:
                 non_file_joined = "\n\n".join(kept_non_file)
                 sections.append(non_file_joined)
                 system_sections.append(non_file_joined)
+                structured_packet.surrounding_context = non_file_joined
 
             kept_file_sections: List[str] = []
             total_file_tokens = sum(
@@ -495,6 +505,14 @@ class ContextAssembler:
                 used_tokens += final_tok
                 if short_name and short_name not in attached_filenames:
                     attached_filenames.append(short_name)
+                structured_packet.attached_sources.append(
+                    AttachedSourceItem(
+                        name=short_name,
+                        content=selected_body,
+                        truncated=was_truncated,
+                        coverage_percent=cov_pct,
+                    )
+                )
 
             if kept_file_sections:
                 joined_files = "\n\n".join(kept_file_sections)
@@ -637,6 +655,14 @@ class ContextAssembler:
 
                     pin_blocks.append(p_text)
                     used_tokens += p_tokens
+                    structured_packet.attached_sources.append(
+                        AttachedSourceItem(
+                            name=pin_basename,
+                            content=selected_pin,
+                            truncated=pin_truncated,
+                            coverage_percent=cov_pct,
+                        )
+                    )
                     sources.append(
                         ContextSourceCitation(
                             source_type="pin",
@@ -675,6 +701,7 @@ class ContextAssembler:
                         sections.append(inst_block)
                         system_sections.append(inst_block)
                         used_tokens += inst_tokens
+                        structured_packet.project_rules = proj_obj.system_instructions.strip()
 
                 docs_res = await session.execute(
                     select(WorkspaceDocument)
@@ -688,6 +715,7 @@ class ContextAssembler:
                         + (" [CURRENTLY OPEN TAB]" if d.relative_path == active_doc_path else "")
                         for d in workspace_docs
                     ]
+                    structured_packet.workspace_inventory = inv_lines
                     inv_block = (
                         f"=== WORKSPACE DOCUMENT INVENTORY ({len(workspace_docs)} files indexed) ===\n"
                         + "\n".join(inv_lines)
@@ -790,6 +818,14 @@ class ContextAssembler:
                     break
                 memory_lines.append(mem_block)
                 used_tokens += mem_tokens
+                structured_packet.canon_rules.append(
+                    CanonRuleItem(
+                        category=mem.category,
+                        subject=mem.subject,
+                        authority=mem.authority,
+                        content=mem.content,
+                    )
+                )
                 sources.append(
                     ContextSourceCitation(
                         source_type="memory",
@@ -832,6 +868,15 @@ class ContextAssembler:
                         t_tokens = estimate_token_count(truncated_block)
                         chunk_blocks.append(truncated_block)
                         used_tokens += t_tokens
+                        structured_packet.retrieved_passages.append(
+                            RetrievedPassageItem(
+                                citation=chunk.context_citation,
+                                relative_path=chunk.relative_path,
+                                heading_breadcrumb=chunk.heading_breadcrumb,
+                                content=clean_chunk_text[:rem_chars] + "\n[... truncated]",
+                                score=chunk.bm25_score,
+                            )
+                        )
                         sources.append(
                             ContextSourceCitation(
                                 source_type="chunk",
@@ -847,6 +892,15 @@ class ContextAssembler:
 
                 chunk_blocks.append(block)
                 used_tokens += chunk_tokens
+                structured_packet.retrieved_passages.append(
+                    RetrievedPassageItem(
+                        citation=chunk.context_citation,
+                        relative_path=chunk.relative_path,
+                        heading_breadcrumb=chunk.heading_breadcrumb,
+                        content=clean_chunk_text,
+                        score=chunk.bm25_score,
+                    )
+                )
                 sources.append(
                     ContextSourceCitation(
                         source_type="chunk",
@@ -878,6 +932,7 @@ class ContextAssembler:
                     break
                 past_msg_lines.append(pm_line)
                 used_tokens += pm_tokens
+                structured_packet.past_discussions.append(pm_line)
                 sources.append(
                     ContextSourceCitation(
                         source_type="conversation",
@@ -903,6 +958,13 @@ class ContextAssembler:
                     break
                 web_blocks.append(w_block)
                 used_tokens += w_tokens
+                structured_packet.web_evidence.append(
+                    WebEvidenceItem(
+                        title=item.title,
+                        url=item.url,
+                        snippet=item.snippet,
+                    )
+                )
                 sources.append(
                     ContextSourceCitation(
                         source_type="web",
@@ -962,6 +1024,7 @@ class ContextAssembler:
                         sections.append(chat_block)
                         system_sections.append(chat_block)
                         used_tokens += c_tokens
+                        structured_packet.recent_history = list(chat_lines)
                         sources.append(
                             ContextSourceCitation(
                                 source_type="conversation",
@@ -1011,6 +1074,7 @@ class ContextAssembler:
             coverage_percent=coverage_percent,
             truncated=any_truncated,
             file_coverage=file_coverage,
+            structured=structured_packet,
         )
 
 

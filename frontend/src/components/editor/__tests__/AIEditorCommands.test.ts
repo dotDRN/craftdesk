@@ -254,4 +254,67 @@ describe('AIEditorCommands & CanonicalPatchApplier', () => {
     expect((patched.document.children[2].children[0] as any).text).toContain('Elena');
     expect((patched.document.children[4].children[0] as any).text).toBe('End of scene.');
   });
+
+  it('supports surgical replace_selection and font_family/font_size formatting in format_blocks', () => {
+    const snap = captureDocumentBlocks(editor, 1);
+    let result: any;
+
+    editor.dispatchCommand(EXECUTE_AI_EDITOR_COMMANDS, {
+      blockSnapshot: snap.blocks,
+      commands: [
+        {
+          type: 'replace_selection',
+          block_id: 'b1',
+          selected_text: 'burned manifest',
+          replacement_text: 'charred ledger',
+        },
+        {
+          type: 'format_blocks',
+          block_ids: ['b0'],
+          block_type: 'h1',
+          alignment: 'center',
+          font_family: 'Georgia',
+          font_size: '18pt',
+        },
+      ],
+      onResult: (res) => {
+        result = res;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.appliedCount).toBe(2);
+
+    editor.getEditorState().read(() => {
+      const children = $getRoot().getChildren();
+      expect($isHeadingNode(children[0])).toBe(true);
+      const h1Text = (children[0] as any).getFirstChild();
+      expect(h1Text.getStyle()).toContain('Georgia, serif');
+      expect(h1Text.getStyle()).toContain('18pt');
+      expect(children[1].getTextContent()).toBe('Mara stared at the charred ledger on the desk.');
+    });
+
+    // Clear entire document atomically and verify Undo All restores it cleanly
+    let clearResult: any;
+    editor.dispatchCommand(EXECUTE_AI_EDITOR_COMMANDS, {
+      commands: [{ type: 'clear_document' }],
+      onResult: (res) => {
+        clearResult = res;
+      },
+    });
+    expect(clearResult.ok).toBe(true);
+    editor.getEditorState().read(() => {
+      const children = $getRoot().getChildren();
+      expect(children).toHaveLength(1);
+      expect(children[0].getTextContent()).toBe('');
+    });
+
+    editor.dispatchCommand(RESTORE_AI_SNAPSHOT_COMMAND, {
+      canonical: clearResult.beforeCanonical,
+    });
+    editor.getEditorState().read(() => {
+      expect($getRoot().getChildren()).toHaveLength(4);
+      expect($getRoot().getChildren()[0].getTextContent()).toBe('The Harbor Incident');
+    });
+  });
 });

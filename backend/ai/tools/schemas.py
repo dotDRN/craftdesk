@@ -47,6 +47,12 @@ def validate_optional_folder_path(raw_path: Optional[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+class ReplaceSelectionArgs(BaseModel):
+    block_id: str = Field(..., min_length=2, description="Block ID containing the selected text (e.g. 'b1').")
+    selected_text: str = Field(..., min_length=1, description="Exact selected substring inside the block to replace.")
+    replacement_text: str = Field(..., description="Clean replacement text for the selected substring only.")
+
+
 class ReplaceBlockArgs(BaseModel):
     block_id: str = Field(..., min_length=2, description="Target block ID like 'b0' or 'b3'.")
     content_markdown: str = Field(..., description="Replacement Markdown content for this block.")
@@ -89,6 +95,49 @@ class FormatBlocksArgs(BaseModel):
     alignment: Optional[Literal["left", "center", "right", "justify"]] = Field(
         None, description="Optional text alignment."
     )
+    font_family: Optional[Literal["Inter", "Georgia", "Garamond", "JetBrains Mono"]] = Field(
+        None, description="Optional font family for the block(s)."
+    )
+    font_size: Optional[str] = Field(
+        None, description="Optional font size in points, e.g. '11pt', '14pt', '18pt', '24pt'."
+    )
+
+    @field_validator("font_family", mode="before")
+    @classmethod
+    def _normalize_font_family(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        raw = str(v).strip()
+        if not raw:
+            return None
+        lower = raw.lower()
+        if "georgia" in lower:
+            return "Georgia"
+        if "garamond" in lower:
+            return "Garamond"
+        if "jetbrains" in lower or "mono" in lower:
+            return "JetBrains Mono"
+        if "inter" in lower or "sans" in lower:
+            return "Inter"
+        return raw
+
+    @field_validator("font_size", mode="before")
+    @classmethod
+    def _normalize_font_size(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        raw = str(v).strip().lower()
+        if not raw:
+            return None
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:pt|px)?$", raw)
+        if not m:
+            raise ValueError(f"Invalid font_size '{v}'. Use e.g. '12pt' or '18pt'.")
+        num = float(m.group(1))
+        if num < 8 or num > 72:
+            raise ValueError(f"font_size '{v}' must be between 8pt and 72pt.")
+        if num.is_integer():
+            return f"{int(num)}pt"
+        return f"{num}pt"
 
 
 class FormatInlineArgs(BaseModel):
@@ -108,6 +157,10 @@ class ReorderBlocksArgs(BaseModel):
 
 class ReplaceDocumentArgs(BaseModel):
     content_markdown: str = Field(..., description="Full replacement Markdown document.")
+
+
+class ClearDocumentArgs(BaseModel):
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +207,10 @@ class ReadFileArgs(BaseModel):
 
 class CreateFileArgs(BaseModel):
     path: str = Field(..., min_length=1, description="Relative path for new file (e.g. 'Chapters/Ch5.md').")
-    content_markdown: str = Field("", description="Initial Markdown/text content.")
+    content_markdown: str = Field(
+        "",
+        description="Initial Markdown/text content. MUST be empty string '' unless the user explicitly asked to write content into the new file.",
+    )
     open_in_editor: bool = Field(True, description="Open newly created file in an editor tab.")
     overwrite: bool = Field(False, description="Overwrite if file already exists.")
 

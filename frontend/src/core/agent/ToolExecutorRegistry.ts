@@ -61,6 +61,7 @@ export interface ToolHandler {
 }
 
 const EDITOR_WRITE_TOOL_NAMES = new Set([
+  'replace_selection',
   'replace_block',
   'replace_block_range',
   'insert_blocks',
@@ -70,6 +71,7 @@ const EDITOR_WRITE_TOOL_NAMES = new Set([
   'format_inline',
   'reorder_blocks',
   'replace_document',
+  'clear_document',
 ]);
 
 export function mapToolCallToEditorOperation(
@@ -77,6 +79,13 @@ export function mapToolCallToEditorOperation(
   args: Record<string, unknown>,
 ): AIEditorOperation | null {
   switch (toolName) {
+    case 'replace_selection':
+      return {
+        type: 'replace_selection',
+        block_id: String(args.block_id || ''),
+        selected_text: String(args.selected_text || ''),
+        replacement_text: String(args.replacement_text ?? ''),
+      };
     case 'replace_block':
       return {
         type: 'replace_block',
@@ -117,6 +126,8 @@ export function mapToolCallToEditorOperation(
         block_ids: Array.isArray(args.block_ids) ? args.block_ids.map(String) : [],
         block_type: (args.block_type as any) || undefined,
         alignment: (args.alignment as any) || undefined,
+        font_family: (args.font_family as any) || undefined,
+        font_size: (args.font_size as any) || undefined,
       };
     case 'format_inline':
       return {
@@ -137,6 +148,10 @@ export function mapToolCallToEditorOperation(
       return {
         type: 'replace_document',
         content_markdown: String(args.content_markdown || ''),
+      };
+    case 'clear_document':
+      return {
+        type: 'clear_document',
       };
     default:
       return null;
@@ -317,8 +332,22 @@ export class ToolExecutorRegistry {
       return handler.describe(args).label;
     }
     switch (toolName) {
-      case 'format_blocks':
-        return `Formatted ${(args.block_ids as string[] | undefined)?.length || 1} block(s)`;
+      case 'replace_selection':
+        return `Rewrote selection in ${String(args.block_id || 'block')}`;
+      case 'format_blocks': {
+        const parts = [
+          args.block_type,
+          args.font_family,
+          args.font_size,
+          args.alignment,
+        ]
+          .filter(Boolean)
+          .map(String);
+        const count = (args.block_ids as string[] | undefined)?.length || 1;
+        return parts.length > 0
+          ? `Formatted ${count} block(s) (${parts.join(', ')})`
+          : `Formatted ${count} block(s)`;
+      }
       case 'format_inline':
         return `Styled "${String(args.target_text || '')}"`;
       case 'replace_block':
@@ -335,6 +364,8 @@ export class ToolExecutorRegistry {
         return 'Reordered sections';
       case 'replace_document':
         return 'Updated full document';
+      case 'clear_document':
+        return 'Cleared document content';
       default:
         return toolName;
     }
@@ -377,16 +408,24 @@ export class ToolExecutorRegistry {
       }
 
       // Validate workspace paths up front before prompting for user confirmation
+      const effectiveArgs: Record<string, unknown> = { ...(current.arguments || {}) };
+      if (
+        (current.tool_name === 'delete_file' || current.tool_name === 'rename_file') &&
+        (!effectiveArgs.path || !String(effectiveArgs.path).trim()) &&
+        ctx.activeTabPath
+      ) {
+        effectiveArgs.path = ctx.activeTabPath;
+      }
+
       try {
-        const a = current.arguments || {};
-        if (typeof a.path === 'string') assertSafeRelativePath(a.path);
-        if (typeof a.source_path === 'string') assertSafeRelativePath(a.source_path);
-        if (typeof a.destination_path === 'string') assertSafeRelativePath(a.destination_path);
-        if (typeof a.destination_folder === 'string') {
-          assertSafeRelativePath(a.destination_folder, { allowRoot: true });
+        if (typeof effectiveArgs.path === 'string') assertSafeRelativePath(effectiveArgs.path);
+        if (typeof effectiveArgs.source_path === 'string') assertSafeRelativePath(effectiveArgs.source_path);
+        if (typeof effectiveArgs.destination_path === 'string') assertSafeRelativePath(effectiveArgs.destination_path);
+        if (typeof effectiveArgs.destination_folder === 'string') {
+          assertSafeRelativePath(effectiveArgs.destination_folder, { allowRoot: true });
         }
-        if (typeof a.folder_path === 'string') {
-          assertSafeRelativePath(a.folder_path, { allowRoot: true });
+        if (typeof effectiveArgs.folder_path === 'string') {
+          assertSafeRelativePath(effectiveArgs.folder_path, { allowRoot: true });
         }
       } catch (pathErr: any) {
         const msg = pathErr?.message || 'Invalid workspace path.';
@@ -407,7 +446,7 @@ export class ToolExecutorRegistry {
         continue;
       }
 
-      const desc = handler.describe(current.arguments);
+      const desc = handler.describe(effectiveArgs);
       const permDecision = useAIPermissionsStore
         .getState()
         .evaluatePermission(handler.permissionDomain);
@@ -445,7 +484,7 @@ export class ToolExecutorRegistry {
         const approved = await agentStore.requestConfirmation({
           callId: current.call_id,
           toolName: current.tool_name,
-          arguments: current.arguments,
+          arguments: effectiveArgs,
           title: desc.title,
           summary: desc.summary,
           targetPath: desc.targetPath,
@@ -476,7 +515,7 @@ export class ToolExecutorRegistry {
       });
 
       try {
-        const res = await handler.execute(current.arguments, ctx);
+        const res = await handler.execute(effectiveArgs, ctx);
         agentStore.updateStep(current.call_id, {
           status: 'done',
           detail: desc.summary,

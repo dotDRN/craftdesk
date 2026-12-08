@@ -12,6 +12,7 @@ import { $isCodeNode } from '@lexical/code';
 import type {
   DocumentBlocksSnapshot,
   DocumentOutlineEntry,
+  DocumentStyleProfile,
   IndexedBlock,
 } from './aiEditorOperationTypes';
 
@@ -135,14 +136,64 @@ export function buildDocumentOutline(blocks: IndexedBlock[]): DocumentOutlineEnt
   return outline;
 }
 
+function collectStyleCounts(
+  node: LexicalNode,
+  fontFamilyCounts: Map<string, number>,
+  fontSizeCounts: Map<string, number>,
+): void {
+  if ($isTextNode(node)) {
+    const rawStyle = typeof node.getStyle === 'function' ? node.getStyle() : '';
+    if (rawStyle) {
+      for (const decl of rawStyle.split(';')) {
+        const colonIdx = decl.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+        const val = decl.slice(colonIdx + 1).trim();
+        if (!val) continue;
+        if (prop === 'font-family') {
+          fontFamilyCounts.set(val, (fontFamilyCounts.get(val) || 0) + 1);
+        } else if (prop === 'font-size') {
+          fontSizeCounts.set(val, (fontSizeCounts.get(val) || 0) + 1);
+        }
+      }
+    }
+    return;
+  }
+  if ($isElementNode(node)) {
+    for (const child of node.getChildren()) {
+      collectStyleCounts(child, fontFamilyCounts, fontSizeCounts);
+    }
+  }
+}
+
+function topCountKey(counts: Map<string, number>): string | undefined {
+  let bestKey: string | undefined;
+  let bestVal = 0;
+  for (const [k, v] of counts.entries()) {
+    if (v > bestVal) {
+      bestVal = v;
+      bestKey = k;
+    }
+  }
+  return bestKey;
+}
+
 /**
  * Captures all top-level Lexical blocks with stable turn IDs (`b0..bN`),
- * Lexical node keys, Markdown representations, and content hashes.
+ * Lexical node keys, Markdown representations, content hashes, and spatial/style state.
  */
 export function captureDocumentBlocks(
   editor: LexicalEditor | null | undefined,
   bufferVersion = 1,
 ): DocumentBlocksSnapshot {
+  const emptyStyle: DocumentStyleProfile = {
+    word_count: 0,
+    paragraph_count: 0,
+    has_headings: false,
+    heading_levels: [],
+    has_lists: false,
+  };
+
   if (!editor || typeof editor.getEditorState !== 'function') {
     return {
       blocks: [],
@@ -150,12 +201,18 @@ export function captureDocumentBlocks(
       bufferVersion,
       totalChars: 0,
       estimatedTokens: 0,
+      selectedBlockIds: [],
+      isEmptyDocument: true,
+      documentStyle: emptyStyle,
     };
   }
 
   let blocks: IndexedBlock[] = [];
   let totalChars = 0;
   let focusBlockIndex: number | undefined;
+  let selectedBlockIds: string[] = [];
+  const fontFamilyCounts = new Map<string, number>();
+  const fontSizeCounts = new Map<string, number>();
 
   try {
     editor.getEditorState().read(() => {
@@ -164,9 +221,23 @@ export function captureDocumentBlocks(
 
       const selection = $getSelection();
       let focusTopKey: string | null = null;
+      let selLo = -1;
+      let selHi = -1;
+
       if ($isRangeSelection(selection)) {
-        const top = selection.anchor.getNode().getTopLevelElement();
-        if (top) focusTopKey = top.getKey();
+        const anchorTop = selection.anchor.getNode().getTopLevelElement();
+        const focusTop = selection.focus.getNode().getTopLevelElement();
+        if (focusTop) focusTopKey = focusTop.getKey();
+        else if (anchorTop) focusTopKey = anchorTop.getKey();
+
+        if (!selection.isCollapsed() && anchorTop && focusTop) {
+          const aIdx = children.indexOf(anchorTop);
+          const fIdx = children.indexOf(focusTop);
+          if (aIdx !== -1 && fIdx !== -1) {
+            selLo = Math.min(aIdx, fIdx);
+            selHi = Math.max(aIdx, fIdx);
+          }
+        }
       }
 
       blocks = children.map((child, idx) => {
@@ -174,6 +245,10 @@ export function captureDocumentBlocks(
         if (focusTopKey && key === focusTopKey) {
           focusBlockIndex = idx;
         }
+        if (selLo !== -1 && idx >= selLo && idx <= selHi) {
+          selectedBlockIds.push(`b${idx}`);
+        }
+        collectStyleCounts(child, fontFamilyCounts, fontSizeCounts);
         const serialized = serializeTopLevelBlock(child);
         totalChars += serialized.markdown.length;
         return {
@@ -196,8 +271,47 @@ export function captureDocumentBlocks(
       bufferVersion,
       totalChars: 0,
       estimatedTokens: 0,
+      selectedBlockIds: [],
+      isEmptyDocument: true,
+      documentStyle: emptyStyle,
     };
   }
+
+  let wordCount = 0;
+  let paragraphCount = 0;
+  let hasHeadings = false;
+  let hasLists = false;
+  const headingLevelSet = new Set<number>();
+
+  for (const blk of blocks) {
+    const trimmed = blk.text.trim();
+    if (trimmed) {
+      wordCount += trimmed.split(/\s+/).length;
+    }
+    if (blk.type === 'paragraph') paragraphCount += 1;
+    if (blk.type === 'heading') {
+      hasHeadings = true;
+      if (blk.level) headingLevelSet.add(blk.level);
+    }
+    if (blk.type === 'list') hasLists = true;
+  }
+
+  const isEmptyDocument =
+    blocks.length === 0 || (blocks.length === 1 && blocks[0].text.trim().length === 0);
+
+  const documentStyle: DocumentStyleProfile = {
+    word_count: wordCount,
+    paragraph_count: paragraphCount,
+    has_headings: hasHeadings,
+    heading_levels: Array.from(headingLevelSet).sort((a, b) => a - b),
+    has_lists: hasLists,
+    ...(topCountKey(fontFamilyCounts)
+      ? { dominant_font_family: topCountKey(fontFamilyCounts) }
+      : {}),
+    ...(topCountKey(fontSizeCounts)
+      ? { dominant_font_size: topCountKey(fontSizeCounts) }
+      : {}),
+  };
 
   return {
     blocks,
@@ -206,6 +320,10 @@ export function captureDocumentBlocks(
     totalChars,
     estimatedTokens: Math.ceil(totalChars / 4),
     focusBlockIndex,
+    cursorBlockId: focusBlockIndex !== undefined ? `b${focusBlockIndex}` : undefined,
+    selectedBlockIds,
+    isEmptyDocument,
+    documentStyle,
   };
 }
 

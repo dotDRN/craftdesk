@@ -634,7 +634,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     ).toBe('Partial output before stop.');
   });
 
-  it('extracts clean prose from .docx activeTab, includes other open tabs in explicit_context, and syncs turns into useChatStore', async () => {
+  it('extracts clean prose from .docx activeTab, includes other open tabs in explicit_context, and stays decoupled from useChatStore', async () => {
     let capturedBody: any = null;
     globalThis.fetch = vi.fn().mockImplementation((_url, init?: RequestInit) => {
       if (init?.body) {
@@ -708,12 +708,12 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     expect(capturedBody.explicit_context).toContain('=== OPEN WORKSPACE TAB: New Ch.md ===');
     expect(capturedBody.explicit_context).toContain('The dark forest scene from New Ch.');
 
-    // Verify turn was recorded in useChatStore under the server's conversation_id
+    // Verify Interaction Bar stays independent and does NOT mutate useChatStore
+    expect(capturedBody.persist_to_chat).toBe(false);
+    expect(capturedBody.conversation_id).toBeUndefined();
     const chatState = useChatStore.getState();
-    expect(chatState.activeConversationId).toBe('conv-shared-77');
-    expect(chatState.messages).toHaveLength(2);
-    expect(chatState.messages[0].content).toBe('Compare Ch 1.docx with New Ch.md');
-    expect(chatState.messages[1].content).toBe('Cross-document analysis complete.');
+    expect(chatState.activeConversationId).toBeNull();
+    expect(chatState.messages).toHaveLength(0);
   });
 
   it('renders attach button & context pill, opens preview, and sends fallback chat messages to /api/ai/interact', async () => {
@@ -773,10 +773,12 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     });
 
     expect(capturedBody.explicit_context).toContain('Clockwork spire lore.');
-    expect(capturedBody.messages).toEqual([
+    expect(capturedBody.persist_to_chat).toBe(false);
+    expect(capturedBody.chat_reference_messages).toEqual([
       { role: 'user', content: 'Remember secret code Emerald-4.' },
       { role: 'assistant', content: 'Noted Emerald-4.' },
     ]);
+    expect(capturedBody.messages).toBeUndefined();
     useContextStore.getState().clearContext();
   });
 });

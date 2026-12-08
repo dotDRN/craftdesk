@@ -334,9 +334,10 @@ export const Sidebar = () => {
                                         onChange={(e) => setDialogInput(e.target.value)}
                                         placeholder="Name..."
                                     />
-                                    {dialogError && <p className="text-red-500 text-xs mt-2">{dialogError}</p>}
                                 </div>
                             )}
+
+                            {dialogError && <p className="text-red-500 text-xs mb-3">{dialogError}</p>}
 
                             <div className="flex justify-end gap-2">
                                 <button 

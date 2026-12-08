@@ -88,6 +88,44 @@ describe('DocumentBlockIndexer', () => {
 
     expect(snapshot.outline.length).toBeGreaterThanOrEqual(2);
     expect(snapshot.outline[0].block_id).toBe('b0');
+    expect(snapshot.isEmptyDocument).toBe(false);
+    expect(snapshot.documentStyle.has_headings).toBe(true);
+    expect(snapshot.documentStyle.heading_levels).toEqual([1]);
+    expect(snapshot.documentStyle.has_lists).toBe(true);
+    expect(snapshot.documentStyle.word_count).toBeGreaterThan(5);
+  });
+
+  it('captures dominant font style and detects empty documents', () => {
+    const emptyEditor = createRichTestEditor();
+    emptyEditor.update(
+      () => {
+        const root = $getRoot();
+        root.clear();
+        root.append($createParagraphNode());
+      },
+      { discrete: true },
+    );
+    const emptySnap = captureDocumentBlocks(emptyEditor, 1);
+    expect(emptySnap.isEmptyDocument).toBe(true);
+    expect(emptySnap.selectedBlockIds).toEqual([]);
+
+    const styledEditor = createRichTestEditor();
+    styledEditor.update(
+      () => {
+        const root = $getRoot();
+        root.clear();
+        const p = $createParagraphNode();
+        const t = $createTextNode('Styled copy here');
+        t.setStyle('font-family: Georgia, serif; font-size: 14pt;');
+        p.append(t);
+        root.append(p);
+      },
+      { discrete: true },
+    );
+    const styledSnap = captureDocumentBlocks(styledEditor, 1);
+    expect(styledSnap.isEmptyDocument).toBe(false);
+    expect(styledSnap.documentStyle.dominant_font_family).toBe('Georgia, serif');
+    expect(styledSnap.documentStyle.dominant_font_size).toBe('14pt');
   });
 
   it('truncates large documents to outline + focus window when exceeding maxTokens', () => {

@@ -9,6 +9,7 @@ from ai.capabilities.registry import CapabilityPlan, capability_registry
 from ai.operations import get_operation
 from ai.options import AIRequestOptions
 from ai.providers.exceptions import ToolCallingUnsupportedError
+from ai.tools.content_sanitizer import sanitize_tool_arguments
 from ai.tools.registry import tool_registry
 from api.schemas.ai import InteractContinueRequest, InteractRequest
 from services.agent_session_service import AgentRunSession, agent_session_service
@@ -20,7 +21,14 @@ from services.context_assembler import (
     sanitize_chat_history_for_attachments,
 )
 from services.conversation_service import conversation_service
+from services.intent_evaluator import intent_evaluator
 from services.project_service import project_service
+from services.structured_context import (
+    IntentPacket,
+    StructuredContextPacket,
+    StructuredPromptBuilder,
+    format_agent_user_turn,
+)
 from services.web_search_service import (
     WebSearchCallback,
     WebSearchResultItem,
@@ -158,32 +166,35 @@ class OrchestratorService:
                     ack_msg += " *(Updated and superseded previous rule)*"
                 yield f"data: {json.dumps({'type': 'token', 'content': ack_msg})}\n\n"
 
-                # Record in conversation history if active
-                conv = await conversation_service.get_or_create_conversation(
-                    session=session,
-                    conversation_id=req.conversation_id,
-                    project_id=req.project_id.strip(),
-                )
-                await conversation_service.append_message(
-                    session=session,
-                    conversation_id=conv.id,
-                    project_id=req.project_id.strip(),
-                    role="user",
-                    content=req.prompt,
-                    task_type="remember",
-                    authority_tier="user_confirmed",
-                )
-                saved_msg = await conversation_service.append_message(
-                    session=session,
-                    conversation_id=conv.id,
-                    project_id=req.project_id.strip(),
-                    role="assistant",
-                    content=ack_msg,
-                    task_type="remember",
-                    authority_tier="user_confirmed",
-                )
-                await session.commit()
-                yield f"data: {json.dumps({'type': 'done', 'conversation_id': conv.id, 'message_id': saved_msg.id})}\n\n"
+                # Record in conversation history if active and persist_to_chat is enabled
+                if req.persist_to_chat:
+                    conv = await conversation_service.get_or_create_conversation(
+                        session=session,
+                        conversation_id=req.conversation_id,
+                        project_id=req.project_id.strip(),
+                    )
+                    await conversation_service.append_message(
+                        session=session,
+                        conversation_id=conv.id,
+                        project_id=req.project_id.strip(),
+                        role="user",
+                        content=req.prompt,
+                        task_type="remember",
+                        authority_tier="user_confirmed",
+                    )
+                    saved_msg = await conversation_service.append_message(
+                        session=session,
+                        conversation_id=conv.id,
+                        project_id=req.project_id.strip(),
+                        role="assistant",
+                        content=ack_msg,
+                        task_type="remember",
+                        authority_tier="user_confirmed",
+                    )
+                    await session.commit()
+                    yield f"data: {json.dumps({'type': 'done', 'conversation_id': conv.id, 'message_id': saved_msg.id})}\n\n"
+                else:
+                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
             except Exception as exc:
                 yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
@@ -499,7 +510,7 @@ class OrchestratorService:
         )
         saved_msg_id: Optional[str] = None
 
-        if session is not None and (
+        if req.persist_to_chat and session is not None and (
             (req.project_id and req.project_id.strip())
             or (resolved_conv_id and resolved_conv_id.strip())
         ):
@@ -654,12 +665,17 @@ class OrchestratorService:
         temperature: float,
         allow_tools: bool = True,
         buffer_text: bool = False,
+        tool_names: Optional[List[str]] = None,
+        attached_filenames: Optional[List[str]] = None,
+        user_prompt: str = "",
         is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Executes a single LLM turn (native tool-calling or JSON fallback) and yields internal/SSE items."""
         openai_tools = (
             tool_registry.to_openai_tools(
-                categories=tool_categories, excluded_domains=excluded_domains
+                categories=tool_categories,
+                excluded_domains=excluded_domains,
+                tool_names=tool_names,
             )
             if allow_tools
             else []
@@ -731,7 +747,9 @@ class OrchestratorService:
             fallback_messages = [dict(m) for m in messages]
             if allow_tools and openai_tools:
                 docs = tool_registry.to_fallback_prompt_docs(
-                    categories=tool_categories, excluded_domains=excluded_domains
+                    categories=tool_categories,
+                    excluded_domains=excluded_domains,
+                    tool_names=tool_names,
                 )
                 if fallback_messages and fallback_messages[0].get("role") == "system":
                     fallback_messages[0] = {
@@ -836,6 +854,12 @@ class OrchestratorService:
                 continue
             try:
                 clean_args = tool_registry.validate_call(fn_name, raw_tc["arguments"])
+                clean_args = sanitize_tool_arguments(
+                    spec.name,
+                    clean_args,
+                    attached_filenames=attached_filenames,
+                    user_prompt=user_prompt,
+                )
             except Exception as exc:
                 yield {
                     "kind": "sse",
@@ -915,17 +939,43 @@ class OrchestratorService:
             req.permissions
         )
         perms = req.permissions or {}
-        has_attachments = bool(assembled and assembled.attached_files_block)
-        sys_context = (
-            assembled.system_context
-            if (has_attachments and assembled and assembled.system_context)
-            else effective_context
+        has_attachments = bool(assembled and (assembled.attached_files_block or (assembled.structured and assembled.structured.has_attachments)))
+        attached_filenames = list(assembled.attached_filenames) if assembled else []
+
+        structured_ctx = (
+            assembled.structured
+            if (assembled and assembled.structured is not None)
+            else StructuredContextPacket(surrounding_context=effective_context or None)
         )
-        sys_prompt = self._build_agent_system_prompt(
-            req=req,
-            effective_context=sys_context,
+        if req.chat_reference_messages:
+            ref_lines = [
+                f"{m.role.capitalize()}: {m.content.strip()[:1200]}"
+                for m in req.chat_reference_messages[-10:]
+                if m.role != "system" and m.content and m.content.strip()
+            ]
+            if ref_lines:
+                structured_ctx.ai_chat_reference = ref_lines
+
+        # Evaluate 2-stage hybrid + semantic intent packet from structured context & spatial editor state
+        intent_packet: IntentPacket = await intent_evaluator.evaluate(
+            prompt=req.prompt,
+            editor_scope=req.editor_scope,
+            has_attachments=has_attachments,
+            has_workspace_tree=bool(req.workspace_tree),
+            workspace_tree=req.workspace_tree,
+            provider=provider,
+            embed_fn=getattr(provider, "embed", None),
+        )
+        yield f"data: {json.dumps({'type': 'intent', 'capability': plan.capability_id, 'emits_proposal': plan.emits_proposal, 'proposal_operation': plan.proposal_operation, 'needs_web_search': plan.needs_web_search, 'tools_used': plan.tools_used, 'action_kind': intent_packet.action_kind, 'target_scope': intent_packet.target_scope, 'confidence': intent_packet.confidence})}\n\n"
+
+        sys_prompt = StructuredPromptBuilder.build_system_prompt(
+            intent=intent_packet,
+            structured_ctx=structured_ctx,
             active_doc_path=active_doc_path,
+            editor_scope=req.editor_scope,
             selected_text=selected_text,
+            workspace_tree=req.workspace_tree,
+            fallback_context_text=effective_context,
         )
 
         messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
@@ -949,10 +999,12 @@ class OrchestratorService:
                 if non_sys_history[idx]["role"] == "user":
                     non_sys_history[idx] = {
                         "role": "user",
-                        "content": format_user_message_with_attachments(
+                        "content": format_agent_user_turn(
                             non_sys_history[idx]["content"],
-                            assembled.attached_files_block,
-                            assembled.attached_filenames,
+                            structured_ctx,
+                            intent_packet,
+                            attached_files_block=assembled.attached_files_block,
+                            attached_filenames=attached_filenames,
                         ),
                     }
                     break
@@ -963,19 +1015,59 @@ class OrchestratorService:
             req.editor_scope
             and (req.editor_scope.document_path or req.editor_scope.document_blocks)
         )
-        enforce_write_tool = (
-            has_active_doc
-            and "inFileEdits" not in excluded_domains
-            and "editor_write" in plan.tool_categories
-            and _looks_like_in_file_write_request(req.prompt)
-        )
+
+        # Scope tools cleanly according to evaluated intent & permissions
+        if intent_packet.action_kind == "read_only_qa":
+            effective_tool_categories = ["editor_read", "file_read"]
+            effective_tool_names: Optional[List[str]] = None
+            enforce_write_tool = False
+        elif intent_packet.action_kind == "file_manage":
+            effective_tool_categories = ["file_read", "file_write", "file_destructive"]
+            effective_tool_names = None
+            has_permitted_file_mutators = any(
+                not spec.is_read_only
+                for spec in tool_registry.list_specs(
+                    categories=effective_tool_categories,
+                    excluded_domains=excluded_domains,
+                )
+            )
+            enforce_write_tool = has_permitted_file_mutators
+        elif intent_packet.action_kind == "compound":
+            merged_cats = list(
+                dict.fromkeys(list(plan.tool_categories) + list(intent_packet.tool_categories))
+            )
+            effective_tool_categories = merged_cats
+            effective_tool_names = None
+            enforce_write_tool = (
+                has_active_doc
+                and "inFileEdits" not in excluded_domains
+                and intent_packet.requires_write_tool
+            )
+        else:
+            effective_tool_categories = (
+                list(intent_packet.tool_categories)
+                if intent_packet.tool_categories
+                else list(plan.tool_categories)
+            )
+            effective_tool_names = (
+                list(intent_packet.preferred_tools)
+                if (intent_packet.preferred_tools and intent_packet.confidence >= 0.78)
+                else None
+            )
+            enforce_write_tool = (
+                has_active_doc
+                and "inFileEdits" not in excluded_domains
+                and intent_packet.requires_write_tool
+                and intent_packet.action_kind
+                in ("edit_existing", "insert_new", "replace_all", "format_only")
+            )
 
         turn_summary: Optional[Dict[str, Any]] = None
         try:
             async for item in self._run_agent_llm_turn(
                 provider=provider,
                 messages=messages,
-                tool_categories=plan.tool_categories,
+                tool_categories=effective_tool_categories,
                 excluded_domains=excluded_domains,
                 use_fallback_mode=False,
                 turbo_mode=turbo_mode,
@@ -983,6 +1075,9 @@ class OrchestratorService:
                 temperature=plan.temperature,
                 allow_tools=True,
                 buffer_text=enforce_write_tool,
+                tool_names=effective_tool_names,
+                attached_filenames=attached_filenames,
+                user_prompt=req.prompt,
                 is_disconnected=is_disconnected,
             ):
                 if item["kind"] == "sse":
@@ -1001,21 +1096,35 @@ class OrchestratorService:
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             return
 
-        # 1-shot corrective retry if the user asked to write into the file but the LLM replied only in chat text
+        # 1-shot corrective retry if the user asked to write/edit/format/manage files but LLM replied only in chat text
         if (
             enforce_write_tool
             and not turn_summary["validated_calls"]
             and (turn_summary.get("text") or "").strip()
         ):
+            if intent_packet.action_kind == "file_manage":
+                nudge_content = (
+                    "You replied in chat text instead of calling a workspace file tool. "
+                    "Do NOT edit document text or reply in prose alone — call the exact workspace tool "
+                    "(create_file, rename_file, delete_file, move_file, delete_folder, create_folder, open_file) NOW."
+                )
+            elif "clear_document" in (intent_packet.preferred_tools or []):
+                nudge_content = (
+                    "You replied in chat text instead of clearing the active document. "
+                    "Call clear_document NOW with empty arguments {}."
+                )
+            else:
+                nudge_tools = ", ".join(intent_packet.preferred_tools[:4]) if intent_packet.preferred_tools else "insert_blocks, replace_block, replace_document"
+                nudge_content = (
+                    f"You replied in chat text instead of updating the active document ({intent_packet.action_kind}). "
+                    f"Do NOT reply with prose alone — invoke the appropriate editor tool ({nudge_tools}) NOW "
+                    "with clean, properly formatted content (no chat wrappers and no raw filenames in headings)."
+                )
             retry_messages = messages + [
                 turn_summary["assistant_msg"],
                 {
                     "role": "user",
-                    "content": (
-                        "You replied in chat text instead of modifying the open file. "
-                        "Do NOT reply with prose alone—call insert_blocks, replace_block, or replace_document NOW "
-                        "to write that content directly into the active document."
-                    ),
+                    "content": nudge_content,
                 },
             ]
             retry_summary: Optional[Dict[str, Any]] = None
@@ -1023,7 +1132,7 @@ class OrchestratorService:
                 async for item in self._run_agent_llm_turn(
                     provider=provider,
                     messages=retry_messages,
-                    tool_categories=["editor_write", "editor_read"],
+                    tool_categories=effective_tool_categories,
                     excluded_domains=excluded_domains,
                     use_fallback_mode=turn_summary["use_fallback_mode"],
                     turbo_mode=turbo_mode,
@@ -1031,6 +1140,9 @@ class OrchestratorService:
                     temperature=0.2,
                     allow_tools=True,
                     buffer_text=True,
+                    tool_names=effective_tool_names,
+                    attached_filenames=attached_filenames,
+                    user_prompt=req.prompt,
                     is_disconnected=is_disconnected,
                 ):
                     if item["kind"] == "sse":
@@ -1045,18 +1157,23 @@ class OrchestratorService:
             if retry_summary and retry_summary["validated_calls"]:
                 turn_summary = retry_summary
                 messages = retry_messages
-                summary_msg = (retry_summary.get("text") or "").strip() or (
-                    "Applied edits directly to the document."
-                )
-                yield f"data: {json.dumps({'type': 'token', 'content': summary_msg})}\n\n"
-                turn_summary["text"] = summary_msg
+                retry_text = (retry_summary.get("text") or "").strip()
+                if retry_text:
+                    yield f"data: {json.dumps({'type': 'token', 'content': retry_text})}\n\n"
+                    turn_summary["text"] = retry_text
+                elif intent_packet.action_kind != "file_manage":
+                    summary_msg = "Applied edits directly to the document."
+                    yield f"data: {json.dumps({'type': 'token', 'content': summary_msg})}\n\n"
+                    turn_summary["text"] = summary_msg
+                else:
+                    turn_summary["text"] = ""
             elif turn_summary.get("text"):
                 yield f"data: {json.dumps({'type': 'token', 'content': turn_summary['text']})}\n\n"
         elif enforce_write_tool:
             buffered_text = (turn_summary.get("text") or "").strip()
             if buffered_text:
                 yield f"data: {json.dumps({'type': 'token', 'content': buffered_text})}\n\n"
-            elif turn_summary["validated_calls"]:
+            elif turn_summary["validated_calls"] and intent_packet.action_kind != "file_manage":
                 summary_msg = "Applied edits directly to the document."
                 yield f"data: {json.dumps({'type': 'token', 'content': summary_msg})}\n\n"
                 turn_summary["text"] = summary_msg
@@ -1069,7 +1186,7 @@ class OrchestratorService:
             pending_ids = [c["id"] for c in validated_calls]
             run_sess = agent_session_service.create_session(
                 messages=messages,
-                tool_categories=plan.tool_categories,
+                tool_categories=effective_tool_categories,
                 excluded_domains=excluded_domains,
                 project_id=req.project_id,
                 conversation_id=req.conversation_id
@@ -1080,27 +1197,33 @@ class OrchestratorService:
                 use_fallback_mode=turn_summary["use_fallback_mode"],
                 permissions=perms,
                 pending_call_ids=pending_ids,
+                attached_filenames=attached_filenames,
+                tool_names=effective_tool_names,
+                persist_to_chat=req.persist_to_chat,
             )
             yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
             return
 
-        # Single-turn agent completion — persist to episodic memory
+        # Single-turn agent completion — persist to episodic memory only when persist_to_chat is True
         full_output = turn_summary["text"] or (
             f"Executed {len(validated_calls)} workspace/editor command(s)."
             if validated_calls
             else ""
         )
-        resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
-            session=session,
-            project_id=req.project_id,
-            conversation_id=req.conversation_id
-            or (assembled.conversation_id if assembled else None),
-            user_prompt=req.prompt,
-            assistant_text=full_output,
-            active_doc_path=active_doc_path,
-            assembled=assembled,
-        )
+        resolved_conv_id: Optional[str] = None
+        saved_msg_id: Optional[str] = None
+        if req.persist_to_chat:
+            resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
+                session=session,
+                project_id=req.project_id,
+                conversation_id=req.conversation_id
+                or (assembled.conversation_id if assembled else None),
+                user_prompt=req.prompt,
+                assistant_text=full_output,
+                active_doc_path=active_doc_path,
+                assembled=assembled,
+            )
         done_event: Dict[str, Any] = {"type": "done"}
         if resolved_conv_id:
             done_event["conversation_id"] = resolved_conv_id
@@ -1188,6 +1311,9 @@ class OrchestratorService:
                 perms=run_sess.permissions,
                 temperature=0.25,
                 allow_tools=allow_more_tools,
+                tool_names=run_sess.tool_names,
+                attached_filenames=run_sess.attached_filenames,
+                user_prompt=run_sess.original_prompt,
                 is_disconnected=is_disconnected,
             ):
                 if item["kind"] == "sse":
@@ -1225,15 +1351,18 @@ class OrchestratorService:
             if validated_calls
             else ""
         )
-        resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
-            session=session,
-            project_id=run_sess.project_id,
-            conversation_id=run_sess.conversation_id,
-            user_prompt=run_sess.original_prompt,
-            assistant_text=full_output,
-            active_doc_path=run_sess.active_doc_path,
-            assembled=None,
-        )
+        resolved_conv_id: Optional[str] = None
+        saved_msg_id: Optional[str] = None
+        if run_sess.persist_to_chat:
+            resolved_conv_id, saved_msg_id = await self._persist_agent_turn(
+                session=session,
+                project_id=run_sess.project_id,
+                conversation_id=run_sess.conversation_id,
+                user_prompt=run_sess.original_prompt,
+                assistant_text=full_output,
+                active_doc_path=run_sess.active_doc_path,
+                assembled=None,
+            )
         done_event: Dict[str, Any] = {"type": "done"}
         if resolved_conv_id:
             done_event["conversation_id"] = resolved_conv_id

@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 from pydantic import BaseModel
 
 from ai.tools.schemas import (
+    ClearDocumentArgs,
     CreateFileArgs,
     CreateFolderArgs,
     DeleteBlocksArgs,
@@ -26,6 +27,7 @@ from ai.tools.schemas import (
     ReplaceBlockArgs,
     ReplaceBlockRangeArgs,
     ReplaceDocumentArgs,
+    ReplaceSelectionArgs,
     SearchDocumentArgs,
 )
 
@@ -109,12 +111,16 @@ class ToolRegistry:
         self,
         categories: Optional[Iterable[str]] = None,
         excluded_domains: Optional[Iterable[str]] = None,
+        tool_names: Optional[Iterable[str]] = None,
     ) -> List[ToolSpec]:
         cat_set = set(categories) if categories is not None else None
         excl_set = set(excluded_domains) if excluded_domains is not None else set()
+        name_set = set(tool_names) if tool_names is not None else None
         specs: List[ToolSpec] = []
         for spec in self._specs.values():
             if cat_set is not None and spec.category not in cat_set:
+                continue
+            if name_set is not None and spec.name not in name_set:
                 continue
             if spec.permission_domain and spec.permission_domain in excl_set:
                 continue
@@ -125,18 +131,28 @@ class ToolRegistry:
         self,
         categories: Optional[Iterable[str]] = None,
         excluded_domains: Optional[Iterable[str]] = None,
+        tool_names: Optional[Iterable[str]] = None,
     ) -> List[Dict[str, Any]]:
         return [
             spec.to_openai_tool()
-            for spec in self.list_specs(categories=categories, excluded_domains=excluded_domains)
+            for spec in self.list_specs(
+                categories=categories,
+                excluded_domains=excluded_domains,
+                tool_names=tool_names,
+            )
         ]
 
     def to_fallback_prompt_docs(
         self,
         categories: Optional[Iterable[str]] = None,
         excluded_domains: Optional[Iterable[str]] = None,
+        tool_names: Optional[Iterable[str]] = None,
     ) -> str:
-        specs = self.list_specs(categories=categories, excluded_domains=excluded_domains)
+        specs = self.list_specs(
+            categories=categories,
+            excluded_domains=excluded_domains,
+            tool_names=tool_names,
+        )
         lines = [
             "AVAILABLE COMMANDS (emit a JSON array inside <ai_commands>[...]</ai_commands>):",
             "Each item must be {\"name\": \"<tool_name>\", \"arguments\": {...}}.",
@@ -226,6 +242,13 @@ class ToolRegistry:
         builtins = [
             # Editor Write
             ToolSpec(
+                name="replace_selection",
+                description="Surgically replace exact selected_text inside block_id while preserving surrounding text and formatting.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ReplaceSelectionArgs,
+            ),
+            ToolSpec(
                 name="replace_block",
                 description="Replace a single block (by block_id e.g. 'b1') with Markdown content.",
                 category="editor_write",
@@ -262,7 +285,7 @@ class ToolRegistry:
             ),
             ToolSpec(
                 name="format_blocks",
-                description="Change block style (paragraph, h1, h2, h3, quote, bullet, number, code) or alignment.",
+                description="Format block_ids: block_type (paragraph, h1-h3, quote, bullet, number, code), alignment, font_family, font_size.",
                 category="editor_write",
                 permission_domain="inFileEdits",
                 args_model=FormatBlocksArgs,
@@ -287,6 +310,13 @@ class ToolRegistry:
                 category="editor_write",
                 permission_domain="inFileEdits",
                 args_model=ReplaceDocumentArgs,
+            ),
+            ToolSpec(
+                name="clear_document",
+                description="Atomically clear all text/blocks from the active document, leaving a blank document.",
+                category="editor_write",
+                permission_domain="inFileEdits",
+                args_model=ClearDocumentArgs,
             ),
             # Editor Read
             ToolSpec(
@@ -325,7 +355,7 @@ class ToolRegistry:
             # Workspace Manage
             ToolSpec(
                 name="create_file",
-                description="Create a new workspace file (.md, .txt, .docx, .html, .rtf) with Markdown content.",
+                description="Create a new workspace file (.md, .txt, .docx, .html, .rtf). Leave content_markdown as empty string '' unless the user explicitly asked to write specific content inside it.",
                 category="file_write",
                 permission_domain="fileCreateAndOpen",
                 args_model=CreateFileArgs,
