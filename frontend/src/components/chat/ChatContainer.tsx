@@ -15,10 +15,11 @@ import {
   RotateCcw,
   Globe,
   ExternalLink,
-  Gauge,
+  EyeOff,
+  Pin,
 } from 'lucide-react';
 import { marked } from 'marked';
-import { useChatStore } from '../../stores/useChatStore';
+import { useChatStore, type ChatMode } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useProviderStore } from '../../store/useProviderStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
@@ -29,6 +30,7 @@ import { computeChatContextUsage } from '../../core/context/chatContextUsage';
 import { aiClient, type ContextUsagePayload, type WebSourceItem } from '../../api/aiClient';
 import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
 import { ChatMessageItem } from './ChatMessageItem';
+import { ContextUsagePopover } from './ContextUsagePopover';
 
 export const ChatContainer: React.FC = () => {
   const {
@@ -39,6 +41,9 @@ export const ChatContainer: React.FC = () => {
     isStreaming,
     activeResponse,
     error,
+    chatMode,
+    isTemporaryChat,
+    threadAttachments,
     addMessage,
     appendStreamToken,
     finishStream,
@@ -49,6 +54,11 @@ export const ChatContainer: React.FC = () => {
     setError,
     setStreaming,
     setActiveRightTab,
+    setChatMode,
+    toggleTemporaryChat,
+    attachThreadFile,
+    detachThreadFile,
+    promoteThreadFileToPin,
   } = useChatStore();
 
   const attachedFiles = useContextStore((s) => s.attachedFiles);
@@ -69,6 +79,7 @@ export const ChatContainer: React.FC = () => {
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
   const [webSources, setWebSources] = useState<WebSourceItem[]>([]);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [serverContextUsage, setServerContextUsage] = useState<ContextUsagePayload | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -102,17 +113,31 @@ export const ChatContainer: React.FC = () => {
     prevFirstMsgIdRef.current = firstId;
   }, [messages]);
 
+  const combinedMeterAttachments = useMemo(
+    () => [...attachedFiles, ...threadAttachments],
+    [attachedFiles, threadAttachments],
+  );
+
   const contextMetrics = useMemo(
     () =>
       computeChatContextUsage({
-        attachedFiles,
+        attachedFiles: combinedMeterAttachments,
         openTabs,
         activeTabPath,
         messages,
         draftInput: input,
         serverUsage: serverContextUsage,
+        providerContextWindow: activeProvider?.context_window,
       }),
-    [attachedFiles, openTabs, activeTabPath, messages, input, serverContextUsage],
+    [
+      combinedMeterAttachments,
+      openTabs,
+      activeTabPath,
+      messages,
+      input,
+      serverContextUsage,
+      activeProvider?.context_window,
+    ],
   );
 
   // Auto-scroll to bottom on new messages or streaming tokens
@@ -152,6 +177,7 @@ export const ChatContainer: React.FC = () => {
     setStreaming(true);
     setError(null);
     setWebSources([]);
+    setStatusMessage(null);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -165,6 +191,10 @@ export const ChatContainer: React.FC = () => {
     }));
 
     const wsCtx = buildWorkspaceContext({ proseMode: 'prose' });
+    const threadTempCtx = currentChatState.getCompiledThreadContext();
+    const combinedTempCtx = [wsCtx.temporaryContext, threadTempCtx]
+      .filter((s) => s && s.trim().length > 0)
+      .join('\n\n');
     const activeProjectId = workspaceIndexSync.getCurrentProjectId();
 
     const isStaleOrAborted = () =>
@@ -175,17 +205,26 @@ export const ChatContainer: React.FC = () => {
         {
           messages: chatPayloadMessages,
           context: wsCtx.combinedExplicitContext || undefined,
+          ...(combinedTempCtx ? { temporary_context: combinedTempCtx } : {}),
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
-          ...(currentConvId ? { conversation_id: currentConvId } : {}),
+          ...(!currentChatState.isTemporaryChat && currentConvId
+            ? { conversation_id: currentConvId }
+            : {}),
           ...(wsCtx.activeTabPath ? { active_doc_path: wsCtx.activeTabPath } : {}),
           ...(wsCtx.activeDocumentExcerpt
             ? { active_document_excerpt: wsCtx.activeDocumentExcerpt }
             : {}),
           ...(allowWebSearch ? { allow_web_search: true } : {}),
+          chat_mode: currentChatState.chatMode,
+          ...(currentChatState.isTemporaryChat ? { is_temporary: true } : {}),
           include_context_usage: true,
         },
         {
           onStart: () => {},
+          onStatus: (statusPayload) => {
+            if (isStaleOrAborted()) return;
+            setStatusMessage(statusPayload.message || null);
+          },
           onContextUsage: (usage) => {
             if (isStaleOrAborted()) return;
             setServerContextUsage(usage);
@@ -217,22 +256,26 @@ export const ChatContainer: React.FC = () => {
           },
           onToken: (token) => {
             if (isStaleOrAborted()) return;
+            setStatusMessage(null);
             appendStreamToken(token);
           },
           onDone: (_fullText, meta) => {
             if (isStaleOrAborted()) return;
+            setStatusMessage(null);
             finishStream();
-            if (meta?.conversation_id) {
+            if (meta?.conversation_id && !useChatStore.getState().isTemporaryChat) {
               useChatStore.getState().syncActiveConversationId(meta.conversation_id);
             }
             abortControllerRef.current = null;
           },
           onError: (err) => {
             if (isStaleOrAborted()) return;
+            setStatusMessage(null);
             setError(err.message);
             abortControllerRef.current = null;
           },
           onAbort: () => {
+            setStatusMessage(null);
             abortStream();
             if (abortControllerRef.current === controller) {
               abortControllerRef.current = null;
@@ -307,7 +350,9 @@ export const ChatContainer: React.FC = () => {
             className="w-1.5 h-1.5 bg-[var(--accent-primary)] rounded-full animate-bounce"
             style={{ animationDelay: '300ms' }}
           />
-          <span className="text-xs text-[var(--text-secondary)] ml-1">Thinking...</span>
+          <span className="text-xs text-[var(--text-secondary)] ml-1">
+            {statusMessage || 'Thinking...'}
+          </span>
         </div>
       );
     }
@@ -320,7 +365,7 @@ export const ChatContainer: React.FC = () => {
             [&>p]:leading-relaxed
             [&>ul]:list-disc [&>ul]:pl-5
             [&>ol]:list-decimal [&>ol]:pl-5
-            [&>pre]:bg-[#16181C] [&>pre]:text-[#E8EAED] [&>pre]:p-3.5 [&>pre]:rounded-lg [&>pre]:text-xs [&>pre]:font-mono [&>pre]:overflow-x-auto
+            [&>pre]:bg-[var(--bg-code)] [&>pre]:text-[var(--text-code)] [&>pre]:p-3.5 [&>pre]:rounded-lg [&>pre]:text-xs [&>pre]:font-mono [&>pre]:overflow-x-auto
             [&_table]:w-full [&_table]:border-collapse [&_table]:my-2 [&_table]:text-xs
             [&_th]:border [&_th]:border-[var(--border-subtle)] [&_th]:bg-[var(--bg-canvas)] [&_th]:px-3 [&_th]:py-1.5
             [&_td]:border [&_td]:border-[var(--border-subtle)] [&_td]:px-3 [&_td]:py-1.5"
@@ -441,12 +486,33 @@ export const ChatContainer: React.FC = () => {
           >
             <Paperclip className="w-3 h-3 shrink-0" />
             <span>
-              {attachedFiles.length} {attachedFiles.length === 1 ? 'file' : 'files'}
+              {combinedMeterAttachments.length}{' '}
+              {combinedMeterAttachments.length === 1 ? 'file' : 'files'}
             </span>
           </button>
         </div>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => toggleTemporaryChat()}
+            data-testid="toggle-temp-chat-btn"
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs border transition-colors cursor-pointer ${
+              isTemporaryChat
+                ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] border-[var(--accent-primary)]/40 font-medium'
+                : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-subtle)]'
+            }`}
+            title={
+              isTemporaryChat
+                ? 'Temporary Chat active (nothing saved to history)'
+                : 'Start a temporary off-the-record chat'
+            }
+            aria-label="Toggle Temporary Chat"
+          >
+            <EyeOff className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{isTemporaryChat ? 'Temp On' : 'Temp'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => createNewConversation()}
@@ -475,6 +541,26 @@ export const ChatContainer: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Temporary Chat Banner */}
+      {isTemporaryChat && (
+        <div
+          data-testid="temporary-chat-banner"
+          className="px-4 py-1.5 bg-[var(--accent-subtle)]/70 border-b border-[var(--accent-primary)]/20 text-[11px] text-[var(--accent-text)] flex items-center justify-between"
+        >
+          <span className="flex items-center gap-1.5 font-medium">
+            <EyeOff className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+            Temporary Chat: turns stay out of saved thread history and cross-chat memory.
+          </span>
+          <button
+            type="button"
+            onClick={() => toggleTemporaryChat(false)}
+            className="text-[10px] underline hover:opacity-80 cursor-pointer"
+          >
+            Exit Temp Chat
+          </button>
+        </div>
+      )}
 
       {/* Wide Message Thread Viewport */}
       <div className="flex-1 overflow-y-auto px-4 py-6">
@@ -647,7 +733,7 @@ export const ChatContainer: React.FC = () => {
           )}
 
           {/* Context Attachment Badges Bar */}
-          {attachedFiles.length > 0 && (
+          {(attachedFiles.length > 0 || threadAttachments.length > 0) && (
             <div
               data-testid="composer-context-badges"
               className="flex items-center flex-wrap gap-1.5 px-1"
@@ -679,83 +765,42 @@ export const ChatContainer: React.FC = () => {
                   </button>
                 </div>
               ))}
+              {threadAttachments.map((file) => (
+                <div
+                  key={`thread-${file.path}`}
+                  data-testid={`thread-context-badge-${file.path}`}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[var(--bg-canvas)] text-[var(--text-primary)] border border-[var(--border-subtle)] text-[11px]"
+                >
+                  <FileText className="w-3 h-3 text-[var(--text-secondary)] shrink-0" />
+                  <span className="truncate max-w-[140px] font-medium" title={`${file.path} (This thread only)`}>
+                    {file.name}
+                  </span>
+                  <span className="text-[10px] text-[var(--text-muted)] font-mono">
+                    ~{file.estimatedTokens}t
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => promoteThreadFileToPin(file.path)}
+                    data-testid={`promote-thread-file-${file.path}`}
+                    aria-label={`Pin ${file.name} to project`}
+                    title="Pin permanently to project context"
+                    className="p-0.5 text-[var(--text-muted)] hover:text-[var(--accent-primary)] rounded-xs cursor-pointer"
+                  >
+                    <Pin className="w-2.5 h-2.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => detachThreadFile(file.path)}
+                    aria-label={`Remove ${file.name} from thread`}
+                    title={`Detach ${file.name}`}
+                    className="p-0.5 hover:bg-[var(--accent-subtle)] rounded-xs cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
-
-          {/* Context Usage & Readability Bar */}
-          {(() => {
-            const barColor =
-              contextMetrics.status === 'critical'
-                ? 'bg-red-500'
-                : contextMetrics.status === 'warning'
-                  ? 'bg-amber-500'
-                  : 'bg-emerald-500';
-            const readabilityColor =
-              contextMetrics.status === 'critical'
-                ? 'text-red-500'
-                : contextMetrics.status === 'warning'
-                  ? 'text-amber-500'
-                  : 'text-emerald-500';
-            const coverageDetail =
-              contextMetrics.fileCoverage.length > 0
-                ? '\nFiles: ' +
-                  contextMetrics.fileCoverage
-                    .map((fc) => `${fc.name}: ${fc.coverage_percent}%`)
-                    .join(', ')
-                : '';
-            const tooltip = `System: ~${contextMetrics.breakdown.systemTokens} tok | Attached: ~${contextMetrics.breakdown.attachedTokens} tok | Open Tabs: ~${contextMetrics.breakdown.workspaceTokens} tok | Chat History: ~${contextMetrics.breakdown.historyTokens} tok${coverageDetail}`;
-
-            return (
-              <div
-                data-testid="chat-context-usage-bar"
-                title={tooltip}
-                className="flex flex-col gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/80 border border-[var(--border-subtle)] text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                    <Gauge className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-                    <span data-testid="chat-context-usage-percent" className="font-mono font-medium">
-                      {contextMetrics.usagePercent}% context ({contextMetrics.usedTokens.toLocaleString()} /{' '}
-                      {contextMetrics.contextWindow.toLocaleString()} tok)
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <span
-                      data-testid="chat-context-readability"
-                      className={`font-medium ${readabilityColor}`}
-                    >
-                      {!contextMetrics.truncated && contextMetrics.readablePercent === 100
-                        ? '100% readable'
-                        : `${contextMetrics.readablePercent}% direct fit • Smart excerpts`}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="chat-manage-context-btn"
-                      onClick={() => setContextPopoverOpen(true)}
-                      className="text-[10px] font-semibold text-[var(--accent-primary)] hover:underline cursor-pointer"
-                    >
-                      Manage
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  role="progressbar"
-                  aria-label="AI Chat context window usage"
-                  aria-valuenow={contextMetrics.usagePercent}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  className="w-full h-1.5 rounded-full bg-[var(--border-subtle)] overflow-hidden"
-                >
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-                    style={{ width: `${Math.min(100, contextMetrics.usagePercent)}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })()}
 
           {/* Composer Input Box */}
           <div className="flex flex-col bg-[var(--bg-page)] border border-[var(--border-subtle)] focus-within:border-[var(--border-focus)] rounded-xl p-2 shadow-2xs transition">
@@ -765,19 +810,49 @@ export const ChatContainer: React.FC = () => {
               value={input}
               onChange={handleTextareaChange}
               onKeyDown={handleKeyDown}
-              placeholder="Ask AI Workspace... (Enter to send, Shift+Enter for newline)"
+              placeholder={
+                isTemporaryChat
+                  ? 'Ask Temporary Chat... (not saved to history)'
+                  : 'Ask AI Workspace... (Enter to send, Shift+Enter for newline)'
+              }
               className="w-full bg-transparent border-0 outline-hidden resize-none text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] max-h-[180px] leading-relaxed py-0.5"
               data-testid="chat-input"
             />
 
-            <div className="flex items-center justify-between pt-2 mt-1 border-t border-[var(--border-subtle)]/50">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between pt-2 mt-1 border-t border-[var(--border-subtle)]/50 gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {/* Assistant Mode Pills */}
+                <div className="flex items-center rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] p-0.5">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto' },
+                      { id: 'brainstorm', label: 'Brainstorm' },
+                      { id: 'research', label: 'Research' },
+                      { id: 'plan', label: 'Plan' },
+                    ] as Array<{ id: ChatMode; label: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      data-testid={`chat-mode-${m.id}`}
+                      onClick={() => setChatMode(m.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${
+                        chatMode === m.id
+                          ? 'bg-[var(--accent-primary)] text-white font-medium'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => importExternalFiles()}
+                  onClick={() => importExternalFiles({ onAttach: attachThreadFile })}
                   data-testid="composer-attach-file-btn"
                   className="flex items-center gap-1 px-2 py-1 rounded-md text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-canvas)] transition-colors cursor-pointer"
-                  title="Attach context file from disk"
+                  title="Attach temporary file for this chat thread"
                 >
                   <Paperclip className="w-3.5 h-3.5" />
                   <span>Attach</span>
@@ -789,7 +864,7 @@ export const ChatContainer: React.FC = () => {
                   data-testid="composer-web-search-toggle"
                   className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs border transition-colors cursor-pointer ${
                     allowWebSearch
-                      ? 'bg-sky-500/15 text-sky-400 border-sky-500/40 font-medium'
+                      ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] border-[var(--accent-primary)]/40 font-medium'
                       : 'text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)] hover:bg-[var(--bg-canvas)]'
                   }`}
                   title={
@@ -801,38 +876,47 @@ export const ChatContainer: React.FC = () => {
                   <Globe className="w-3.5 h-3.5" />
                   <span>{allowWebSearch ? 'Web On' : 'Web Search'}</span>
                 </button>
-
-                <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">
-                  Model: <strong className="font-medium text-[var(--text-secondary)]">{modelName}</strong>
-                </span>
               </div>
 
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={handleAbort}
-                  data-testid="stop-streaming-btn"
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--status-error)] hover:opacity-90 text-white text-xs font-medium transition cursor-pointer shrink-0"
-                  title="Stop streaming"
-                  aria-label="Stop streaming"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Stop</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleSend}
-                  disabled={!input.trim()}
-                  data-testid="send-message-btn"
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-xs font-medium transition cursor-pointer shrink-0"
-                  title="Send message"
-                  aria-label="Send message"
-                >
-                  <span>Send</span>
-                  <Send className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                <ContextUsagePopover
+                  metrics={contextMetrics}
+                  attachedFiles={combinedMeterAttachments}
+                  onDetachFile={(path) => {
+                    detachThreadFile(path);
+                    detachFile(path);
+                  }}
+                  onInspectContext={() => setIsContextPreviewOpen(true)}
+                  onManageContext={() => setContextPopoverOpen(true)}
+                />
+
+                {isStreaming ? (
+                  <button
+                    type="button"
+                    onClick={handleAbort}
+                    data-testid="stop-streaming-btn"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--status-error)] hover:opacity-90 text-white text-xs font-medium transition cursor-pointer shrink-0"
+                    title="Stop streaming"
+                    aria-label="Stop streaming"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleSend}
+                    disabled={!input.trim()}
+                    data-testid="send-message-btn"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-xs font-medium transition cursor-pointer shrink-0"
+                    title="Send message"
+                    aria-label="Send message"
+                  >
+                    <span>Send</span>
+                    <Send className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

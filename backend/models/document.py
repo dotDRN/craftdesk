@@ -28,6 +28,8 @@ class WorkspaceDocument(Base):
     last_modified_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     word_count: Mapped[int] = mapped_column(Integer, default=0)
     outline_json: Mapped[str] = mapped_column(Text, default="[]")
+    summary_text: Mapped[str] = mapped_column(Text, default="")
+    summary_hash: Mapped[str] = mapped_column(String, default="")
     indexed_at: Mapped[int] = mapped_column(
         Integer, default=lambda: int(time.time() * 1000)
     )

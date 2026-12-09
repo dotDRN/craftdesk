@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useProviderStore } from '../store/useProviderStore';
-import { Trash2, CheckCircle, Circle, Plus, AlertCircle, Activity } from 'lucide-react';
+import { Trash2, CheckCircle, Circle, Plus, AlertCircle, Activity, Cpu } from 'lucide-react';
 
 export const ProviderSettings: React.FC = () => {
     const {
@@ -11,17 +11,24 @@ export const ProviderSettings: React.FC = () => {
         testResults,
         fetchProviders,
         addProvider,
+        updateProvider,
+        setUtilityProvider,
         setActiveProvider,
         deleteProvider,
         testProvider,
     } = useProviderStore();
     const [isFormOpen, setIsFormOpen] = useState(false);
+    const [editingId, setEditingId] = useState<string | null>(null);
+    const [editCtxWindow, setEditCtxWindow] = useState<string>('');
+    const [editUtilityModel, setEditUtilityModel] = useState<string>('');
     const [formData, setFormData] = useState({
         name: '',
         provider_type: 'ollama',
         base_url: 'http://localhost:11434',
         default_model: '',
-        api_key: ''
+        api_key: '',
+        context_window: '',
+        utility_model: '',
     });
 
     useEffect(() => {
@@ -30,9 +37,26 @@ export const ProviderSettings: React.FC = () => {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        await addProvider(formData);
+        const parsedCtx = Number(formData.context_window);
+        await addProvider({
+            name: formData.name,
+            provider_type: formData.provider_type,
+            base_url: formData.base_url,
+            default_model: formData.default_model,
+            api_key: formData.api_key || undefined,
+            context_window: Number.isFinite(parsedCtx) && parsedCtx >= 2048 ? parsedCtx : null,
+            utility_model: formData.utility_model.trim() || null,
+        });
         setIsFormOpen(false);
-        setFormData({ name: '', provider_type: 'ollama', base_url: 'http://localhost:11434', default_model: '', api_key: '' });
+        setFormData({
+            name: '',
+            provider_type: 'ollama',
+            base_url: 'http://localhost:11434',
+            default_model: '',
+            api_key: '',
+            context_window: '',
+            utility_model: '',
+        });
     };
 
     return (
@@ -51,7 +75,7 @@ export const ProviderSettings: React.FC = () => {
             </div>
 
             {error && (
-                <div className="mb-4 p-4 bg-red-50 text-red-700 rounded-md flex items-center gap-2 border border-red-200">
+                <div className="mb-4 p-4 bg-[var(--status-error-bg)] text-[var(--status-error)] rounded-md flex items-center gap-2 border border-[var(--status-error-border)]">
                     <AlertCircle size={20} /> {error}
                 </div>
             )}
@@ -109,6 +133,33 @@ export const ProviderSettings: React.FC = () => {
                                 onChange={e => setFormData({...formData, default_model: e.target.value})}
                             />
                         </div>
+                        <div>
+                            <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">Context Window (tokens, optional)</label>
+                            <input 
+                                type="number"
+                                min={2048}
+                                max={2000000}
+                                data-testid="new-provider-context-window"
+                                className="w-full p-2 border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] rounded-md"
+                                placeholder="Auto-detected (e.g. 12288 or 128000)"
+                                value={formData.context_window}
+                                onChange={e => setFormData({...formData, context_window: e.target.value})}
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">Utility Model (optional)</label>
+                            <input 
+                                type="text"
+                                data-testid="new-provider-utility-model"
+                                className="w-full p-2 border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] rounded-md"
+                                placeholder="Defaults to active model (e.g. gpt-4o-mini)"
+                                value={formData.utility_model}
+                                onChange={e => setFormData({...formData, utility_model: e.target.value})}
+                            />
+                            <p className="text-[11px] text-[var(--text-muted)] mt-1">
+                                Used for chat compaction &amp; file abstracts. Ollama tip: leave blank or match active model to avoid VRAM swaps.
+                            </p>
+                        </div>
                         {formData.provider_type === 'openai_compatible' && (
                             <div className="col-span-2">
                                 <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">API Key</label>
@@ -157,10 +208,30 @@ export const ProviderSettings: React.FC = () => {
                                             {provider.is_active ? <CheckCircle size={24} /> : <Circle size={24} />}
                                         </button>
                                         <div>
-                                            <h4 className="font-medium text-[var(--text-primary)]">{provider.name}</h4>
+                                            <div className="flex items-center gap-2">
+                                                <h4 className="font-medium text-[var(--text-primary)]">{provider.name}</h4>
+                                                {provider.is_utility && (
+                                                    <span
+                                                        data-testid={`provider-utility-badge-${provider.id}`}
+                                                        className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-500 border border-emerald-500/30"
+                                                    >
+                                                        Utility Model
+                                                    </span>
+                                                )}
+                                            </div>
                                             <div className="text-sm text-[var(--text-secondary)] flex flex-wrap gap-3 mt-1">
                                                 <span className="bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2 py-0.5 rounded text-xs">{provider.provider_type}</span>
                                                 <span>Model: {provider.default_model}</span>
+                                                {provider.context_window && (
+                                                    <span className="text-xs text-[var(--text-secondary)]">
+                                                        Context: {provider.context_window.toLocaleString()}t
+                                                    </span>
+                                                )}
+                                                {provider.utility_model && (
+                                                    <span className="text-xs text-[var(--text-secondary)]">
+                                                        Utility: {provider.utility_model}
+                                                    </span>
+                                                )}
                                                 {provider.base_url && (
                                                     <span className="text-xs text-[var(--text-muted)]">{provider.base_url}</span>
                                                 )}
@@ -168,6 +239,37 @@ export const ProviderSettings: React.FC = () => {
                                         </div>
                                     </div>
                                     <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => setUtilityProvider(provider.id)}
+                                            data-testid={`toggle-utility-${provider.id}`}
+                                            className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition cursor-pointer ${
+                                                provider.is_utility
+                                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                            }`}
+                                            title="Route chat compaction & Tier 0 abstracts through this provider"
+                                        >
+                                            <Cpu size={14} />
+                                            <span>{provider.is_utility ? 'Utility Active' : 'Set as Utility'}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (editingId === provider.id) {
+                                                    setEditingId(null);
+                                                } else {
+                                                    setEditingId(provider.id);
+                                                    setEditCtxWindow(provider.context_window ? String(provider.context_window) : '');
+                                                    setEditUtilityModel(provider.utility_model || '');
+                                                }
+                                            }}
+                                            data-testid={`configure-provider-${provider.id}`}
+                                            className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                                            title="Configure Context Window & Utility Model"
+                                        >
+                                            Memory Config
+                                        </button>
                                         <button
                                             type="button"
                                             disabled={isTesting}
@@ -188,13 +290,69 @@ export const ProviderSettings: React.FC = () => {
                                         </button>
                                     </div>
                                 </div>
+                                {editingId === provider.id && (
+                                    <div className="mt-3 p-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] grid grid-cols-1 sm:grid-cols-3 gap-3 items-end text-xs">
+                                        <div>
+                                            <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                                                Context Window (tokens)
+                                            </label>
+                                            <input
+                                                type="number"
+                                                min={2048}
+                                                max={2000000}
+                                                data-testid={`edit-context-window-${provider.id}`}
+                                                placeholder="Auto (12288+)"
+                                                value={editCtxWindow}
+                                                onChange={(e) => setEditCtxWindow(e.target.value)}
+                                                className="w-full p-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                                                Utility Model Override
+                                            </label>
+                                            <input
+                                                type="text"
+                                                data-testid={`edit-utility-model-${provider.id}`}
+                                                placeholder={provider.default_model}
+                                                value={editUtilityModel}
+                                                onChange={(e) => setEditUtilityModel(e.target.value)}
+                                                className="w-full p-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                                            />
+                                        </div>
+                                        <div className="flex gap-2 justify-end">
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditingId(null)}
+                                                className="px-3 py-1.5 rounded text-[var(--text-secondary)] hover:bg-[var(--accent-subtle)] cursor-pointer"
+                                            >
+                                                Cancel
+                                            </button>
+                                            <button
+                                                type="button"
+                                                data-testid={`save-provider-config-${provider.id}`}
+                                                onClick={async () => {
+                                                    const parsed = Number(editCtxWindow);
+                                                    await updateProvider(provider.id, {
+                                                        context_window: Number.isFinite(parsed) && parsed >= 2048 ? parsed : null,
+                                                        utility_model: editUtilityModel.trim() || null,
+                                                    });
+                                                    setEditingId(null);
+                                                }}
+                                                className="px-3 py-1.5 rounded bg-[var(--accent-primary)] text-white font-medium hover:opacity-90 cursor-pointer"
+                                            >
+                                                Save
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                                 {testResult && (
                                     <div
                                         data-testid={`provider-test-status-${provider.id}`}
                                         className={`mt-3 px-3 py-2 rounded-md text-xs flex items-center gap-2 border ${
                                             testResult.status === 'ok'
-                                                ? 'bg-emerald-500/10 border-emerald-500/30 text-[var(--status-success)]'
-                                                : 'bg-red-500/10 border-red-500/30 text-[var(--status-error)]'
+                                                ? 'bg-[var(--status-success-bg)] border-[var(--status-success-border)] text-[var(--status-success)]'
+                                                : 'bg-[var(--status-error-bg)] border-[var(--status-error-border)] text-[var(--status-error)]'
                                         }`}
                                     >
                                         {testResult.status === 'ok' ? (

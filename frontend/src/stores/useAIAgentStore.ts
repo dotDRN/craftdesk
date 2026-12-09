@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import type { CanonicalDocument } from '../features/formats/CanonicalDocument';
+import { extractCanonicalPlainText } from '../features/formats/CanonicalDocument';
 import { RESTORE_AI_SNAPSHOT_COMMAND } from '../components/editor/plugins/aiEditorCommands';
 import { useProposalStore } from './useProposalStore';
+import { useInteractionBarStore } from './useInteractionBarStore';
 
 export type AgentRunStatus =
   | 'idle'
@@ -112,18 +114,27 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
       steps: state.steps.map((s) => (s.id === id ? { ...s, ...patch } : s)),
     })),
 
-  setActiveEditSession: (session) =>
+  setActiveEditSession: (session) => {
+    if (session) {
+      const beforePlain = extractCanonicalPlainText(session.beforeCanonical).trim();
+      if (beforePlain) {
+        useInteractionBarStore.getState().attachBeforeSnippetToLatest(beforePlain.slice(0, 300));
+      }
+    }
     set({
       activeEditSession: session,
       isDiffModalOpen: false,
       undoNotice: null,
-    }),
+    });
+  },
 
-  keepChanges: () =>
+  keepChanges: () => {
+    useInteractionBarStore.getState().markLatestEditStatus('accepted');
     set({
       activeEditSession: null,
       isDiffModalOpen: false,
-    }),
+    });
+  },
 
   undoAllChanges: () => {
     const session = get().activeEditSession;
@@ -137,6 +148,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
     });
     if (dispatched) {
       editor.focus();
+      useInteractionBarStore.getState().markLatestEditStatus('undid');
       set({
         activeEditSession: null,
         isDiffModalOpen: false,

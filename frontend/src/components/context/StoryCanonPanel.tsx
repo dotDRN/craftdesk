@@ -17,6 +17,7 @@ export const StoryCanonPanel: React.FC = () => {
   const [memories, setMemories] = useState<RetrievedMemoryPayload[]>([]);
   const [loading, setLoading] = useState(false);
   const [category, setCategory] = useState('character');
+  const [priority, setPriority] = useState<'retrievable' | 'always_on'>('retrievable');
   const [subject, setSubject] = useState('');
   const [content, setContent] = useState('');
   const [saving, setSaving] = useState(false);
@@ -27,10 +28,13 @@ export const StoryCanonPanel: React.FC = () => {
       setMemories([]);
       return;
     }
+    setMemories([]);
     setLoading(true);
     try {
       const res = await workspaceIndexSync.listMemories(projectId);
-      setMemories(res.memories || []);
+      if (workspaceIndexSync.getCurrentProjectId() === projectId) {
+        setMemories(res.memories || []);
+      }
     } catch {
       // ignore
     } finally {
@@ -58,6 +62,7 @@ export const StoryCanonPanel: React.FC = () => {
         subject.trim(),
         content.trim(),
         'user_confirmed',
+        priority,
       );
       setSubject('');
       setContent('');
@@ -116,15 +121,26 @@ export const StoryCanonPanel: React.FC = () => {
             ))}
           </select>
 
-          <input
-            type="text"
-            data-testid="canon-subject-input"
-            value={subject}
-            onChange={(e) => setSubject(e.target.value)}
-            placeholder="Subject (e.g. Captain Vance)"
-            className="flex-1 min-w-0 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
-          />
+          <select
+            data-testid="canon-priority-select"
+            value={priority}
+            onChange={(e) => setPriority(e.target.value as 'retrievable' | 'always_on')}
+            className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+            title="Always On is injected on every turn; Retrievable is pulled via search"
+          >
+            <option value="retrievable">Retrievable</option>
+            <option value="always_on">Always On</option>
+          </select>
         </div>
+
+        <input
+          type="text"
+          data-testid="canon-subject-input"
+          value={subject}
+          onChange={(e) => setSubject(e.target.value)}
+          placeholder="Subject (e.g. Captain Vance)"
+          className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+        />
 
         <div className="flex gap-1.5">
           <input
@@ -169,6 +185,14 @@ export const StoryCanonPanel: React.FC = () => {
                   <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase bg-[var(--accent-subtle)] text-[var(--accent-primary)] shrink-0">
                     {mem.category}
                   </span>
+                  {mem.priority === 'always_on' && (
+                    <span
+                      data-testid={`canon-always-on-badge-${mem.id}`}
+                      className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase bg-amber-500/15 text-amber-500 border border-amber-500/30 shrink-0"
+                    >
+                      Always On
+                    </span>
+                  )}
                   <span className="font-semibold text-[var(--text-primary)] truncate">
                     {mem.subject}
                   </span>

@@ -1,4 +1,5 @@
 import hashlib
+import math
 import re
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional
@@ -31,12 +32,10 @@ class DocumentChunkResult:
 
 
 def estimate_token_count(text: str) -> int:
-    """Rough estimation of tokens: max(whitespace word count * 1.25, len(text) / 4)."""
+    """Conservative cross-provider prose token estimate: (chars / 3.2) * 1.15."""
     if not text:
         return 0
-    words = len(text.split())
-    by_char = len(text) / 4.0
-    return max(1, int(max(words * 1.25, by_char)))
+    return max(1, math.ceil((len(text) / 3.2) * 1.15))
 
 
 def compute_sha256(text: str) -> str:

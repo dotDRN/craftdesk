@@ -86,12 +86,17 @@ export const EditorWorkspace = () => {
                 </div>
             )}
 
-            {/* Floating AI Edit Review Bar & Confirmation Dialog */}
-            <AIEditFloatingBar />
+            {/* Confirmation Dialog */}
             <AIConfirmationModal />
 
-            {/* Universal AI Interaction Bar (Google Docs / Gemini style) */}
-            <BottomAIBar />
+            {/* Bottom Dock: Accept | View Diff | Undo directly above Universal AI Interaction Bar */}
+            <div
+                data-testid="editor-bottom-dock"
+                className="no-print pointer-events-none absolute bottom-3 left-0 right-0 z-30 flex flex-col items-center gap-2 px-4"
+            >
+                <AIEditFloatingBar />
+                <BottomAIBar docked />
+            </div>
         </div>
     );
 };
@@ -182,7 +187,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                                 currentTab.path,
                                 currentTab.name,
                                 indexableText,
-                                writeResult.newLastModified
+                                writeResult.newLastModified,
+                                true
                             ).catch(() => {});
                         }
                         if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
@@ -231,7 +237,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                             currentTab.path,
                             currentTab.name,
                             indexableText,
-                            writeResult.newLastModified
+                            writeResult.newLastModified,
+                            true
                         ).catch(() => {});
                     }
                     if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
@@ -410,10 +417,10 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
     if (!adapter) {
         return (
-            <div className="flex flex-col items-center justify-center h-full text-gray-500">
-                <AlertTriangle size={32} className="mb-2 text-yellow-500" />
+            <div className="flex flex-col items-center justify-center h-full text-[var(--text-secondary)]">
+                <AlertTriangle size={32} className="mb-2 text-[var(--status-warning)]" />
                 <p>Unsupported file format</p>
-                <p className="text-sm">Cannot edit {tab.name}</p>
+                <p className="text-sm text-[var(--text-muted)]">Cannot edit {tab.name}</p>
             </div>
         );
     }

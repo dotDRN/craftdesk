@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useChatStore } from './useChatStore';
 import type { LayoutMode, PageSizeName } from '../core/layout/pageConfig';
 
-export type AppDestination = 'workspace' | 'chat' | 'settings';
+export type AppDestination = 'home' | 'workspace' | 'chat' | 'settings';
 
 const STORAGE_KEY = 'writing-studio-ui-layout';
 const ZOOM_STORAGE_KEY = 'writing-studio-zoom';
@@ -173,7 +173,7 @@ const initialLayoutMode = loadStoredLayoutMode();
 const initialPageSize = loadStoredPageSize();
 
 export const useUIStore = create<UIState>((set, get) => ({
-  activeDestination: 'workspace',
+  activeDestination: 'home',
   isLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
   isRightPanelOpen: initialLayout.isRightPanelOpen,
   isContextPopoverOpen: false,

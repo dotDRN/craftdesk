@@ -13,7 +13,7 @@ export const BrowserNotice: React.FC = () => {
   return (
     <div
       data-testid="browser-compatibility-notice"
-      className="bg-amber-500/10 border-b border-amber-500/30 text-amber-900 px-4 py-2 text-xs text-center shrink-0 flex items-center justify-center gap-1.5"
+      className="bg-[var(--status-warning-bg)] border-b border-[var(--status-warning-border)] text-[var(--text-primary)] px-4 py-2 text-xs text-center shrink-0 flex items-center justify-center gap-1.5"
     >
       <span role="img" aria-label="warning">⚠️</span>
       <span>

@@ -65,6 +65,13 @@ class BackgroundEmbeddingWorker:
                         model_name=model_name,
                         batch_size=16,
                     )
+                    await vector_search_service.embed_project_memories(
+                        session=session,
+                        project_id=project_id,
+                        embed_fn=_embed_fn,
+                        model_name=model_name,
+                        batch_size=16,
+                    )
             except Exception as exc:
                 logger.debug(
                     "Background embedding skipped for project %s: %s",

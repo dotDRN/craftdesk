@@ -1,6 +1,6 @@
 from pathlib import Path
 import os
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///./writing_studio.db"
@@ -43,6 +43,16 @@ class Settings(BaseSettings):
                 return resolve_desktop_database_url(env_data_dir)
             return DEFAULT_DATABASE_URL
         return v
+
+    @model_validator(mode="after")
+    def apply_desktop_data_dir(self) -> "Settings":
+        explicit_db = os.environ.get("DATABASE_URL", "").strip()
+        env_data_dir = os.environ.get("WRITING_STUDIO_DATA_DIR", "").strip() or (
+            self.data_dir.strip() if self.data_dir else ""
+        )
+        if not explicit_db and env_data_dir and self.database_url == DEFAULT_DATABASE_URL:
+            self.database_url = resolve_desktop_database_url(env_data_dir)
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",

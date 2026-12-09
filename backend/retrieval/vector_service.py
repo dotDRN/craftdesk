@@ -5,7 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.document import DocumentChunk, WorkspaceDocument
-from retrieval.fts5_service import RetrievedChunk
+from models.memory import ProjectMemory
+from retrieval.fts5_service import RetrievedChunk, RetrievedMemory
 
 EmbedCallback = Callable[[List[str]], Awaitable[List[List[float]]]]
 
@@ -151,8 +152,9 @@ class VectorSearchService:
         active_range: Optional[tuple[int, int]] = None,
     ) -> List[RetrievedChunk]:
         """Performs exact cosine similarity search over embedded project chunks."""
-        if not query_vector:
+        if not query_vector or not project_id or not project_id.strip():
             return []
+        project_id = project_id.strip()
 
         stmt = (
             select(DocumentChunk, WorkspaceDocument.relative_path, WorkspaceDocument.filename)
@@ -214,6 +216,92 @@ class VectorSearchService:
 
         scored_candidates.sort(key=lambda item: item[0], reverse=True)
         return [item[1] for item in scored_candidates[:limit]]
+
+    async def embed_project_memories(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        embed_fn: EmbedCallback,
+        model_name: str = "nomic-embed-text",
+        batch_size: int = 16,
+    ) -> int:
+        """Computes and stores embeddings for active unembedded project_memories."""
+        if not project_id or not project_id.strip():
+            return 0
+        res = await session.execute(
+            select(ProjectMemory).where(
+                ProjectMemory.project_id == project_id.strip(),
+                ProjectMemory.status == "active",
+                ProjectMemory.embedding_blob.is_(None),
+            )
+        )
+        memories = list(res.scalars().all())
+        if not memories:
+            return 0
+
+        embedded_count = 0
+        for i in range(0, len(memories), batch_size):
+            batch = memories[i : i + batch_size]
+            texts = [
+                f"search_document: [{m.category}: {m.subject}] {m.content.strip()}"
+                for m in batch
+            ]
+            vectors = await embed_fn(texts)
+            if len(vectors) != len(batch):
+                break
+            for mem_obj, vec in zip(batch, vectors):
+                if vec:
+                    mem_obj.embedding_blob = pack_f32_vector(vec)
+                    mem_obj.embedding_model = model_name
+                    embedded_count += 1
+
+        if embedded_count > 0:
+            await session.commit()
+        return embedded_count
+
+    async def search_similar_memories(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        query_vector: Sequence[float],
+        limit: int = 8,
+        min_similarity: float = 0.18,
+    ) -> List[RetrievedMemory]:
+        """Performs exact cosine similarity search over embedded active project memories."""
+        if not query_vector or not project_id or not project_id.strip():
+            return []
+        res = await session.execute(
+            select(ProjectMemory).where(
+                ProjectMemory.project_id == project_id.strip(),
+                ProjectMemory.status == "active",
+                ProjectMemory.embedding_blob.is_not(None),
+            )
+        )
+        rows = res.scalars().all()
+        scored: List[tuple[float, RetrievedMemory]] = []
+        for m in rows:
+            if not m.embedding_blob:
+                continue
+            sim = cosine_similarity(query_vector, unpack_f32_vector(m.embedding_blob))
+            if sim < min_similarity:
+                continue
+            scored.append(
+                (
+                    sim,
+                    RetrievedMemory(
+                        id=m.id,
+                        category=m.category,
+                        subject=m.subject,
+                        content=m.content,
+                        authority=m.authority,
+                        status=m.status,
+                        source_type=m.source_type,
+                        priority=getattr(m, "priority", "retrievable") or "retrievable",
+                    ),
+                )
+            )
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:limit]]
 
 
 vector_search_service = VectorSearchService()

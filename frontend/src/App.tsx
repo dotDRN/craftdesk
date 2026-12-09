@@ -1,16 +1,35 @@
+import { Suspense, lazy, useEffect } from 'react';
 import { Header } from './components/Header';
 import { BrowserNotice } from './components/BrowserNotice';
 import { Sidebar } from './components/Sidebar';
-import { EditorWorkspace } from './components/EditorWorkspace';
-import { SettingsView } from './components/settings/SettingsView';
 import { StatusBar } from './components/StatusBar';
-import { useEffect } from 'react';
-import { ProposalPanel } from './components/proposal/ProposalPanel';
-import { ChatContainer } from './components/chat/ChatContainer';
-import { ChatSidebar } from './components/chat/ChatSidebar';
+import { HomeScreen } from './components/home/HomeScreen';
 import { useUIStore } from './stores/useUIStore';
-import { useProviderStore } from './store/useProviderStore';
+import { useAppBootStore } from './stores/useAppBootStore';
+import { useWorkspaceStore } from './store/useWorkspaceStore';
 import './index.css';
+
+const EditorWorkspace = lazy(() =>
+  import('./components/EditorWorkspace').then((m) => ({ default: m.EditorWorkspace })),
+);
+const SettingsView = lazy(() =>
+  import('./components/settings/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const ProposalPanel = lazy(() =>
+  import('./components/proposal/ProposalPanel').then((m) => ({ default: m.ProposalPanel })),
+);
+const ChatContainer = lazy(() =>
+  import('./components/chat/ChatContainer').then((m) => ({ default: m.ChatContainer })),
+);
+const ChatSidebar = lazy(() =>
+  import('./components/chat/ChatSidebar').then((m) => ({ default: m.ChatSidebar })),
+);
+
+const ViewLoadingFallback = () => (
+  <div className="flex-1 flex items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
+    Loading view...
+  </div>
+);
 
 function App() {
   const {
@@ -20,20 +39,35 @@ function App() {
     toggleFocusMode,
     setFocusMode,
   } = useUIStore();
-  const fetchProviders = useProviderStore((s) => s.fetchProviders);
+  const rootFolder = useWorkspaceStore((s) => s.rootFolder);
+  const initializeAppInBackground = useAppBootStore((s) => s.initializeAppInBackground);
 
   useEffect(() => {
-    if (
-      useProviderStore.getState().providers.length === 0 &&
-      import.meta.env.MODE !== 'test'
-    ) {
-      fetchProviders();
+    initializeAppInBackground();
+  }, [initializeAppInBackground]);
+
+  // Prefetch heavy editor & chat bundles during idle time after Home Screen paints
+  useEffect(() => {
+    if (import.meta.env.MODE === 'test') return;
+    const prefetch = () => {
+      import('./components/EditorWorkspace');
+      import('./components/chat/ChatContainer');
+      import('./components/chat/ChatSidebar');
+      import('./components/settings/SettingsView');
+      import('./components/proposal/ProposalPanel');
+    };
+    const win = window as any;
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(prefetch, { timeout: 1200 });
+      return () => win.cancelIdleCallback?.(id);
     }
-  }, [fetchProviders]);
+    const timer = window.setTimeout(prefetch, 400);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F11') {
+      if (e.key === 'F11' && rootFolder) {
         e.preventDefault();
         toggleFocusMode();
       } else if (e.key === 'Escape' && isFocusMode) {
@@ -43,59 +77,81 @@ function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFocusMode, toggleFocusMode, setFocusMode]);
+  }, [isFocusMode, rootFolder, toggleFocusMode, setFocusMode]);
+
+  const effectiveDestination =
+    !rootFolder && (activeDestination === 'workspace' || activeDestination === 'chat')
+      ? 'home'
+      : activeDestination;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] font-sans overflow-hidden transition-colors duration-150">
       <BrowserNotice />
       {!isFocusMode && (
-        <Header currentView={activeDestination} onViewChange={setActiveDestination} />
+        <Header currentView={effectiveDestination} onViewChange={setActiveDestination} />
       )}
 
       <main className="flex-1 flex overflow-hidden relative">
-        {/* Workspace Destination (kept mounted in DOM to preserve Lexical & Sidebar state) */}
-        <div
-          data-testid="destination-workspace"
-          className={
-            activeDestination === 'workspace'
-              ? 'flex-1 flex overflow-hidden h-full w-full'
-              : 'hidden'
-          }
-        >
-          <Sidebar />
-          <EditorWorkspace />
-        </div>
+        {/* Home Screen Destination (always starts here on app launch) */}
+        {effectiveDestination === 'home' && <HomeScreen />}
 
-        {/* Dedicated AI Chat Destination (kept mounted in DOM to preserve chat state) */}
-        <div
-          data-testid="destination-chat"
-          className={
-            activeDestination === 'chat'
-              ? 'flex-1 flex overflow-hidden h-full w-full bg-[var(--bg-app)]'
-              : 'hidden'
-          }
-        >
-          <ChatSidebar />
-          <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-surface)]">
-            <ChatContainer />
+        {/* Workspace Destination (mounted once a project folder is opened) */}
+        {rootFolder && (
+          <div
+            data-testid="destination-workspace"
+            className={
+              effectiveDestination === 'workspace'
+                ? 'flex-1 flex overflow-hidden h-full w-full'
+                : 'hidden'
+            }
+          >
+            <Sidebar />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <EditorWorkspace />
+            </Suspense>
           </div>
-        </div>
+        )}
+
+        {/* Dedicated AI Chat Destination (mounted once a project folder is opened) */}
+        {rootFolder && (
+          <div
+            data-testid="destination-chat"
+            className={
+              effectiveDestination === 'chat'
+                ? 'flex-1 flex overflow-hidden h-full w-full bg-[var(--bg-app)]'
+                : 'hidden'
+            }
+          >
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <ChatSidebar />
+              <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-surface)]">
+                <ChatContainer />
+              </div>
+            </Suspense>
+          </div>
+        )}
 
         {/* Settings Destination */}
-        {activeDestination === 'settings' && (
+        {effectiveDestination === 'settings' && (
           <div
             data-testid="destination-settings"
             className="flex-1 overflow-y-auto bg-[var(--bg-app)]"
           >
-            <SettingsView />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <SettingsView />
+            </Suspense>
           </div>
         )}
 
-        {/* Global Floating Proposal Diff Panel (accessible from both Workspace and AI Chat) */}
-        <ProposalPanel />
+        {/* Global Floating Proposal Diff Panel (accessible when a project is open) */}
+        {rootFolder && (
+          <Suspense fallback={null}>
+            <ProposalPanel />
+          </Suspense>
+        )}
       </main>
 
-      <StatusBar />
+      {effectiveDestination !== 'home' && <StatusBar />}
     </div>
   );
 }

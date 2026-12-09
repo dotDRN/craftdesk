@@ -229,7 +229,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return (
         <div
             data-testid="export-modal-backdrop"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 no-print"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-xs p-4 no-print"
             onClick={handleClose}
         >
             <div
@@ -237,7 +237,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 aria-modal="true"
                 aria-labelledby="export-modal-title"
                 data-testid="export-modal"
-                className="w-full max-w-lg rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] p-6 shadow-xl border border-[var(--border-subtle)]"
+                className="w-full max-w-lg rounded-xl bg-[var(--bg-surface)] text-[var(--text-primary)] p-6 shadow-2xl border border-[var(--border-subtle)]"
                 onClick={(e) => e.stopPropagation()}
             >
                 <div className="flex items-center justify-between mb-4">
@@ -309,7 +309,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 {error && (
                     <div
                         data-testid="export-modal-error"
-                        className="mb-4 p-2.5 rounded bg-red-500/10 border border-red-500/30 text-xs text-[var(--status-error)]"
+                        className="mb-4 p-2.5 rounded bg-[var(--status-error-bg)] border border-[var(--status-error-border)] text-xs text-[var(--status-error)]"
                     >
                         {error}
                     </div>

@@ -31,6 +31,7 @@ class RetrievedMemory:
     authority: str
     status: str
     source_type: str
+    priority: str = "retrievable"
 
 
 @dataclass
@@ -114,6 +115,9 @@ class FTS5SearchService:
         active_doc_path: Optional[str] = None,
         active_range: Optional[tuple[int, int]] = None,
     ) -> List[RetrievedChunk]:
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
@@ -256,35 +260,61 @@ class FTS5SearchService:
         return merged[:limit]
 
     async def search_memories(
-        self, session: AsyncSession, project_id: str, query: str, limit: int = 5
+        self, session: AsyncSession, project_id: str, query: str, limit: int = 8
     ) -> List[RetrievedMemory]:
-        tokens = re.findall(r"\b[\w]+\b", query)
-        if not tokens:
+        if not project_id or not project_id.strip():
             return []
+        project_id = project_id.strip()
 
-        # Find memories where subject or content matches query tokens
-        conditions = []
-        params = {"project_id": project_id, "limit": limit}
+        safe_query = sanitize_fts5_query(query)
+        rows = []
+        if safe_query:
+            try:
+                fts_sql = text(
+                    """
+                    SELECT pm.id, pm.category, pm.subject, pm.content, pm.authority, pm.status, pm.source_type, pm.priority
+                    FROM memories_fts f
+                    JOIN project_memories pm ON f.rowid = pm.rowid
+                    WHERE memories_fts MATCH :match_query
+                      AND pm.project_id = :project_id
+                      AND pm.status = 'active'
+                    ORDER BY CASE WHEN pm.authority = 'user_confirmed' THEN 1 ELSE 2 END, bm25(memories_fts, 5.0, 1.0)
+                    LIMIT :limit;
+                    """
+                )
+                res = await session.execute(
+                    fts_sql,
+                    {"match_query": safe_query, "project_id": project_id, "limit": limit},
+                )
+                rows = res.fetchall()
+            except Exception:
+                rows = []
 
-        for i, t in enumerate(tokens[:4]):
-            p_name = f"t_{i}"
-            params[p_name] = f"%{t}%"
-            conditions.append(f"(subject LIKE :{p_name} OR content LIKE :{p_name})")
-
-        sql = text(
-            f"""
-            SELECT id, category, subject, content, authority, status, source_type
-            FROM project_memories
-            WHERE project_id = :project_id
-              AND status = 'active'
-              AND ({' OR '.join(conditions)})
-            ORDER BY CASE WHEN authority = 'user_confirmed' THEN 1 ELSE 2 END, updated_at DESC
-            LIMIT :limit;
-            """
-        )
-
-        res = await session.execute(sql, params)
-        rows = res.fetchall()
+        if not rows:
+            # Stopword-filtered LIKE fallback (e.g. if memories_fts not initialized in an ad-hoc test DB)
+            raw_tokens = re.findall(r"\b[\w]+\b", query or "")
+            meaningful = [t for t in raw_tokens if len(t) >= 3][:6]
+            if not meaningful:
+                return []
+            conditions = []
+            params = {"project_id": project_id, "limit": limit}
+            for i, t in enumerate(meaningful):
+                p_name = f"t_{i}"
+                params[p_name] = f"%{t}%"
+                conditions.append(f"(subject LIKE :{p_name} OR content LIKE :{p_name})")
+            sql = text(
+                f"""
+                SELECT id, category, subject, content, authority, status, source_type, priority
+                FROM project_memories
+                WHERE project_id = :project_id
+                  AND status = 'active'
+                  AND ({' OR '.join(conditions)})
+                ORDER BY CASE WHEN authority = 'user_confirmed' THEN 1 ELSE 2 END, updated_at DESC
+                LIMIT :limit;
+                """
+            )
+            res = await session.execute(sql, params)
+            rows = res.fetchall()
 
         return [
             RetrievedMemory(
@@ -295,6 +325,41 @@ class FTS5SearchService:
                 authority=r[4],
                 status=r[5],
                 source_type=r[6],
+                priority=r[7] or "retrievable",
+            )
+            for r in rows
+        ]
+
+    async def get_always_on_canon(
+        self, session: AsyncSession, project_id: str, limit: int = 25
+    ) -> List[RetrievedMemory]:
+        """Retrieves active always-on project canon rules ordered deterministically for prefix stability."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
+        sql = text(
+            """
+            SELECT id, category, subject, content, authority, status, source_type, priority
+            FROM project_memories
+            WHERE project_id = :project_id
+              AND status = 'active'
+              AND priority = 'always_on'
+            ORDER BY category ASC, subject ASC, id ASC
+            LIMIT :limit;
+            """
+        )
+        res = await session.execute(sql, {"project_id": project_id, "limit": limit})
+        rows = res.fetchall()
+        return [
+            RetrievedMemory(
+                id=r[0],
+                category=r[1],
+                subject=r[2],
+                content=r[3],
+                authority=r[4],
+                status=r[5],
+                source_type=r[6],
+                priority=r[7] or "always_on",
             )
             for r in rows
         ]
@@ -303,9 +368,12 @@ class FTS5SearchService:
         self, session: AsyncSession, project_id: str, limit: int = 12
     ) -> List[RetrievedMemory]:
         """Retrieves active user-confirmed project canon rules regardless of keyword match."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         sql = text(
             """
-            SELECT id, category, subject, content, authority, status, source_type
+            SELECT id, category, subject, content, authority, status, source_type, priority
             FROM project_memories
             WHERE project_id = :project_id
               AND status = 'active'
@@ -325,6 +393,7 @@ class FTS5SearchService:
                 authority=r[4],
                 status=r[5],
                 source_type=r[6],
+                priority=r[7] or "retrievable",
             )
             for r in rows
         ]
@@ -338,6 +407,9 @@ class FTS5SearchService:
         limit: int = 4,
     ) -> List[RetrievedChatMessage]:
         """Searches past project messages via SQLite FTS5 messages_fts, including paired turn replies."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
@@ -419,12 +491,19 @@ class FTS5SearchService:
                         """
                         SELECT id, conversation_id, role, content, task_type, authority_tier, created_at
                         FROM messages
-                        WHERE conversation_id = :conv_id AND seq_num = :seq_num
+                        WHERE conversation_id = :conv_id
+                          AND project_id = :project_id
+                          AND seq_num = :seq_num
                         LIMIT 1;
                         """
                     )
                     p_res = await session.execute(
-                        partner_sql, {"conv_id": conv_id, "seq_num": partner_seq}
+                        partner_sql,
+                        {
+                            "conv_id": conv_id,
+                            "project_id": project_id,
+                            "seq_num": partner_seq,
+                        },
                     )
                     p_row = p_res.fetchone()
                     if p_row and p_row[0] not in seen_ids:

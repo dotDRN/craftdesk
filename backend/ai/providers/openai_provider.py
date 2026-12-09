@@ -35,6 +35,34 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        self.last_usage: Optional[Dict[str, int]] = None
+        self._disable_stream_options: bool = False
+
+    def _capture_usage(self, data: Dict[str, Any]) -> Optional[Dict[str, int]]:
+        usage_obj = data.get("usage")
+        if isinstance(usage_obj, dict) and (
+            usage_obj.get("prompt_tokens") is not None
+            or usage_obj.get("completion_tokens") is not None
+        ):
+            usage = {
+                "prompt_tokens": int(usage_obj.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage_obj.get("completion_tokens") or 0),
+            }
+            self.last_usage = usage
+            return usage
+        return None
+
+    def infer_context_window(self) -> int:
+        m = (self.model or "").lower().strip()
+        if any(m.startswith(p) for p in ("claude-", "anthropic/claude")):
+            return 200000
+        if any(p in m for p in ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "o1", "o3", "o4", "gemini-")):
+            return 128000
+        if "deepseek" in m:
+            return 65536
+        if "gpt-3.5" in m:
+            return 16384
+        return 16384
 
     def _build_payload(
         self,
@@ -53,6 +81,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "messages": messages,
             "stream": stream,
         }
+        if stream and not self._disable_stream_options:
+            payload["stream_options"] = {"include_usage": True}
 
         if options:
             if options.temperature is not None:
@@ -77,6 +107,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "messages": messages,
             "stream": stream,
         }
+        if stream and not self._disable_stream_options:
+            payload["stream_options"] = {"include_usage": True}
         if options:
             if options.tools:
                 payload["tools"] = options.tools
@@ -152,72 +184,87 @@ class OpenAICompatibleProvider(BaseAIProvider):
         messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
+        self.last_usage = None
         payload = self._build_chat_payload(messages, options=options, stream=True)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                try:
-                    async with client.stream(
-                        "POST",
-                        f"{self.base_url}/chat/completions",
-                        headers=self.headers,
-                        json=payload,
-                        timeout=self.timeout,
-                    ) as response:
-                        if (
-                            isinstance(getattr(response, "status_code", None), int)
-                            and response.status_code >= 400
-                        ):
-                            body_bytes = await response.aread()
-                            detail = ""
-                            try:
-                                err_data = json.loads(
-                                    body_bytes.decode("utf-8", errors="replace")
-                                )
-                                if isinstance(err_data, dict):
-                                    err_obj = err_data.get("error")
-                                    if isinstance(err_obj, dict):
-                                        detail = str(err_obj.get("message", ""))
-                                    elif err_obj:
-                                        detail = str(err_obj)
-                            except Exception:
-                                detail = body_bytes.decode(
-                                    "utf-8", errors="replace"
-                                ).strip()
-                            if detail:
-                                raise AIProviderError(
-                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
-                                )
-                        response.raise_for_status()
-                        try:
-                            async for line in response.aiter_lines():
-                                if not line:
+                for attempt in range(2):
+                    try:
+                        async with client.stream(
+                            "POST",
+                            f"{self.base_url}/chat/completions",
+                            headers=self.headers,
+                            json=payload,
+                            timeout=self.timeout,
+                        ) as response:
+                            if (
+                                isinstance(getattr(response, "status_code", None), int)
+                                and response.status_code >= 400
+                            ):
+                                body_bytes = await response.aread()
+                                detail = ""
+                                try:
+                                    err_data = json.loads(
+                                        body_bytes.decode("utf-8", errors="replace")
+                                    )
+                                    if isinstance(err_data, dict):
+                                        err_obj = err_data.get("error")
+                                        if isinstance(err_obj, dict):
+                                            detail = str(err_obj.get("message", ""))
+                                        elif err_obj:
+                                            detail = str(err_obj)
+                                except Exception:
+                                    detail = body_bytes.decode(
+                                        "utf-8", errors="replace"
+                                    ).strip()
+                                if (
+                                    attempt == 0
+                                    and response.status_code == 400
+                                    and "stream_options" in payload
+                                    and "stream_options" in detail.lower()
+                                ):
+                                    self._disable_stream_options = True
+                                    payload.pop("stream_options", None)
                                     continue
-                                if line.startswith("data: "):
-                                    json_str = line[6:]
-                                    if json_str.strip() == "[DONE]":
-                                        break
-                                    try:
-                                        data = json.loads(json_str)
-                                        delta = data["choices"][0].get("delta", {})
-                                        content = delta.get("content", "")
-                                        if content:
-                                            yield content
-                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                if detail:
+                                    raise AIProviderError(
+                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                    )
+                            response.raise_for_status()
+                            try:
+                                async for line in response.aiter_lines():
+                                    if not line:
                                         continue
-                        finally:
-                            await response.aclose()
-                except httpx.ConnectError as exc:
-                    raise AIProviderConnectionError(
-                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
-                    ) from exc
-                except httpx.TimeoutException as exc:
-                    raise AIProviderTimeoutError(
-                        f"OpenAI stream timed out: {exc}"
-                    ) from exc
-                except httpx.HTTPError as exc:
-                    raise AIProviderError(
-                        f"OpenAI HTTP error during streaming: {exc}"
-                    ) from exc
+                                    if line.startswith("data: "):
+                                        json_str = line[6:]
+                                        if json_str.strip() == "[DONE]":
+                                            break
+                                        try:
+                                            data = json.loads(json_str)
+                                            self._capture_usage(data)
+                                            choices = data.get("choices") or []
+                                            if choices:
+                                                delta = choices[0].get("delta", {})
+                                                content = delta.get("content", "")
+                                                if content:
+                                                    yield content
+                                        except (json.JSONDecodeError, KeyError, IndexError):
+                                            continue
+                            finally:
+                                await response.aclose()
+                            break
+                    except httpx.ConnectError as exc:
+                        raise AIProviderConnectionError(
+                            f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                        ) from exc
+                    except httpx.TimeoutException as exc:
+                        raise AIProviderTimeoutError(
+                            f"OpenAI stream timed out: {exc}"
+                        ) from exc
+                    except httpx.HTTPError as exc:
+                        raise AIProviderError(
+                            f"OpenAI HTTP error during streaming: {exc}"
+                        ) from exc
         except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
             raise
         except Exception as exc:
@@ -237,115 +284,131 @@ class OpenAICompatibleProvider(BaseAIProvider):
             tools=tools,
             tool_choice=options.tool_choice if options else None,
         )
+        self.last_usage = None
         payload = self._build_chat_payload(messages, options=merged_opts, stream=True)
         pending_calls: Dict[int, Dict[str, Any]] = {}
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                try:
-                    async with client.stream(
-                        "POST",
-                        f"{self.base_url}/chat/completions",
-                        headers=self.headers,
-                        json=payload,
-                        timeout=self.timeout,
-                    ) as response:
-                        if (
-                            isinstance(getattr(response, "status_code", None), int)
-                            and response.status_code >= 400
-                        ):
-                            body_bytes = await response.aread()
-                            detail = ""
-                            try:
-                                err_data = json.loads(
-                                    body_bytes.decode("utf-8", errors="replace")
-                                )
-                                if isinstance(err_data, dict):
-                                    err_obj = err_data.get("error")
-                                    if isinstance(err_obj, dict):
-                                        detail = str(err_obj.get("message", ""))
-                                    elif err_obj:
-                                        detail = str(err_obj)
-                            except Exception:
-                                detail = body_bytes.decode(
-                                    "utf-8", errors="replace"
-                                ).strip()
-                            lower_detail = detail.lower()
+                for attempt in range(2):
+                    try:
+                        async with client.stream(
+                            "POST",
+                            f"{self.base_url}/chat/completions",
+                            headers=self.headers,
+                            json=payload,
+                            timeout=self.timeout,
+                        ) as response:
                             if (
-                                response.status_code == 400
-                                and "tool" in lower_detail
-                                and (
-                                    "support" in lower_detail
-                                    or "unsupported" in lower_detail
-                                    or "not allowed" in lower_detail
-                                )
+                                isinstance(getattr(response, "status_code", None), int)
+                                and response.status_code >= 400
                             ):
-                                raise ToolCallingUnsupportedError(
-                                    f"Model '{self.model}' does not support tool calling: {detail}"
-                                )
-                            if detail:
-                                raise AIProviderError(
-                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
-                                )
-                        response.raise_for_status()
-                        try:
-                            async for line in response.aiter_lines():
-                                if not line:
+                                body_bytes = await response.aread()
+                                detail = ""
+                                try:
+                                    err_data = json.loads(
+                                        body_bytes.decode("utf-8", errors="replace")
+                                    )
+                                    if isinstance(err_data, dict):
+                                        err_obj = err_data.get("error")
+                                        if isinstance(err_obj, dict):
+                                            detail = str(err_obj.get("message", ""))
+                                        elif err_obj:
+                                            detail = str(err_obj)
+                                except Exception:
+                                    detail = body_bytes.decode(
+                                        "utf-8", errors="replace"
+                                    ).strip()
+                                lower_detail = detail.lower()
+                                if (
+                                    attempt == 0
+                                    and response.status_code == 400
+                                    and "stream_options" in payload
+                                    and "stream_options" in lower_detail
+                                ):
+                                    self._disable_stream_options = True
+                                    payload.pop("stream_options", None)
                                     continue
-                                if line.startswith("data: "):
-                                    json_str = line[6:]
-                                    if json_str.strip() == "[DONE]":
-                                        break
-                                    try:
-                                        data = json.loads(json_str)
-                                        choice = data["choices"][0]
-                                        delta = choice.get("delta", {})
-                                        content = delta.get("content", "")
-                                        if content:
-                                            yield ProviderStreamEvent(
-                                                type="text", text=str(content)
-                                            )
-                                        tc_deltas = delta.get("tool_calls")
-                                        if isinstance(tc_deltas, list):
-                                            for tc in tc_deltas:
-                                                if not isinstance(tc, dict):
-                                                    continue
-                                                idx = int(tc.get("index", 0))
-                                                entry = pending_calls.setdefault(
-                                                    idx,
-                                                    {
-                                                        "id": "",
-                                                        "name": "",
-                                                        "arguments": "",
-                                                    },
-                                                )
-                                                if tc.get("id"):
-                                                    entry["id"] = str(tc["id"])
-                                                fn = tc.get("function") or {}
-                                                if fn.get("name"):
-                                                    entry["name"] += str(fn["name"])
-                                                if fn.get("arguments"):
-                                                    arg_val = fn["arguments"]
-                                                    if isinstance(arg_val, dict):
-                                                        entry["arguments"] = json.dumps(arg_val)
-                                                    else:
-                                                        entry["arguments"] += str(arg_val)
-                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                if (
+                                    response.status_code == 400
+                                    and "tool" in lower_detail
+                                    and (
+                                        "support" in lower_detail
+                                        or "unsupported" in lower_detail
+                                        or "not allowed" in lower_detail
+                                    )
+                                ):
+                                    raise ToolCallingUnsupportedError(
+                                        f"Model '{self.model}' does not support tool calling: {detail}"
+                                    )
+                                if detail:
+                                    raise AIProviderError(
+                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                    )
+                            response.raise_for_status()
+                            try:
+                                async for line in response.aiter_lines():
+                                    if not line:
                                         continue
-                        finally:
-                            await response.aclose()
-                except httpx.ConnectError as exc:
-                    raise AIProviderConnectionError(
-                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
-                    ) from exc
-                except httpx.TimeoutException as exc:
-                    raise AIProviderTimeoutError(
-                        f"OpenAI tool stream timed out: {exc}"
-                    ) from exc
-                except httpx.HTTPError as exc:
-                    raise AIProviderError(
-                        f"OpenAI HTTP error during tool streaming: {exc}"
-                    ) from exc
+                                    if line.startswith("data: "):
+                                        json_str = line[6:]
+                                        if json_str.strip() == "[DONE]":
+                                            break
+                                        try:
+                                            data = json.loads(json_str)
+                                            self._capture_usage(data)
+                                            choices = data.get("choices") or []
+                                            if not choices:
+                                                continue
+                                            choice = choices[0]
+                                            delta = choice.get("delta", {})
+                                            content = delta.get("content", "")
+                                            if content:
+                                                yield ProviderStreamEvent(
+                                                    type="text", text=str(content)
+                                                )
+                                            tc_deltas = delta.get("tool_calls")
+                                            if isinstance(tc_deltas, list):
+                                                for tc in tc_deltas:
+                                                    if not isinstance(tc, dict):
+                                                        continue
+                                                    idx = int(tc.get("index", 0))
+                                                    entry = pending_calls.setdefault(
+                                                        idx,
+                                                        {
+                                                            "id": "",
+                                                            "name": "",
+                                                            "arguments": "",
+                                                        },
+                                                    )
+                                                    if tc.get("id"):
+                                                        entry["id"] = str(tc["id"])
+                                                    fn = tc.get("function") or {}
+                                                    if fn.get("name"):
+                                                        entry["name"] += str(fn["name"])
+                                                    if fn.get("arguments"):
+                                                        arg_val = fn["arguments"]
+                                                        if isinstance(arg_val, dict):
+                                                            entry["arguments"] = json.dumps(arg_val)
+                                                        else:
+                                                            entry["arguments"] += str(arg_val)
+                                        except (json.JSONDecodeError, KeyError, IndexError):
+                                            continue
+                            finally:
+                                await response.aclose()
+                            break
+                    except httpx.ConnectError as exc:
+                        raise AIProviderConnectionError(
+                            f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                        ) from exc
+                    except httpx.TimeoutException as exc:
+                        raise AIProviderTimeoutError(
+                            f"OpenAI tool stream timed out: {exc}"
+                        ) from exc
+                    except httpx.HTTPError as exc:
+                        raise AIProviderError(
+                            f"OpenAI HTTP error during tool streaming: {exc}"
+                        ) from exc
         except (
             ToolCallingUnsupportedError,
             AIProviderConnectionError,
@@ -355,6 +418,13 @@ class OpenAICompatibleProvider(BaseAIProvider):
             raise
         except Exception as exc:
             raise AIProviderError(f"Unexpected error in OpenAI tool stream: {exc}") from exc
+
+        if self.last_usage:
+            yield ProviderStreamEvent(
+                type="usage",
+                prompt_tokens=self.last_usage.get("prompt_tokens"),
+                completion_tokens=self.last_usage.get("completion_tokens"),
+            )
 
         for idx in sorted(pending_calls.keys()):
             entry = pending_calls[idx]
@@ -417,74 +487,89 @@ class OpenAICompatibleProvider(BaseAIProvider):
         system_prompt: Optional[str] = None,
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
+        self.last_usage = None
         payload = self._build_payload(
             prompt, system_prompt=system_prompt, options=options, stream=True
         )
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                try:
-                    async with client.stream(
-                        "POST",
-                        f"{self.base_url}/chat/completions",
-                        headers=self.headers,
-                        json=payload,
-                        timeout=self.timeout,
-                    ) as response:
-                        if (
-                            isinstance(getattr(response, "status_code", None), int)
-                            and response.status_code >= 400
-                        ):
-                            body_bytes = await response.aread()
-                            detail = ""
-                            try:
-                                err_data = json.loads(
-                                    body_bytes.decode("utf-8", errors="replace")
-                                )
-                                if isinstance(err_data, dict):
-                                    err_obj = err_data.get("error")
-                                    if isinstance(err_obj, dict):
-                                        detail = str(err_obj.get("message", ""))
-                                    elif err_obj:
-                                        detail = str(err_obj)
-                            except Exception:
-                                detail = body_bytes.decode(
-                                    "utf-8", errors="replace"
-                                ).strip()
-                            if detail:
-                                raise AIProviderError(
-                                    f"OpenAI error (HTTP {response.status_code}): {detail}"
-                                )
-                        response.raise_for_status()
-                        try:
-                            async for line in response.aiter_lines():
-                                if not line:
+                for attempt in range(2):
+                    try:
+                        async with client.stream(
+                            "POST",
+                            f"{self.base_url}/chat/completions",
+                            headers=self.headers,
+                            json=payload,
+                            timeout=self.timeout,
+                        ) as response:
+                            if (
+                                isinstance(getattr(response, "status_code", None), int)
+                                and response.status_code >= 400
+                            ):
+                                body_bytes = await response.aread()
+                                detail = ""
+                                try:
+                                    err_data = json.loads(
+                                        body_bytes.decode("utf-8", errors="replace")
+                                    )
+                                    if isinstance(err_data, dict):
+                                        err_obj = err_data.get("error")
+                                        if isinstance(err_obj, dict):
+                                            detail = str(err_obj.get("message", ""))
+                                        elif err_obj:
+                                            detail = str(err_obj)
+                                except Exception:
+                                    detail = body_bytes.decode(
+                                        "utf-8", errors="replace"
+                                    ).strip()
+                                if (
+                                    attempt == 0
+                                    and response.status_code == 400
+                                    and "stream_options" in payload
+                                    and "stream_options" in detail.lower()
+                                ):
+                                    self._disable_stream_options = True
+                                    payload.pop("stream_options", None)
                                     continue
-                                if line.startswith("data: "):
-                                    json_str = line[6:]
-                                    if json_str.strip() == "[DONE]":
-                                        break
-                                    try:
-                                        data = json.loads(json_str)
-                                        delta = data["choices"][0].get("delta", {})
-                                        content = delta.get("content", "")
-                                        if content:
-                                            yield content
-                                    except (json.JSONDecodeError, KeyError, IndexError):
+                                if detail:
+                                    raise AIProviderError(
+                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                    )
+                            response.raise_for_status()
+                            try:
+                                async for line in response.aiter_lines():
+                                    if not line:
                                         continue
-                        finally:
-                            await response.aclose()
-                except httpx.ConnectError as exc:
-                    raise AIProviderConnectionError(
-                        f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
-                    ) from exc
-                except httpx.TimeoutException as exc:
-                    raise AIProviderTimeoutError(
-                        f"OpenAI stream timed out: {exc}"
-                    ) from exc
-                except httpx.HTTPError as exc:
-                    raise AIProviderError(
-                        f"OpenAI HTTP error during streaming: {exc}"
-                    ) from exc
+                                    if line.startswith("data: "):
+                                        json_str = line[6:]
+                                        if json_str.strip() == "[DONE]":
+                                            break
+                                        try:
+                                            data = json.loads(json_str)
+                                            self._capture_usage(data)
+                                            choices = data.get("choices") or []
+                                            if choices:
+                                                delta = choices[0].get("delta", {})
+                                                content = delta.get("content", "")
+                                                if content:
+                                                    yield content
+                                        except (json.JSONDecodeError, KeyError, IndexError):
+                                            continue
+                            finally:
+                                await response.aclose()
+                            break
+                    except httpx.ConnectError as exc:
+                        raise AIProviderConnectionError(
+                            f"Failed to connect to OpenAI endpoint at {self.base_url}: {exc}"
+                        ) from exc
+                    except httpx.TimeoutException as exc:
+                        raise AIProviderTimeoutError(
+                            f"OpenAI stream timed out: {exc}"
+                        ) from exc
+                    except httpx.HTTPError as exc:
+                        raise AIProviderError(
+                            f"OpenAI HTTP error during streaming: {exc}"
+                        ) from exc
         except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
             raise
         except Exception as exc:

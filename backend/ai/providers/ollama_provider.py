@@ -27,6 +27,19 @@ class OllamaProvider(BaseAIProvider):
         self.base_url = base_url.rstrip("/") if base_url else "http://localhost:11434"
         self.model = model
         self.timeout = timeout or DEFAULT_OLLAMA_TIMEOUT
+        self.last_usage: Optional[Dict[str, int]] = None
+
+    def _capture_usage(self, data: Dict[str, Any]) -> Optional[Dict[str, int]]:
+        prompt_eval = data.get("prompt_eval_count")
+        eval_cnt = data.get("eval_count")
+        if prompt_eval is not None or eval_cnt is not None:
+            usage = {
+                "prompt_tokens": int(prompt_eval or 0),
+                "completion_tokens": int(eval_cnt or 0),
+            }
+            self.last_usage = usage
+            return usage
+        return None
 
     def _build_payload(
         self,
@@ -138,6 +151,7 @@ class OllamaProvider(BaseAIProvider):
         messages: List[Dict[str, Any]],
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
+        self.last_usage = None
         payload = self._build_chat_payload(messages, options=options, stream=True)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -188,6 +202,7 @@ class OllamaProvider(BaseAIProvider):
                                     if chunk:
                                         yield chunk
                                     if data.get("done", False):
+                                        self._capture_usage(data)
                                         break
                                 except json.JSONDecodeError:
                                     continue
@@ -225,6 +240,7 @@ class OllamaProvider(BaseAIProvider):
             think=options.think if options else False,
             tools=tools,
         )
+        self.last_usage = None
         payload = self._build_chat_payload(messages, options=merged_opts, stream=True)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -318,6 +334,13 @@ class OllamaProvider(BaseAIProvider):
                                             type="text", text=str(data["response"])
                                         )
                                     if data.get("done", False):
+                                        usage = self._capture_usage(data)
+                                        if usage:
+                                            yield ProviderStreamEvent(
+                                                type="usage",
+                                                prompt_tokens=usage["prompt_tokens"],
+                                                completion_tokens=usage["completion_tokens"],
+                                            )
                                         break
                                 except json.JSONDecodeError:
                                     continue
@@ -387,6 +410,7 @@ class OllamaProvider(BaseAIProvider):
         system_prompt: Optional[str] = None,
         options: Optional[AIRequestOptions] = None,
     ) -> AsyncGenerator[str, None]:
+        self.last_usage = None
         payload = self._build_payload(
             prompt, system_prompt=system_prompt, options=options, stream=True
         )
@@ -434,6 +458,7 @@ class OllamaProvider(BaseAIProvider):
                                     if chunk:
                                         yield chunk
                                     if data.get("done", False):
+                                        self._capture_usage(data)
                                         break
                                 except json.JSONDecodeError:
                                     continue
@@ -563,6 +588,40 @@ class OllamaProvider(BaseAIProvider):
                 "error_type": "network_failure",
                 "message": f"Connection check failed: {exc}",
             }
+
+    async def detect_context_window(self) -> Optional[int]:
+        """Queries Ollama /api/show for the active model's configured context_length."""
+        if not self.base_url.startswith(("http://", "https://")) or not self.model:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/show",
+                    json={"name": self.model.strip()},
+                )
+                if response.status_code != 200:
+                    return None
+                data = response.json()
+                if not isinstance(data, dict):
+                    return None
+                model_info = data.get("model_info")
+                if isinstance(model_info, dict):
+                    for k, v in model_info.items():
+                        if str(k).endswith(".context_length") and isinstance(v, (int, float)) and v >= 2048:
+                            return int(v)
+                params_str = str(data.get("parameters") or "")
+                for line in params_str.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "num_ctx":
+                        try:
+                            val = int(parts[1])
+                            if val >= 2048:
+                                return val
+                        except ValueError:
+                            pass
+        except Exception:
+            return None
+        return None
 
     async def validate_connection(self) -> bool:
         try:

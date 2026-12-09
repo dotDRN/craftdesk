@@ -21,15 +21,15 @@ export const AIConfirmationModal: React.FC = () => {
       aria-modal="true"
       aria-label={current.title}
       data-testid="ai-confirmation-modal"
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs"
     >
       <div className="w-full max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl overflow-hidden">
         <div className="flex items-start gap-3 px-4 py-4 border-b border-[var(--border-subtle)]">
           <div
             className={`p-2 rounded-lg shrink-0 ${
               current.isDestructive
-                ? 'bg-red-500/15 text-red-500'
-                : 'bg-amber-500/15 text-amber-500'
+                ? 'bg-[var(--status-error-bg)] text-[var(--status-error)]'
+                : 'bg-[var(--status-warning-bg)] text-[var(--status-warning)]'
             }`}
           >
             {current.isDestructive ? (
@@ -79,9 +79,9 @@ export const AIConfirmationModal: React.FC = () => {
               type="button"
               data-testid="ai-confirm-approve-btn"
               onClick={() => resolveConfirmation(current.callId, true)}
-              className={`cursor-pointer inline-flex items-center gap-1 rounded-md px-3.5 py-1.5 text-xs font-semibold text-white transition-colors ${
+              className={`cursor-pointer inline-flex items-center gap-1 rounded-md px-3.5 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 ${
                 current.isDestructive
-                  ? 'bg-red-600 hover:bg-red-700'
+                  ? 'bg-[var(--status-error)]'
                   : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
               }`}
             >

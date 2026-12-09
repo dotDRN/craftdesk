@@ -7,11 +7,13 @@ from .options import AIRequestOptions
 class ProviderStreamEvent:
     """Typed stream chunk emitted by tool-capable chat providers."""
 
-    type: Literal["text", "tool_call"]
+    type: Literal["text", "tool_call", "usage"]
     text: str = ""
     tool_call_id: str = ""
     tool_name: str = ""
     arguments: Optional[Dict[str, Any]] = None
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
 
 
 class BaseAIProvider(Protocol):

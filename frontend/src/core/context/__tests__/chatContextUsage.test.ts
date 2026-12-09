@@ -109,4 +109,19 @@ describe('computeChatContextUsage', () => {
     expect(metrics.truncated).toBe(true);
     expect(metrics.status).toBe('warning');
   });
+
+  it('uses providerContextWindow when serverUsage is absent', () => {
+    const metrics = computeChatContextUsage({
+      attachedFiles: [],
+      openTabs: [],
+      activeTabPath: null,
+      messages: [{ role: 'user', content: 'Hello world' }],
+      draftInput: '',
+      providerContextWindow: 65536,
+    });
+
+    expect(metrics.isServerVerified).toBe(false);
+    expect(metrics.contextWindow).toBe(65536);
+    expect(metrics.usableInputTokens).toBe(65536 - 2048);
+  });
 });

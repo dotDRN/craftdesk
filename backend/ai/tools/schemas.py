@@ -312,3 +312,34 @@ class DeleteFolderArgs(BaseModel):
     @classmethod
     def _validate_path(cls, v: str) -> str:
         return validate_relative_workspace_path(v)
+
+
+# ---------------------------------------------------------------------------
+# Server-Side Progressive Read & Past Chat Tools (category="memory_read")
+# ---------------------------------------------------------------------------
+
+
+class SearchPastChatsArgs(BaseModel):
+    query: str = Field(..., min_length=1, description="Topic, character, or decision keywords to search across past project chat threads.")
+    limit: int = Field(4, ge=1, le=8, description="Maximum number of matching past turns to return.")
+
+
+class GetDocumentOutlineArgs(BaseModel):
+    relative_path: str = Field(..., min_length=1, description="Relative path of indexed workspace document (from Tier 0 manifest).")
+
+    @field_validator("relative_path")
+    @classmethod
+    def _validate_rel_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class ReadIndexedDocumentArgs(BaseModel):
+    relative_path: str = Field(..., min_length=1, description="Relative path of indexed workspace document.")
+    section_query: Optional[str] = Field(None, description="Optional section heading or keyword filter.")
+    start_chunk: int = Field(0, ge=0, description="Zero-based starting chunk index.")
+    limit_chunks: int = Field(4, ge=1, le=8, description="Maximum chunks to return.")
+
+    @field_validator("relative_path")
+    @classmethod
+    def _validate_rel_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)

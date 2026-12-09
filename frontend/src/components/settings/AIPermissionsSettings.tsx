@@ -37,7 +37,7 @@ const PRESET_CARDS: Array<{
     subtitle: 'Human-in-the-Loop',
     description:
       'Prompt before modifying files or creating/deleting workspace items. Best for strict manual review.',
-    icon: <Eye size={18} className="text-sky-500" />,
+    icon: <Eye size={18} className="text-[var(--accent-primary)]" />,
   },
   {
     id: 'turbo',
@@ -45,7 +45,7 @@ const PRESET_CARDS: Array<{
     subtitle: 'Unrestricted Autonomous Agent',
     description:
       'Grants AI full permission to edit, create, rename, move, and delete files or folders without confirmation popups.',
-    icon: <Zap size={18} className="text-amber-500" />,
+    icon: <Zap size={18} className="text-[var(--status-warning)]" />,
   },
 ];
 
@@ -189,7 +189,7 @@ export const AIPermissionsSettings: React.FC = () => {
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="p-2 rounded-lg bg-amber-500/15 text-amber-500 shrink-0 mt-0.5">
+            <div className="p-2 rounded-lg bg-[var(--status-warning-bg)] text-[var(--status-warning)] shrink-0 mt-0.5">
               <Zap size={18} />
             </div>
             <div>
@@ -198,7 +198,7 @@ export const AIPermissionsSettings: React.FC = () => {
                   Turbo Mode (Full AI Authority)
                 </h3>
                 {turboMode && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 text-amber-500">
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-[var(--status-warning-bg)] text-[var(--status-warning)] border border-[var(--status-warning-border)]">
                     Enabled
                   </span>
                 )}
@@ -217,11 +217,11 @@ export const AIPermissionsSettings: React.FC = () => {
             data-testid="ai-turbo-mode-toggle"
             onClick={() => setTurboMode(!turboMode)}
             className={`cursor-pointer relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-              turboMode ? 'bg-amber-500' : 'bg-[var(--border-subtle)]'
+              turboMode ? 'bg-[var(--status-warning)]' : 'bg-[var(--border-subtle)]'
             }`}
           >
             <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+              className={`inline-block h-4 w-4 transform rounded-full bg-[var(--bg-surface)] shadow transition-transform ${
                 turboMode ? 'translate-x-6' : 'translate-x-1'
               }`}
             />
@@ -232,9 +232,9 @@ export const AIPermissionsSettings: React.FC = () => {
           <div
             role="alert"
             data-testid="ai-turbo-warning"
-            className="flex items-start gap-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-600 dark:text-amber-300"
+            className="flex items-start gap-2.5 rounded-lg bg-[var(--status-warning-bg)] border border-[var(--status-warning-border)] px-3 py-2 text-xs text-[var(--status-warning)]"
           >
-            <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-500" />
+            <AlertTriangle size={15} className="shrink-0 mt-0.5 text-[var(--status-warning)]" />
             <span>
               <strong>Full authority active:</strong> AI commands can delete files and folders on disk immediately without asking for confirmation.
             </span>
@@ -289,7 +289,7 @@ export const AIPermissionsSettings: React.FC = () => {
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                 <span>{row.label}</span>
                 {row.destructive && (
-                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-red-500/10 text-red-500">
+                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--status-error-bg)] text-[var(--status-error)] border border-[var(--status-error-border)]">
                     Destructive
                   </span>
                 )}
@@ -358,7 +358,7 @@ export const AIPermissionsSettings: React.FC = () => {
             }`}
           >
             <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+              className={`inline-block h-4 w-4 transform rounded-full bg-[var(--bg-surface)] shadow transition-transform ${
                 showEditHighlights ? 'translate-x-6' : 'translate-x-1'
               }`}
             />

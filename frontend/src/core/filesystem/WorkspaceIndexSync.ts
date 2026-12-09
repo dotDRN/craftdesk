@@ -25,6 +25,9 @@ export interface ProjectInfo {
     system_instructions: string;
     created_at: number;
     updated_at: number;
+    document_count?: number;
+    memory_count?: number;
+    conversation_count?: number;
 }
 
 export interface RetrievedChunkPayload {
@@ -49,6 +52,7 @@ export interface RetrievedMemoryPayload {
     subject: string;
     content: string;
     authority: string;
+    priority?: 'always_on' | 'retrievable' | string;
     status: string;
     source_type: string;
 }
@@ -88,6 +92,7 @@ export async function computeSHA256(text: string): Promise<string> {
 
 export class WorkspaceIndexSync {
     private currentProjectId: string | null = null;
+    private projectGeneration = 0;
     private listeners = new Set<() => void>();
 
     subscribe(listener: () => void): () => void {
@@ -107,24 +112,41 @@ export class WorkspaceIndexSync {
         }
     }
 
+    getProjectGeneration(): number {
+        return this.projectGeneration;
+    }
+
+    bumpProjectGeneration(): number {
+        this.projectGeneration += 1;
+        return this.projectGeneration;
+    }
+
     getCurrentProjectId(): string | null {
-        if (this.currentProjectId) return this.currentProjectId;
-        if (typeof window !== 'undefined') {
-            return window.localStorage.getItem('writing-studio:active-project-id');
-        }
-        return null;
+        return this.currentProjectId;
     }
 
     setCurrentProjectId(id: string | null): void {
-        this.currentProjectId = id;
-        if (typeof window !== 'undefined') {
-            if (id) {
-                window.localStorage.setItem('writing-studio:active-project-id', id);
-            } else {
-                window.localStorage.removeItem('writing-studio:active-project-id');
-            }
+        if (this.currentProjectId !== id) {
+            this.projectGeneration += 1;
         }
+        this.currentProjectId = id;
         this.notifyChange();
+    }
+
+    async listProjects(): Promise<{ projects: ProjectInfo[] }> {
+        return (await apiClient.get('/projects')) as { projects: ProjectInfo[] };
+    }
+
+    async deleteProject(projectId: string): Promise<boolean> {
+        try {
+            await apiClient.delete(`/projects/${encodeURIComponent(projectId)}`);
+            if (this.currentProjectId === projectId) {
+                this.setCurrentProjectId(null);
+            }
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     async resolveProject(
@@ -166,8 +188,9 @@ export class WorkspaceIndexSync {
         relativePath: string,
         filename: string,
         content: string,
-        lastModifiedMs?: number
-    ): Promise<{ success: boolean; document_id: string; chunk_count: number; word_count: number }> {
+        lastModifiedMs?: number,
+        triggerAbstract = false
+    ): Promise<{ success: boolean; document_id: string; chunk_count: number; word_count: number; changed?: boolean }> {
         const dotIndex = filename.lastIndexOf('.');
         const formatExt = dotIndex !== -1 ? filename.substring(dotIndex).toLowerCase() : '.md';
         const cleanContent = sanitizeSnapshotToPlainText(content);
@@ -178,7 +201,8 @@ export class WorkspaceIndexSync {
             format_ext: formatExt,
             content: cleanContent,
             last_modified_ms: lastModifiedMs ?? Date.now(),
-        })) as { success: boolean; document_id: string; chunk_count: number; word_count: number };
+            trigger_abstract: triggerAbstract,
+        })) as { success: boolean; document_id: string; chunk_count: number; word_count: number; changed?: boolean };
     }
 
     async deleteDocument(projectId: string, relativePath: string): Promise<boolean> {
@@ -225,13 +249,15 @@ export class WorkspaceIndexSync {
         category: string,
         subject: string,
         content: string,
-        authority = 'user_confirmed'
+        authority = 'user_confirmed',
+        priority?: 'always_on' | 'retrievable'
     ): Promise<RetrievedMemoryPayload> {
         const res = (await apiClient.post(`/projects/${projectId}/memories`, {
             category,
             subject,
             content,
             authority,
+            ...(priority ? { priority } : {}),
         })) as RetrievedMemoryPayload;
         this.notifyChange();
         return res;
@@ -319,11 +345,13 @@ export class WorkspaceIndexSync {
         walk(rootFolder.children);
         if (indexableFiles.length === 0) return;
 
+        const startGen = this.projectGeneration;
         try {
             const readCache = new Map<string, { content: string; lastModified: number }>();
             const manifestEntries: FileManifestEntry[] = [];
 
             for (const file of indexableFiles) {
+                if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
                 try {
                     const readRes = await readFileFn(file);
                     if (readRes && typeof readRes.content === 'string') {
@@ -349,12 +377,16 @@ export class WorkspaceIndexSync {
                 });
             }
 
+            if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
             const checkRes = await this.checkManifest(projectId, manifestEntries, true);
+            if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
+
             const staleSet = new Set(checkRes.stale_or_missing_paths || []);
             const filesToSync = indexableFiles.filter((f) => staleSet.has(f.path));
 
             let syncedAny = false;
             for (const file of filesToSync) {
+                if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
                 try {
                     const cached = readCache.get(file.path) ?? (await readFileFn(file));
                     if (cached && cached.content && cached.content.trim().length > 0) {
@@ -372,7 +404,7 @@ export class WorkspaceIndexSync {
                 }
             }
 
-            if (syncedAny) {
+            if (syncedAny && this.projectGeneration === startGen && this.currentProjectId === projectId) {
                 this.embedProject(projectId).catch(() => {});
             }
         } catch {

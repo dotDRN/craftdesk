@@ -8,6 +8,7 @@ import { useUIStore } from '../../../stores/useUIStore';
 import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
+import { useInteractionBarStore } from '../../../stores/useInteractionBarStore';
 import { computeSelectionCharOffsets } from '../../../types/selection';
 import { workspaceIndexSync } from '../../../core/filesystem/WorkspaceIndexSync';
 
@@ -44,6 +45,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     vi.restoreAllMocks();
     useProposalStore.getState().reset();
     useProposalStore.getState().setLiveSelection(null);
+    useInteractionBarStore.getState().resetSession(null);
     useUIStore.getState().setRightPanelOpen(true);
     workspaceIndexSync.setCurrentProjectId('proj-test-123');
     container = document.createElement('div');
@@ -233,6 +235,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
       'Oakhaven Currency',
       'Golden crowns.',
       'user_confirmed',
+      'retrievable',
     );
   });
 
@@ -452,7 +455,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     ).toContain('animate-gemini-bar-expand');
   });
 
-  it('maximizes container width and drawer height, and restores default on toggle or Escape', async () => {
+  it('maximizes container width, shows inline result inside bar, and restores default on toggle or Escape', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(
         createMockStream([
@@ -479,25 +482,23 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     });
 
     const card = container.querySelector('[data-testid="bottom-ai-container"]') as HTMLDivElement;
-    const drawer = container.querySelector('[data-testid="bottom-ai-drawer"]') as HTMLDivElement;
+    expect(container.querySelector('[data-testid="bottom-ai-drawer"]')).toBeNull();
+    expect(container.querySelector('[data-testid="bottom-ai-inline-result"]')).not.toBeNull();
     expect(card.className).toContain('max-w-3xl');
-    expect(drawer.style.maxHeight).toBe('260px');
 
     const maxBtn = container.querySelector('[data-testid="bottom-ai-maximize-btn"]') as HTMLButtonElement;
     act(() => {
       maxBtn.click();
     });
     expect(card.className).toContain('max-w-5xl');
-    expect(drawer.style.maxHeight).toBe('460px');
 
     // Toggle back to default
     act(() => {
       maxBtn.click();
     });
     expect(card.className).toContain('max-w-3xl');
-    expect(drawer.style.maxHeight).toBe('260px');
 
-    // Maximize again, then close drawer with first Escape and restore size with second Escape
+    // Maximize again, then dismiss inline result with first Escape and restore size with second Escape
     act(() => {
       maxBtn.click();
     });
@@ -506,7 +507,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(container.querySelector('[data-testid="bottom-ai-drawer"]')).toBeNull();
+    expect(container.querySelector('[data-testid="bottom-ai-inline-result"]')).toBeNull();
     expect(card.className).toContain('max-w-5xl');
 
     act(() => {
@@ -600,6 +601,12 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
       await Promise.resolve();
     });
 
+    const runningState = container.querySelector('[data-testid="bottom-ai-running-state"]');
+    expect(runningState).not.toBeNull();
+    // Prompt input is locked out while tasks are running inside the interaction bar
+    expect(container.querySelector('[data-testid="bottom-ai-input"]')).toBeNull();
+    expect(container.querySelector('[data-testid="bottom-ai-submit-btn"]')).toBeNull();
+
     const stopBtn = container.querySelector(
       '[data-testid="bottom-ai-stop-btn"]',
     ) as HTMLButtonElement;
@@ -615,6 +622,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
 
     expect(capturedSignal?.aborted).toBe(true);
     expect(container.querySelector('[data-testid="bottom-ai-stop-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="bottom-ai-input"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="bottom-ai-submit-btn"]')).not.toBeNull();
 
     // Even if backend tries to push another token after stop, it is ignored
@@ -716,11 +724,11 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     expect(chatState.messages).toHaveLength(0);
   });
 
-  it('renders attach button & context pill, opens preview, and sends fallback chat messages to /api/ai/interact', async () => {
-    let capturedBody: any = null;
+  it('renders attach button & context pill, isolates AI Chat by default, and sends chat_reference_messages when + Chat is toggled on', async () => {
+    const capturedBodies: any[] = [];
     globalThis.fetch = vi.fn().mockImplementation((_url, init?: RequestInit) => {
       if (init?.body) {
-        capturedBody = JSON.parse(String(init.body));
+        capturedBodies.push(JSON.parse(String(init.body)));
       }
       return Promise.resolve(
         new Response(
@@ -763,7 +771,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
 
     const input = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
     act(() => {
-      setReactInputValue(input, 'Use the spire lore and secret code');
+      setReactInputValue(input, 'Use the spire lore');
     });
     const submitBtn = container.querySelector(
       '[data-testid="bottom-ai-submit-btn"]',
@@ -772,13 +780,38 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
       submitBtn.click();
     });
 
-    expect(capturedBody.explicit_context).toContain('Clockwork spire lore.');
-    expect(capturedBody.persist_to_chat).toBe(false);
-    expect(capturedBody.chat_reference_messages).toEqual([
+    // Default run isolates Interaction Bar from ephemeral AI Chat
+    expect(capturedBodies[0].explicit_context).toContain('Clockwork spire lore.');
+    expect(capturedBodies[0].persist_to_chat).toBe(false);
+    expect(capturedBodies[0].include_recent_chat).toBe(false);
+    expect(capturedBodies[0].chat_reference_messages).toBeUndefined();
+
+    // Opt-in via + Chat toggle sends chat reference messages
+    const chatToggle = container.querySelector(
+      '[data-testid="bottom-ai-chat-context-toggle"]',
+    ) as HTMLButtonElement;
+    expect(chatToggle).not.toBeNull();
+    act(() => {
+      chatToggle.click();
+    });
+    expect(chatToggle.textContent).toContain('+ Chat On');
+
+    const inputAfter = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
+    act(() => {
+      setReactInputValue(inputAfter, 'Use the secret code from chat');
+    });
+    const submitBtnAfter = container.querySelector(
+      '[data-testid="bottom-ai-submit-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      submitBtnAfter.click();
+    });
+
+    expect(capturedBodies[1].include_recent_chat).toBe(true);
+    expect(capturedBodies[1].chat_reference_messages).toEqual([
       { role: 'user', content: 'Remember secret code Emerald-4.' },
       { role: 'assistant', content: 'Noted Emerald-4.' },
     ]);
-    expect(capturedBody.messages).toBeUndefined();
     useContextStore.getState().clearContext();
   });
 });

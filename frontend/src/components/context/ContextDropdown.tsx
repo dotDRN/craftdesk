@@ -84,7 +84,7 @@ export const ContextDropdown: React.FC<ContextDropdownProps> = ({ onOpen }) => {
           <span
             data-testid="header-context-count"
             className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono text-white shrink-0 ${
-              isOverBudget ? 'bg-red-500' : 'bg-[var(--accent-primary)]'
+              isOverBudget ? 'bg-[var(--status-error)]' : 'bg-[var(--accent-primary)]'
             }`}
           >
             {attachedFiles.length}

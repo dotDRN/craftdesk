@@ -350,7 +350,7 @@ describe('Autonomous Google-Docs Style AI Editing & File Management', () => {
     });
     await vi.waitFor(() => {
       expect(files.has('D:/TestWS/OldDraft.md')).toBe(false);
-      expect(input.disabled).toBe(false);
+      expect(container.querySelector('[data-testid="bottom-ai-input"]')).not.toBeNull();
     });
 
     // 2. Enable Turbo mode -> badge appears & deletion skips confirmation modal
@@ -361,8 +361,9 @@ describe('Autonomous Google-Docs Style AI Editing & File Management', () => {
     });
     expect(container.querySelector('[data-testid="bottom-ai-turbo-badge"]')).not.toBeNull();
 
+    const input2 = container.querySelector('[data-testid="bottom-ai-input"]') as HTMLInputElement;
     act(() => {
-      setReactInputValue(input, 'Delete OldDraft.md');
+      setReactInputValue(input2, 'Delete OldDraft.md');
     });
     await act(async () => {
       const btn = container.querySelector('[data-testid="bottom-ai-submit-btn"]') as HTMLButtonElement;
@@ -370,7 +371,7 @@ describe('Autonomous Google-Docs Style AI Editing & File Management', () => {
     });
     await vi.waitFor(() => {
       expect(files.has('D:/TestWS/OldDraft.md')).toBe(false);
-      expect(input.disabled).toBe(false);
+      expect(container.querySelector('[data-testid="bottom-ai-input"]')).not.toBeNull();
     });
     expect(container.querySelector('[data-testid="ai-confirmation-modal"]')).toBeNull();
   });

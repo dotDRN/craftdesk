@@ -139,6 +139,15 @@ async def test_thematic_vector_search_and_hybrid_rrf_retrieval():
         return out
 
     async with async_session() as session:
+        # Ensure clean slate if a prior run left rows in the shared local SQLite DB
+        existing_proj = await project_service.resolve_or_create_project(
+            session=session,
+            name="Thematic RAG Test Project",
+            root_folder_name="ThematicNovel",
+            workspace_path="D:/TestNovels/ThematicNovel",
+        )
+        await project_service.delete_project(session, existing_proj.id)
+
         proj = await project_service.resolve_or_create_project(
             session=session,
             name="Thematic RAG Test Project",

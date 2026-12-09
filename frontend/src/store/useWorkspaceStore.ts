@@ -1,5 +1,5 @@
 import { getFileSystemCapabilities } from '../features/workspace/FileSystemCapabilities';
-import { get as idbGet, set as idbSet } from 'idb-keyval';
+import { del as idbDel, get as idbGet, set as idbSet } from 'idb-keyval';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import { MarkdownFormatAdapter } from '../features/formats/adapters/MarkdownFormatAdapter';
 import {
@@ -20,11 +20,28 @@ import {
     getParentPath,
     isDesktopRuntime,
     joinPath,
+    normalizeSlashes,
     type FileEntryNode,
 } from '../core/filesystem/IFileSystemAdapter';
-import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
+import { workspaceIndexSync, type ProjectInfo } from '../core/filesystem/WorkspaceIndexSync';
 import { useContextStore } from '../stores/useContextStore';
+import { useChatStore } from '../stores/useChatStore';
+import { useAIPermissionsStore } from '../stores/useAIPermissionsStore';
+import { useAIAgentStore } from '../stores/useAIAgentStore';
+import { useProposalStore } from '../stores/useProposalStore';
+import { useUIStore } from '../stores/useUIStore';
 import { create } from 'zustand';
+
+export interface RecentProjectEntry {
+    id: string;
+    name: string;
+    rootFolderName: string;
+    workspacePath?: string | null;
+    lastOpenedAt: number;
+    documentCount?: number;
+    memoryCount?: number;
+    conversationCount?: number;
+}
 
 export interface WorkspaceFile {
     id?: string;
@@ -70,6 +87,8 @@ export interface FileConflictState {
 }
 
 interface WorkspaceStore {
+    activeProjectId: string | null;
+    recentProjects: RecentProjectEntry[];
     rootPath?: string | null;
     rootHandle: any | null;
     rootFolder: WorkspaceFolder | null;
@@ -81,8 +100,19 @@ interface WorkspaceStore {
     pendingConflict: FileConflictState | null;
 
     initWorkspace: () => Promise<void>;
+    refreshRecentProjects: () => Promise<void>;
     openWorkspace: () => Promise<void>;
-    openWorkspaceByPath?: (dirPath: string) => Promise<void>;
+    openWorkspaceByPath: (dirPath: string) => Promise<void>;
+    openWorkspaceHandle: (dirHandle: any, preferredProjectId?: string | null) => Promise<void>;
+    openRecentProject: (entry: RecentProjectEntry) => Promise<boolean>;
+    createNewProject: (options: {
+        name: string;
+        parentPath?: string | null;
+        parentHandle?: any;
+        createStarterFile?: boolean;
+    }) => Promise<void>;
+    removeRecentProject: (projectId: string, deleteBackendData?: boolean) => Promise<void>;
+    closeWorkspace: () => void;
     requestPermission: () => Promise<void>;
     refreshWorkspace: () => Promise<void>;
     openTab: (file: WorkspaceFile) => Promise<void>;
@@ -226,20 +256,159 @@ const readIndexableFileText = async (
     return { content: res.content, lastModified: res.lastModified };
 };
 
-const triggerBackgroundWorkspaceSync = (rootFolder: WorkspaceFolder, workspacePath: string | null) => {
+const RECENT_PROJECTS_STORAGE_KEY = 'writing-studio-recent-projects';
+const INVALID_PROJECT_NAME_REGEX = /[\\/:*?"<>|]/;
+
+function loadStoredRecentProjects(): RecentProjectEntry[] {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            const raw = window.localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    return parsed;
+                }
+            }
+        }
+    } catch {
+        // Ignore storage read errors
+    }
+    return [];
+}
+
+function saveStoredRecentProjects(projects: RecentProjectEntry[]): void {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(projects));
+        }
+    } catch {
+        // Ignore storage write errors
+    }
+}
+
+function projectInfoToRecent(p: ProjectInfo): RecentProjectEntry {
+    return {
+        id: p.id,
+        name: p.name,
+        rootFolderName: p.root_folder_name,
+        workspacePath: p.workspace_path ?? null,
+        lastOpenedAt: p.updated_at || p.created_at || Date.now(),
+        documentCount: p.document_count,
+        memoryCount: p.memory_count,
+        conversationCount: p.conversation_count,
+    };
+}
+
+function upsertRecentProjectList(
+    existing: RecentProjectEntry[],
+    entry: RecentProjectEntry
+): RecentProjectEntry[] {
+    const normPath = entry.workspacePath ? normalizeSlashes(entry.workspacePath).toLowerCase() : null;
+    const filtered = existing.filter((item) => {
+        if (item.id === entry.id) return false;
+        if (normPath && item.workspacePath && normalizeSlashes(item.workspacePath).toLowerCase() === normPath) {
+            return false;
+        }
+        return true;
+    });
+    const next = [entry, ...filtered].slice(0, 40);
+    saveStoredRecentProjects(next);
+    return next;
+}
+
+const teardownActiveProjectState = () => {
+    workspaceIndexSync.setCurrentProjectId(null);
+    useAIAgentStore.getState().resetRun();
+    useAIAgentStore.getState().keepChanges();
+    useProposalStore.getState().reset();
+    useContextStore.getState().resetLocalContext();
+    useUIStore.getState().setContextPopoverOpen(false);
+    useChatStore.getState().switchProject(null);
+    useAIPermissionsStore.getState().switchProject(null);
+    draftManager.setProjectScope(null);
+};
+
+const syncExistingProjectTree = (
+    projectId: string | null,
+    rootFolder: WorkspaceFolder,
+    workspacePath: string | null
+) => {
     if (import.meta.env.MODE === 'test') return;
+    if (projectId) {
+        workspaceIndexSync.syncWorkspaceTree(projectId, rootFolder, readIndexableFileText).catch(() => {});
+        return;
+    }
     workspaceIndexSync
         .resolveProject(rootFolder.name, rootFolder.name, workspacePath)
         .then((proj) => {
-            return Promise.all([
-                useContextStore.getState().hydrateProjectPins(proj.id),
-                workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, readIndexableFileText),
-            ]);
+            if (useWorkspaceStore.getState().rootFolder?.name !== rootFolder.name) return;
+            workspaceIndexSync.syncWorkspaceTree(proj.id, rootFolder, readIndexableFileText);
         })
         .catch(() => {});
 };
 
+async function activateProjectSession(
+    rootFolder: WorkspaceFolder,
+    workspacePath: string | null,
+    dirHandle?: any,
+    preferredProjectId?: string | null
+): Promise<string> {
+    const cleanPath = workspacePath ? normalizeSlashes(workspacePath) : null;
+    let resolvedProj: ProjectInfo | null = null;
+    let projectId = preferredProjectId || cleanPath || `local:${rootFolder.name}`;
+
+    if (import.meta.env.MODE !== 'test') {
+        try {
+            resolvedProj = await workspaceIndexSync.resolveProject(
+                rootFolder.name,
+                rootFolder.name,
+                cleanPath
+            );
+            projectId = resolvedProj.id;
+        } catch {
+            // Backend may still be booting; keep deterministic local scope until ready
+            workspaceIndexSync.setCurrentProjectId(null);
+        }
+    } else {
+        workspaceIndexSync.setCurrentProjectId(projectId);
+    }
+
+    draftManager.setProjectScope(projectId);
+    useAIPermissionsStore.getState().switchProject(projectId);
+    await useChatStore.getState().switchProject(projectId);
+
+    if (dirHandle && typeof dirHandle !== 'string' && projectId) {
+        idbSet(`workspace-handle:${projectId}`, dirHandle).catch(() => {});
+    }
+
+    if (resolvedProj && import.meta.env.MODE !== 'test') {
+        useContextStore.getState().hydrateProjectPins(resolvedProj.id).catch(() => {});
+        workspaceIndexSync
+            .syncWorkspaceTree(resolvedProj.id, rootFolder, readIndexableFileText)
+            .catch(() => {});
+    }
+
+    const recentEntry: RecentProjectEntry = resolvedProj
+        ? projectInfoToRecent(resolvedProj)
+        : {
+              id: projectId,
+              name: rootFolder.name,
+              rootFolderName: rootFolder.name,
+              workspacePath: cleanPath,
+              lastOpenedAt: Date.now(),
+          };
+
+    useWorkspaceStore.setState((state) => ({
+        activeProjectId: projectId,
+        recentProjects: upsertRecentProjectList(state.recentProjects, recentEntry),
+    }));
+
+    return projectId;
+}
+
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
+    activeProjectId: null,
+    recentProjects: loadStoredRecentProjects(),
     rootPath: null,
     rootHandle: null,
     rootFolder: null,
@@ -251,59 +420,58 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     pendingConflict: null,
 
     initWorkspace: async () => {
-        set({ loading: true, error: null });
-        try {
-            if (isDesktopRuntime()) {
-                const savedPath =
-                    (typeof window !== 'undefined' ? window.localStorage.getItem('workspace-root-path') : null) ||
-                    ((await idbGet('workspace-root-path')) as string | undefined);
-                if (savedPath && (await nativeFileSystemAdapter.exists(savedPath))) {
-                    const rootFolder = await buildNativeTree(savedPath);
-                    triggerBackgroundWorkspaceSync(rootFolder, savedPath);
-                    set({
-                        rootPath: savedPath,
-                        rootHandle: savedPath,
-                        rootFolder,
-                        loading: false,
-                    });
-                } else {
-                    set({ loading: false });
-                }
-                return;
-            }
+        // App always starts on the Home Screen instead of auto-opening the previous folder.
+        set({ recentProjects: loadStoredRecentProjects(), loading: false });
+        await get().refreshRecentProjects();
+    },
 
-            const handle = await idbGet('workspace-root');
-            if (handle) {
-                // @ts-ignore
-                const permission = await handle.queryPermission({ mode: 'readwrite' });
-                if (permission === 'granted') {
-                    const rootFolder = await buildTree(handle);
-                    triggerBackgroundWorkspaceSync(rootFolder, null);
-                    set({ rootHandle: handle, rootFolder, loading: false });
-                } else {
-                    set({ rootHandle: handle, loading: false, error: 'Permission required to restore workspace.' });
+    refreshRecentProjects: async () => {
+        const localCached = loadStoredRecentProjects();
+        if (import.meta.env.MODE === 'test') {
+            set({ recentProjects: localCached });
+            return;
+        }
+        try {
+            const res = await workspaceIndexSync.listProjects();
+            const serverList = (res?.projects || []).map(projectInfoToRecent);
+            if (serverList.length > 0) {
+                const byKey = new Map<string, RecentProjectEntry>();
+                for (const sp of serverList) {
+                    const key = sp.workspacePath
+                        ? normalizeSlashes(sp.workspacePath).toLowerCase()
+                        : sp.id;
+                    byKey.set(key, sp);
                 }
+                for (const lp of localCached) {
+                    const key = lp.workspacePath
+                        ? normalizeSlashes(lp.workspacePath).toLowerCase()
+                        : lp.id;
+                    if (!byKey.has(key)) {
+                        byKey.set(key, lp);
+                    }
+                }
+                const merged = Array.from(byKey.values()).sort(
+                    (a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)
+                );
+                saveStoredRecentProjects(merged);
+                set({ recentProjects: merged });
             } else {
-                set({ loading: false });
+                set({ recentProjects: localCached });
             }
-        } catch (err: any) {
-            set({ error: err.message, loading: false });
+        } catch {
+            set({ recentProjects: localCached });
         }
     },
 
     openWorkspaceByPath: async (dirPath: string) => {
+        const cleanDir = normalizeSlashes(dirPath);
         set({ loading: true, error: null });
         try {
-            const rootFolder = await buildNativeTree(dirPath);
-            triggerBackgroundWorkspaceSync(rootFolder, dirPath);
-            if (typeof window !== 'undefined') {
-                window.localStorage.setItem('workspace-root-path', dirPath);
-            }
-            await idbSet('workspace-root-path', dirPath);
-
+            teardownActiveProjectState();
+            const rootFolder = await buildNativeTree(cleanDir);
             set({
-                rootPath: dirPath,
-                rootHandle: dirPath,
+                rootPath: cleanDir,
+                rootHandle: cleanDir,
                 rootFolder,
                 loading: false,
                 openTabs: [],
@@ -311,9 +479,151 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 pendingDraftRecovery: null,
                 pendingConflict: null,
             });
+            await activateProjectSession(rootFolder, cleanDir, undefined, null);
+            useUIStore.getState().setActiveDestination('workspace');
         } catch (err: any) {
             set({ error: err.message, loading: false });
         }
+    },
+
+    openWorkspaceHandle: async (dirHandle: any, preferredProjectId?: string | null) => {
+        set({ loading: true, error: null });
+        try {
+            teardownActiveProjectState();
+            const rootFolder = await buildTree(dirHandle);
+            set({
+                rootPath: null,
+                rootHandle: dirHandle,
+                rootFolder,
+                loading: false,
+                openTabs: [],
+                activeTabPath: null,
+                pendingDraftRecovery: null,
+                pendingConflict: null,
+            });
+            await activateProjectSession(rootFolder, null, dirHandle, preferredProjectId);
+            useUIStore.getState().setActiveDestination('workspace');
+        } catch (err: any) {
+            set({ error: err.message, loading: false });
+        }
+    },
+
+    openRecentProject: async (entry: RecentProjectEntry) => {
+        set({ loading: true, error: null });
+        try {
+            if (isDesktopRuntime() && entry.workspacePath) {
+                const exists = await nativeFileSystemAdapter.exists(entry.workspacePath);
+                if (!exists) {
+                    set({
+                        loading: false,
+                        error: `Project folder no longer exists on disk: ${entry.workspacePath}`,
+                    });
+                    return false;
+                }
+                await get().openWorkspaceByPath(entry.workspacePath);
+                return true;
+            }
+
+            if (!isDesktopRuntime()) {
+                const savedHandle = await idbGet(`workspace-handle:${entry.id}`);
+                if (savedHandle) {
+                    // @ts-ignore
+                    let perm = await savedHandle.queryPermission({ mode: 'readwrite' });
+                    if (perm !== 'granted') {
+                        // @ts-ignore
+                        perm = await savedHandle.requestPermission({ mode: 'readwrite' });
+                    }
+                    if (perm === 'granted') {
+                        await get().openWorkspaceHandle(savedHandle, entry.id);
+                        return true;
+                    }
+                    set({ loading: false, error: 'Permission required to open project folder.' });
+                    return false;
+                }
+            }
+
+            await get().openWorkspace();
+            return Boolean(get().rootFolder);
+        } catch (err: any) {
+            set({ loading: false, error: err?.message || 'Failed to open project.' });
+            return false;
+        }
+    },
+
+    createNewProject: async ({ name, parentPath, parentHandle, createStarterFile = true }) => {
+        const trimmedName = name.trim();
+        if (!trimmedName) {
+            throw new Error('Project name cannot be empty.');
+        }
+        if (INVALID_PROJECT_NAME_REGEX.test(trimmedName) || trimmedName === '.' || trimmedName === '..') {
+            throw new Error('Project name contains invalid folder characters.');
+        }
+
+        set({ loading: true, error: null });
+        try {
+            if (isDesktopRuntime()) {
+                if (!parentPath || !parentPath.trim()) {
+                    throw new Error('Please choose a destination folder.');
+                }
+                const newDirPath = await nativeFileSystemAdapter.createDirectory(parentPath, trimmedName);
+                if (createStarterFile) {
+                    await nativeFileSystemAdapter.createFile(
+                        newDirPath,
+                        'Chapter 1.md',
+                        `# ${trimmedName}\n\n`
+                    );
+                }
+                await get().openWorkspaceByPath(newDirPath);
+                return;
+            }
+
+            if (!parentHandle || typeof parentHandle.getDirectoryHandle !== 'function') {
+                throw new Error('Please choose a destination folder.');
+            }
+            const newHandle = await parentHandle.getDirectoryHandle(trimmedName, { create: true });
+            if (createStarterFile) {
+                const fileHandle = await newHandle.getFileHandle('Chapter 1.md', { create: true });
+                await browserFileSystemAdapter.writeFile(
+                    fileHandle,
+                    `# ${trimmedName}\n\n`,
+                    { force: true },
+                    'Chapter 1.md'
+                );
+            }
+            await get().openWorkspaceHandle(newHandle);
+        } catch (err: any) {
+            set({ loading: false, error: err?.message || 'Failed to create project.' });
+            throw err;
+        }
+    },
+
+    removeRecentProject: async (projectId: string, deleteBackendData = false) => {
+        set((state) => {
+            const next = state.recentProjects.filter((p) => p.id !== projectId);
+            saveStoredRecentProjects(next);
+            return { recentProjects: next };
+        });
+        await idbDel(`workspace-handle:${projectId}`).catch(() => {});
+        if (deleteBackendData && import.meta.env.MODE !== 'test') {
+            await workspaceIndexSync.deleteProject(projectId).catch(() => {});
+        }
+    },
+
+    closeWorkspace: () => {
+        teardownActiveProjectState();
+        set({
+            activeProjectId: null,
+            rootPath: null,
+            rootHandle: null,
+            rootFolder: null,
+            openTabs: [],
+            activeTabPath: null,
+            loading: false,
+            error: null,
+            pendingDraftRecovery: null,
+            pendingConflict: null,
+        });
+        useUIStore.getState().setActiveDestination('home');
     },
 
     openWorkspace: async () => {
@@ -332,7 +642,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     set({ loading: false });
                     return;
                 }
-                await get().openWorkspaceByPath?.(selectedDir);
+                await get().openWorkspaceByPath(selectedDir);
                 return;
             }
 
@@ -341,21 +651,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 // @ts-ignore
                 window.showDirectoryPicker()
             );
-            
-            await idbSet('workspace-root', dirHandle);
-            const rootFolder = await buildTree(dirHandle);
-            triggerBackgroundWorkspaceSync(rootFolder, null);
 
-            set({
-                rootPath: null,
-                rootHandle: dirHandle,
-                rootFolder,
-                loading: false,
-                openTabs: [],
-                activeTabPath: null,
-                pendingDraftRecovery: null,
-                pendingConflict: null,
-            });
+            await get().openWorkspaceHandle(dirHandle);
         } catch (err: any) {
             if (err.name === 'AbortError') {
                 set({ loading: false });
@@ -368,12 +665,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
 
     requestPermission: async () => {
-        const { rootHandle, rootPath } = get();
+        const { rootHandle, rootPath, activeProjectId } = get();
         if (rootPath || typeof rootHandle === 'string') {
             const targetPath = rootPath || rootHandle;
             try {
                 const rootFolder = await buildNativeTree(targetPath);
-                triggerBackgroundWorkspaceSync(rootFolder, targetPath);
+                syncExistingProjectTree(activeProjectId, rootFolder, targetPath);
                 set({ rootFolder, error: null });
             } catch (err: any) {
                 set({ error: err.message });
@@ -386,7 +683,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             const permission = await rootHandle.requestPermission({ mode: 'readwrite' });
             if (permission === 'granted') {
                 const rootFolder = await buildTree(rootHandle);
-                triggerBackgroundWorkspaceSync(rootFolder, null);
+                syncExistingProjectTree(activeProjectId, rootFolder, null);
                 set({ rootFolder, error: null });
             }
         } catch (err: any) {
@@ -395,12 +692,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     },
     
     refreshWorkspace: async () => {
-        const { rootHandle, rootPath } = get();
+        const { rootHandle, rootPath, activeProjectId } = get();
         if (rootPath || typeof rootHandle === 'string') {
             try {
                 const targetPath = rootPath || rootHandle;
                 const rootFolder = await buildNativeTree(targetPath);
-                triggerBackgroundWorkspaceSync(rootFolder, targetPath);
+                syncExistingProjectTree(activeProjectId, rootFolder, targetPath);
                 set({ rootFolder });
             } catch (err) {
                 console.error("Failed to refresh native workspace", err);
@@ -410,7 +707,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         if (!rootHandle) return;
         try {
             const rootFolder = await buildTree(rootHandle);
-            triggerBackgroundWorkspaceSync(rootFolder, null);
+            syncExistingProjectTree(activeProjectId, rootFolder, null);
             set({ rootFolder });
         } catch (err) {
             console.error("Failed to refresh workspace", err);
