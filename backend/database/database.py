@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional
-from sqlalchemy import String, Boolean, Integer, select, text, event
+from sqlalchemy import String, Boolean, Integer, Float, select, text, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from config.settings import settings
@@ -47,6 +47,11 @@ class AIProvider(Base):
     )
     utility_model: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     is_utility: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled_models: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    fallback_priority: Mapped[int] = mapped_column(Integer, default=100)
+    budget_type: Mapped[str] = mapped_column(String, default="none")
+    budget_limit: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    budget_period: Mapped[str] = mapped_column(String, default="monthly")
 
 
 FTS5_INITIALIZATION_STATEMENTS = [
@@ -136,6 +141,11 @@ _COLUMN_MIGRATIONS = {
         ("context_window", "INTEGER DEFAULT 12288"),
         ("utility_model", "TEXT"),
         ("is_utility", "BOOLEAN DEFAULT 0"),
+        ("enabled_models", "TEXT"),
+        ("fallback_priority", "INTEGER DEFAULT 100"),
+        ("budget_type", "TEXT DEFAULT 'none'"),
+        ("budget_limit", "REAL"),
+        ("budget_period", "TEXT DEFAULT 'monthly'"),
     ],
     "workspace_documents": [
         ("summary_text", "TEXT DEFAULT ''"),

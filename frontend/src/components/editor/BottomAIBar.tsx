@@ -43,6 +43,8 @@ import { useAIPermissionsStore } from '../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
 import { useInteractionBarStore } from '../../stores/useInteractionBarStore';
 import { useUIStore } from '../../stores/useUIStore';
+import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
+import { ModelPickerPopover } from '../ai/ModelPickerPopover';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
 import { ContextPreviewDialog } from '../context/ContextPreviewDialog';
@@ -84,6 +86,12 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
   const [canonSavedAck, setCanonSavedAck] = useState(false);
   const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
   const [liveStatusText, setLiveStatusText] = useState<string | null>(null);
+  const [switchedNotice, setSwitchedNotice] = useState<string | null>(null);
+
+  const providers = useProviderStore((s) => s.providers);
+  const hasAnyAvailableModel = useProviderStore((s) => s.hasAnyAvailableModel);
+  const earliestResetAt = useProviderStore((s) => s.earliestResetAt);
+  const earliestResetModel = useProviderStore((s) => s.earliestResetModel);
 
   const attachedFiles = useContextStore((state) => state.attachedFiles);
   const contextError = useContextStore((state) => state.error);
@@ -123,6 +131,11 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
 
   const isRunning =
     isStreaming || agentStatus === 'running' || agentStatus === 'awaiting_confirmation';
+  const isRememberCommand = /^(?:remember|save\s+(?:to\s+)?canon|canon|rule)\b/i.test(
+    prompt.trim(),
+  );
+  const allModelsExhausted = providers.length > 0 && !hasAnyAvailableModel;
+  const isAiLocked = allModelsExhausted && !isRememberCommand;
 
   // Focus input once restored from minimized state
   useEffect(() => {
@@ -205,6 +218,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
     setResponseText('');
     setErrorText(null);
     setLiveStatusText(null);
+    setSwitchedNotice(null);
     setIntentInfo(null);
     setManifest(null);
     setWebSources([]);
@@ -230,6 +244,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
     setResponseText('');
     setErrorText(null);
     setLiveStatusText(null);
+    setSwitchedNotice(null);
     setIntentInfo(null);
     setManifest(null);
     setWebSources([]);
@@ -244,6 +259,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
     setResponseText('');
     setErrorText(null);
     setLiveStatusText(null);
+    setSwitchedNotice(null);
     setIntentInfo(null);
     setManifest(null);
     setWebSources([]);
@@ -294,7 +310,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = prompt.trim();
-    if (!trimmed || isRunning) return;
+    if (!trimmed || isRunning || isAiLocked) return;
 
     const validLiveSelection =
       liveSelection &&
@@ -340,6 +356,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
     setResponseText('');
     setErrorText(null);
     setLiveStatusText(null);
+    setSwitchedNotice(null);
     setIntentInfo(null);
     setManifest(null);
     setWebSources([]);
@@ -362,6 +379,13 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
       onStatus: (statusEvt: { phase: string; message: string }) => {
         if (isStaleOrAborted()) return;
         setLiveStatusText(statusEvt.message || null);
+      },
+      onModelSwitched: (sw: { to_model: string; reason: string }) => {
+        if (isStaleOrAborted()) return;
+        setSwitchedNotice(`Switched to ${sw.to_model} (${sw.reason})`);
+      },
+      onQuotaUpdate: (q: any) => {
+        useProviderStore.getState().applyQuotaUpdate(q);
       },
       onIntent: (intent: IntentEventPayload) => {
         if (isStaleOrAborted()) return;
@@ -433,6 +457,8 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
       },
     });
 
+    const barModelOpt = useProviderStore.getState().resolveSurfaceModel('interaction_bar');
+
     await streamInteract(
       {
         prompt: trimmed,
@@ -441,6 +467,9 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
         persist_to_chat: false,
         include_recent_chat: wantsChatRef,
         allow_web_search: allowWebSearch,
+        ...(barModelOpt
+          ? { provider_id: barModelOpt.provider.id, model: barModelOpt.model }
+          : {}),
         explicit_context: wsCtx.combinedExplicitContext || undefined,
         temporary_context: barTempContext || undefined,
         messages: localBarHistory.length > 0 ? localBarHistory : undefined,
@@ -956,6 +985,49 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
 
             {/* Two-Row Gemini-Style Composer */}
             <form onSubmit={handleSubmit} className="flex flex-col gap-2 px-3.5 py-2.5">
+              {allModelsExhausted && (
+                <div
+                  role="status"
+                  data-testid="bottom-ai-exhausted-banner"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 text-[11px]"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertCircle size={12} className="shrink-0" />
+                    <span className="truncate">
+                      All AI models reached their limit
+                      {earliestResetAt
+                        ? ` · ${earliestResetModel || 'Next model'} resets in ${formatResetCountdown(earliestResetAt)}`
+                        : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => useUIStore.getState().setActiveDestination('settings')}
+                    className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-amber-500/40 text-[10px] font-medium hover:opacity-90 cursor-pointer shrink-0"
+                  >
+                    Open Settings
+                  </button>
+                </div>
+              )}
+
+              {switchedNotice && (
+                <div
+                  role="status"
+                  data-testid="bottom-ai-switched-notice"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-md bg-[var(--accent-subtle)] border border-[var(--accent-primary)]/30 text-[var(--accent-text)] text-[11px]"
+                >
+                  <span className="truncate">{switchedNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSwitchedNotice(null)}
+                    aria-label="Dismiss model switch notice"
+                    className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              )}
+
               {contextError && (
                 <div
                   role="alert"
@@ -1074,9 +1146,10 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
                 </div>
               )}
 
-              {/* Row 2: Scope, Web Toggle, Attach, +Chat, Context, Turbo, Clear, and Run */}
+              {/* Row 2: Model Picker, Scope, Web Toggle, Attach, +Chat, Context, Turbo, Clear, and Run */}
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
+                  <ModelPickerPopover surface="interaction_bar" compact dropUp />
                   <span
                     data-testid="bottom-ai-scope-pill"
                     title={
@@ -1217,7 +1290,7 @@ export const BottomAIBar: React.FC<BottomAIBarProps> = ({ docked = false }) => {
                   <button
                     type="submit"
                     data-testid="bottom-ai-submit-btn"
-                    disabled={!prompt.trim()}
+                    disabled={!prompt.trim() || isAiLocked}
                     className="cursor-pointer inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-medium bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40 transition-colors shrink-0"
                   >
                     <Send size={12} />

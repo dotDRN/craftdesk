@@ -85,7 +85,14 @@ class BackgroundAbstractWorker:
             provider = utility_provider
             if provider is None:
                 ai_svc = AIService(ProviderRepository(session))
-                provider = await ai_svc.get_utility_provider()
+                provider = await ai_svc.get_utility_provider_if_quota_allows(
+                    session=session, min_cloud_reserve_pct=15.0
+                )
+                if provider is None:
+                    logger.debug(
+                        "Background abstract skipped: cloud utility model below 15%% reserve or exhausted."
+                    )
+                    return doc.summary_text
 
             sample = "\n\n".join(excerpts)[:3200]
             messages = [

@@ -18,6 +18,7 @@ import {
 import { useProposalStore } from '../../stores/useProposalStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useChatStore } from '../../stores/useChatStore';
+import { useProviderStore } from '../../store/useProviderStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
 import { APPLY_PROPOSAL_COMMAND } from '../editor/plugins/proposalCommands';
@@ -146,6 +147,7 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
       const activeTabPath =
         activeSnapshot.documentPath || wsCtx.activeTabPath;
       const activeConvId = useChatStore.getState().activeConversationId;
+      const barSelection = useProviderStore.getState().resolveSurfaceModel('interaction_bar');
       const isStaleOrAborted = () =>
         controller.signal.aborted || abortControllerRef.current !== controller;
 
@@ -155,6 +157,9 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
           operation: opId,
           instruction: effectiveInstruction,
           context: fullContext || undefined,
+          ...(barSelection
+            ? { provider_id: barSelection.provider.id, model: barSelection.model }
+            : {}),
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
           ...(activeConvId ? { conversation_id: activeConvId } : {}),
           ...(activeProjectId && activeTabPath
@@ -174,6 +179,14 @@ export const ProposalPanel: React.FC<ProposalPanelProps> = ({
           onStart: () => {
             if (isStaleOrAborted()) return;
             setGenerating(true);
+          },
+          onModelSwitched: (sw) => {
+            if (isStaleOrAborted()) return;
+            setToastMessage(`Switched to ${sw.to_model} (${sw.reason})`);
+            setTimeout(() => setToastMessage(null), 4000);
+          },
+          onQuotaUpdate: (q) => {
+            useProviderStore.getState().applyQuotaUpdate(q);
           },
           onContextManifest: (manifest) => {
             if (isStaleOrAborted()) return;

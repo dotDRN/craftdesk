@@ -8,12 +8,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai.capabilities.registry import CapabilityPlan, capability_registry
 from ai.operations import get_operation
 from ai.options import AIRequestOptions
-from ai.providers.exceptions import ToolCallingUnsupportedError
+from ai.providers.exceptions import (
+    AIProviderCreditsExhaustedError,
+    AIProviderRateLimitError,
+    AllModelsExhaustedError,
+    ToolCallingUnsupportedError,
+)
 from ai.tools.content_sanitizer import sanitize_tool_arguments
 from ai.tools.registry import tool_registry
 from api.schemas.ai import InteractContinueRequest, InteractRequest
+from retrieval.chunker import estimate_token_count
 from services.agent_session_service import AgentRunSession, agent_session_service
-from services.ai_service import AIService
+from services.ai_routing import (
+    build_model_switched_event,
+    get_embedding_fn_compat,
+    handle_failover_exception,
+    record_usage_and_quota_event,
+    resolve_candidates_compat,
+    resolve_pinned_compat,
+)
+from services.ai_service import AIService, ResolvedCandidate
 from services.context_assembler import (
     AssembledContext,
     context_assembler,
@@ -211,25 +225,37 @@ class OrchestratorService:
                 yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
                 return
 
-        # 2. Resolve active AI provider & real context window
+        # 2. Resolve ordered AI candidate chain & real context window
         try:
-            provider = await ai_service.get_active_provider()
+            candidates = await resolve_candidates_compat(
+                ai_service,
+                session,
+                provider_id=getattr(req, "provider_id", None),
+                model=getattr(req, "model", None),
+                surface="interaction_bar",
+            )
+        except AllModelsExhaustedError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'code': 'all_models_exhausted', 'message': str(exc), 'next_reset_at': exc.next_reset_at, 'details': exc.details})}\n\n"
+            return
         except ValueError as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
             return
 
-        resolved_context_window = 12288
-        if hasattr(ai_service, "get_active_provider_config") and hasattr(
-            ai_service, "resolve_context_window"
-        ):
-            try:
-                p_cfg = await ai_service.get_active_provider_config()
-                resolved_context_window = ai_service.resolve_context_window(p_cfg, provider)
-            except Exception:
-                resolved_context_window = 12288
+        active_candidate = candidates[0]
+        provider = active_candidate.provider
+        resolved_context_window = active_candidate.context_window
 
         # Emit start & intent immediately so client stream opens before RAG / web search
-        yield f"data: {json.dumps({'type': 'start', 'task_type': plan.capability_id, 'tools_used': plan.tools_used})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'task_type': plan.capability_id, 'tools_used': plan.tools_used, 'provider_id': getattr(active_candidate.config, 'id', None), 'model': active_candidate.model})}\n\n"
+        if active_candidate.is_fallback:
+            switch_evt = build_model_switched_event(
+                from_provider_id=getattr(req, "provider_id", None),
+                from_model=getattr(req, "model", None),
+                to_candidate=active_candidate,
+                reason="Primary model is currently in cooldown or budget reached.",
+                reset_at=None,
+            )
+            yield f"data: {json.dumps(switch_evt)}\n\n"
         yield f"data: {json.dumps({'type': 'intent', 'capability': plan.capability_id, 'emits_proposal': plan.emits_proposal, 'proposal_operation': plan.proposal_operation, 'needs_web_search': plan.needs_web_search, 'tools_used': plan.tools_used})}\n\n"
 
         if is_disconnected is not None and await is_disconnected():
@@ -286,7 +312,7 @@ class OrchestratorService:
         )
 
         rag_query = f"{req.prompt} {selected_text[:300]}".strip()
-        embed_fn = getattr(provider, "embed", None)
+        embed_fn = await get_embedding_fn_compat(ai_service, provider)
 
         # Compute deterministic token budget from real provider context window
         if plan.is_agentic:
@@ -360,6 +386,8 @@ class OrchestratorService:
                 req=req,
                 plan=plan,
                 provider=provider,
+                candidates=candidates,
+                embed_fn=embed_fn,
                 assembled=assembled,
                 effective_context=effective_context,
                 active_doc_path=active_doc_path,
@@ -500,58 +528,82 @@ class OrchestratorService:
             yield f"data: {json.dumps({'type': 'web_sources', 'results': [w.to_dict() for w in web_results]})}\n\n"
 
         accumulated_tokens: List[str] = []
-        options = AIRequestOptions(
-            temperature=plan.temperature,
-            num_ctx=resolved_context_window,
-            think=False,
-        )
-
-        stream_iter = None
-        provider_key = token_calibrator.provider_key(provider)
-        est_prompt_tokens = (
-            estimate_messages_tokens(chat_messages, provider_key=provider_key)
-            if chat_messages is not None
-            else estimate_messages_tokens(
-                [{"role": "system", "content": system_prompt or ""}, {"role": "user", "content": prompt_str}],
-                provider_key=provider_key,
+        cand_idx = 0
+        while cand_idx < len(candidates):
+            active_candidate = candidates[cand_idx]
+            provider = active_candidate.provider
+            resolved_context_window = active_candidate.context_window
+            options = AIRequestOptions(
+                temperature=plan.temperature,
+                num_ctx=resolved_context_window,
+                think=False,
             )
-        )
-        try:
-            async with active_stream_tracker.track():
-                if (
-                    chat_messages is not None
-                    and plan.capability_id != "edit"
-                    and hasattr(provider, "chat_stream")
-                ):
-                    stream_iter = provider.chat_stream(chat_messages, options=options)
-                else:
-                    stream_iter = provider.generate_stream(
-                        prompt_str,
-                        system_prompt=system_prompt,
-                        options=options,
-                    )
 
-                async for token in stream_iter:
-                    if is_disconnected is not None and await is_disconnected():
-                        return
-                    accumulated_tokens.append(token)
-                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
-                usage_info = getattr(provider, "last_usage", None)
-                if isinstance(usage_info, dict) and usage_info.get("prompt_tokens"):
-                    token_calibrator.record_actual(
-                        provider_key, est_prompt_tokens, int(usage_info["prompt_tokens"])
+            stream_iter = None
+            provider_key = token_calibrator.provider_key(provider)
+            est_prompt_tokens = (
+                estimate_messages_tokens(chat_messages, provider_key=provider_key)
+                if chat_messages is not None
+                else estimate_messages_tokens(
+                    [{"role": "system", "content": system_prompt or ""}, {"role": "user", "content": prompt_str}],
+                    provider_key=provider_key,
+                )
+            )
+            try:
+                async with active_stream_tracker.track():
+                    if (
+                        chat_messages is not None
+                        and plan.capability_id != "edit"
+                        and hasattr(provider, "chat_stream")
+                    ):
+                        stream_iter = provider.chat_stream(chat_messages, options=options)
+                    else:
+                        stream_iter = provider.generate_stream(
+                            prompt_str,
+                            system_prompt=system_prompt,
+                            options=options,
+                        )
+
+                    async for token in stream_iter:
+                        if is_disconnected is not None and await is_disconnected():
+                            return
+                        accumulated_tokens.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                    usage_info = getattr(provider, "last_usage", None)
+                    if isinstance(usage_info, dict) and usage_info.get("prompt_tokens"):
+                        token_calibrator.record_actual(
+                            provider_key, est_prompt_tokens, int(usage_info["prompt_tokens"])
+                        )
+                break
+            except (asyncio.CancelledError, GeneratorExit):
+                return
+            except (AIProviderRateLimitError, AIProviderCreditsExhaustedError) as exc:
+                if not accumulated_tokens:
+                    next_cand = candidates[cand_idx + 1] if cand_idx + 1 < len(candidates) else None
+                    switch_evt, exhausted_err = await handle_failover_exception(
+                        session,
+                        exc=exc,
+                        failed_candidate=active_candidate,
+                        next_candidate=next_cand,
                     )
-        except (asyncio.CancelledError, GeneratorExit):
-            return
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
-            return
-        finally:
-            if stream_iter is not None and hasattr(stream_iter, "aclose"):
-                try:
-                    await stream_iter.aclose()
-                except Exception:
-                    pass
+                    if switch_evt is not None:
+                        yield f"data: {json.dumps(switch_evt)}\n\n"
+                        cand_idx += 1
+                        continue
+                    assert exhausted_err is not None
+                    yield f"data: {json.dumps({'type': 'error', 'code': 'all_models_exhausted', 'message': str(exhausted_err), 'next_reset_at': exhausted_err.next_reset_at, 'details': exhausted_err.details})}\n\n"
+                    return
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                return
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                return
+            finally:
+                if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                    try:
+                        await stream_iter.aclose()
+                    except Exception:
+                        pass
 
         if is_disconnected is not None and await is_disconnected():
             return
@@ -633,7 +685,22 @@ class OrchestratorService:
             except Exception:
                 pass
 
+        quota_evt = await record_usage_and_quota_event(
+            session,
+            provider=provider,
+            provider_config=active_candidate.config,
+            model=active_candidate.model,
+            surface="interaction_bar",
+            fallback_prompt_tokens=est_prompt_tokens,
+            fallback_completion_tokens=estimate_token_count(full_output),
+        )
+        if quota_evt is not None:
+            yield f"data: {json.dumps(quota_evt)}\n\n"
+
         done_event: Dict[str, Any] = {"type": "done"}
+        if active_candidate.config is not None:
+            done_event["provider_id"] = getattr(active_candidate.config, "id", None)
+            done_event["model"] = active_candidate.model
         if resolved_conv_id:
             done_event["conversation_id"] = resolved_conv_id
         if saved_msg_id:
@@ -1034,6 +1101,8 @@ class OrchestratorService:
         req: InteractRequest,
         plan: CapabilityPlan,
         provider: Any,
+        candidates: Optional[List[ResolvedCandidate]] = None,
+        embed_fn: Optional[Any] = None,
         assembled: Optional[AssembledContext],
         effective_context: str,
         active_doc_path: Optional[str],
@@ -1070,7 +1139,7 @@ class OrchestratorService:
             has_workspace_tree=bool(req.workspace_tree),
             workspace_tree=req.workspace_tree,
             provider=provider,
-            embed_fn=getattr(provider, "embed", None),
+            embed_fn=embed_fn if embed_fn is not None else getattr(provider, "embed", None),
         )
         yield f"data: {json.dumps({'type': 'intent', 'capability': plan.capability_id, 'emits_proposal': plan.emits_proposal, 'proposal_operation': plan.proposal_operation, 'needs_web_search': plan.needs_web_search, 'tools_used': plan.tools_used, 'action_kind': intent_packet.action_kind, 'target_scope': intent_packet.target_scope, 'confidence': intent_packet.confidence})}\n\n"
 
@@ -1190,36 +1259,78 @@ class OrchestratorService:
             usage_pct = round(min(100.0, (total_prompt_tokens / max(1, context_window)) * 100.0), 1)
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens, 'prompt_tokens': total_prompt_tokens, 'context_window': context_window, 'usage_percent': usage_pct, 'coverage_percent': assembled.coverage_percent, 'truncated': assembled.truncated, 'file_coverage': assembled.file_coverage})}\n\n"
 
+        candidate_list = candidates or [
+            ResolvedCandidate(
+                provider=provider,
+                config=None,
+                model=str(getattr(provider, "model", "") or "default"),
+                context_window=context_window,
+                quota_status={"status": "available"},
+                is_fallback=False,
+            )
+        ]
+        cand_idx = 0
+        active_candidate = candidate_list[0]
+
         turn_summary: Optional[Dict[str, Any]] = None
         for _srv_hop in range(4):
             turn_summary = None
-            try:
-                async for item in self._run_agent_llm_turn(
-                    provider=provider,
-                    messages=messages,
-                    tool_categories=effective_tool_categories,
-                    excluded_domains=excluded_domains,
-                    use_fallback_mode=False,
-                    turbo_mode=turbo_mode,
-                    perms=perms,
-                    temperature=plan.temperature,
-                    allow_tools=True,
-                    buffer_text=enforce_write_tool,
-                    tool_names=effective_tool_names,
-                    attached_filenames=attached_filenames,
-                    user_prompt=req.prompt,
-                    context_window=context_window,
-                    is_disconnected=is_disconnected,
-                ):
-                    if item["kind"] == "sse":
-                        yield f"data: {json.dumps(item['event'])}\n\n"
-                    elif item["kind"] == "turn_summary":
-                        turn_summary = item
-            except (asyncio.CancelledError, GeneratorExit):
-                return
-            except Exception as exc:
-                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
-                return
+            while True:
+                active_candidate = candidate_list[cand_idx]
+                provider = active_candidate.provider
+                context_window = active_candidate.context_window
+                emitted_any = False
+                try:
+                    async for item in self._run_agent_llm_turn(
+                        provider=provider,
+                        messages=messages,
+                        tool_categories=effective_tool_categories,
+                        excluded_domains=excluded_domains,
+                        use_fallback_mode=False,
+                        turbo_mode=turbo_mode,
+                        perms=perms,
+                        temperature=plan.temperature,
+                        allow_tools=True,
+                        buffer_text=enforce_write_tool,
+                        tool_names=effective_tool_names,
+                        attached_filenames=attached_filenames,
+                        user_prompt=req.prompt,
+                        context_window=context_window,
+                        is_disconnected=is_disconnected,
+                    ):
+                        if item["kind"] == "sse":
+                            emitted_any = True
+                            yield f"data: {json.dumps(item['event'])}\n\n"
+                        elif item["kind"] == "turn_summary":
+                            turn_summary = item
+                    break
+                except (asyncio.CancelledError, GeneratorExit):
+                    return
+                except (AIProviderRateLimitError, AIProviderCreditsExhaustedError) as exc:
+                    if _srv_hop == 0 and not emitted_any:
+                        next_cand = (
+                            candidate_list[cand_idx + 1]
+                            if cand_idx + 1 < len(candidate_list)
+                            else None
+                        )
+                        switch_evt, exhausted_err = await handle_failover_exception(
+                            session,
+                            exc=exc,
+                            failed_candidate=active_candidate,
+                            next_candidate=next_cand,
+                        )
+                        if switch_evt is not None:
+                            yield f"data: {json.dumps(switch_evt)}\n\n"
+                            cand_idx += 1
+                            continue
+                        assert exhausted_err is not None
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'all_models_exhausted', 'message': str(exhausted_err), 'next_reset_at': exhausted_err.next_reset_at, 'details': exhausted_err.details})}\n\n"
+                        return
+                    yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                    return
+                except Exception as exc:
+                    yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+                    return
 
             if is_disconnected is not None and await is_disconnected():
                 return
@@ -1377,9 +1488,22 @@ class OrchestratorService:
                 tool_names=effective_tool_names,
                 persist_to_chat=req.persist_to_chat,
                 context_window=context_window,
+                provider_id=getattr(active_candidate.config, "id", None) if active_candidate.config else None,
+                model=active_candidate.model,
             )
+            quota_evt = await record_usage_and_quota_event(
+                session,
+                provider=provider,
+                provider_config=active_candidate.config,
+                model=active_candidate.model,
+                surface="interaction_bar",
+                fallback_prompt_tokens=total_prompt_tokens,
+                fallback_completion_tokens=estimate_token_count(turn_summary.get("text") or ""),
+            )
+            if quota_evt is not None:
+                yield f"data: {json.dumps(quota_evt)}\n\n"
             yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id, 'provider_id': run_sess.provider_id, 'model': run_sess.model})}\n\n"
             return
 
         # Single-turn agent completion — persist to episodic memory only when persist_to_chat is True
@@ -1401,7 +1525,23 @@ class OrchestratorService:
                 active_doc_path=active_doc_path,
                 assembled=assembled,
             )
+
+        quota_evt = await record_usage_and_quota_event(
+            session,
+            provider=provider,
+            provider_config=active_candidate.config,
+            model=active_candidate.model,
+            surface="interaction_bar",
+            fallback_prompt_tokens=total_prompt_tokens,
+            fallback_completion_tokens=estimate_token_count(full_output),
+        )
+        if quota_evt is not None:
+            yield f"data: {json.dumps(quota_evt)}\n\n"
+
         done_event: Dict[str, Any] = {"type": "done"}
+        if active_candidate.config is not None:
+            done_event["provider_id"] = getattr(active_candidate.config, "id", None)
+            done_event["model"] = active_candidate.model
         if resolved_conv_id:
             done_event["conversation_id"] = resolved_conv_id
         if saved_msg_id:
@@ -1432,12 +1572,16 @@ class OrchestratorService:
             return
 
         try:
-            provider = await ai_service.get_active_provider()
+            provider, pinned_cfg, pinned_model, _ = await resolve_pinned_compat(
+                ai_service,
+                provider_id=run_sess.provider_id,
+                model=run_sess.model,
+            )
         except ValueError as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
             return
 
-        yield f"data: {json.dumps({'type': 'start', 'task_type': 'agent', 'run_id': run_sess.run_id})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'task_type': 'agent', 'run_id': run_sess.run_id, 'provider_id': getattr(pinned_cfg, 'id', None), 'model': pinned_model})}\n\n"
 
         # Append tool observations into conversation history
         if run_sess.use_fallback_mode:
@@ -1541,8 +1685,18 @@ class OrchestratorService:
             pending_ids = [c["id"] for c in validated_calls]
             run_sess.pending_call_ids = pending_ids
             agent_session_service.save_session(run_sess)
+            quota_evt = await record_usage_and_quota_event(
+                session,
+                provider=provider,
+                provider_config=pinned_cfg,
+                model=pinned_model,
+                surface="interaction_bar",
+                fallback_completion_tokens=estimate_token_count(turn_summary.get("text") or ""),
+            )
+            if quota_evt is not None:
+                yield f"data: {json.dumps(quota_evt)}\n\n"
             yield f"data: {json.dumps({'type': 'awaiting_tool_results', 'run_id': run_sess.run_id, 'step': run_sess.step_count, 'max_steps': run_sess.max_steps, 'pending_call_ids': pending_ids})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'awaiting_continuation': True, 'run_id': run_sess.run_id, 'provider_id': run_sess.provider_id, 'model': run_sess.model})}\n\n"
             return
 
         agent_session_service.delete_session(run_sess.run_id)
@@ -1563,7 +1717,23 @@ class OrchestratorService:
                 active_doc_path=run_sess.active_doc_path,
                 assembled=None,
             )
-        done_event: Dict[str, Any] = {"type": "done"}
+
+        quota_evt = await record_usage_and_quota_event(
+            session,
+            provider=provider,
+            provider_config=pinned_cfg,
+            model=pinned_model,
+            surface="interaction_bar",
+            fallback_completion_tokens=estimate_token_count(full_output),
+        )
+        if quota_evt is not None:
+            yield f"data: {json.dumps(quota_evt)}\n\n"
+
+        done_event: Dict[str, Any] = {
+            "type": "done",
+            "provider_id": getattr(pinned_cfg, "id", None) if pinned_cfg else run_sess.provider_id,
+            "model": pinned_model,
+        }
         if resolved_conv_id:
             done_event["conversation_id"] = resolved_conv_id
         if saved_msg_id:

@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { useProviderStore } from '../store/useProviderStore';
+import { formatResetCountdown, useProviderStore } from '../store/useProviderStore';
 import { useUIStore } from '../stores/useUIStore';
 import { extractNodeText, type CanonicalNode } from '../features/formats/CanonicalDocument';
 import { DocumentStatsModal } from './dialogs/DocumentStatsModal';
@@ -21,8 +21,15 @@ const ZOOM_OPTIONS = [90, 100, 110, 125];
 
 export const StatusBar: React.FC = () => {
   const { openTabs, activeTabPath } = useWorkspaceStore();
-  const { providers } = useProviderStore();
   const {
+    providers,
+    hasAnyAvailableModel,
+    earliestResetAt,
+    resolveSurfaceModel,
+  } = useProviderStore();
+  const {
+    activeDestination,
+    setActiveDestination,
     cursorPosition,
     liveStats,
     zoomLevel,
@@ -38,7 +45,11 @@ export const StatusBar: React.FC = () => {
   const zoomMenuRef = useRef<HTMLDivElement>(null);
 
   const activeFile = openTabs.find((tab) => tab.path === activeTabPath);
-  const activeProvider = providers.find((p) => p.is_active);
+  const surfaceOpt = resolveSurfaceModel(
+    activeDestination === 'chat' ? 'chat' : 'interaction_bar',
+  );
+  const activeProvider = providers.find((p) => p.is_active) || surfaceOpt?.provider;
+  const isAiLocked = providers.length > 0 && !hasAnyAvailableModel;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -195,13 +206,26 @@ export const StatusBar: React.FC = () => {
         )}
 
         {/* Active AI Model Pill */}
-        {activeProvider ? (
+        {isAiLocked ? (
+          <button
+            type="button"
+            data-testid="status-model-badge"
+            onClick={() => setActiveDestination('settings')}
+            className="hidden xl:inline-flex items-center gap-1 bg-amber-500/15 border border-amber-500/40 text-amber-500 px-2 py-0.2 rounded-xs text-[10px] font-medium cursor-pointer"
+            title="All AI models reached their limit. Click to open Settings."
+          >
+            <AlertCircle size={10} />
+            <span>
+              AI Paused{earliestResetAt ? ` · Resets ${formatResetCountdown(earliestResetAt)}` : ''}
+            </span>
+          </button>
+        ) : activeProvider ? (
           <span
             data-testid="status-model-badge"
-            className="hidden xl:inline-block bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] px-1.5 py-0.2 rounded-xs text-[10px] font-mono truncate max-w-[120px]"
-            title={`Active AI Provider: ${activeProvider.name} (${activeProvider.default_model})`}
+            className="hidden xl:inline-block bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] px-1.5 py-0.2 rounded-xs text-[10px] font-mono truncate max-w-[140px]"
+            title={`Active AI Provider: ${activeProvider.name} (${surfaceOpt?.model || activeProvider.default_model})`}
           >
-            {activeProvider.default_model || activeProvider.name}
+            {surfaceOpt?.model || activeProvider.default_model || activeProvider.name}
           </span>
         ) : (
           <span className="hidden xl:inline-flex items-center gap-1 text-[var(--status-error)] text-[10px]">

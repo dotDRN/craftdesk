@@ -34,7 +34,12 @@ const THEME_ICONS: Record<ThemeMode, React.ReactNode> = {
 export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => {
   const { activeDestination, setActiveDestination, setContextPopoverOpen } = useUIStore();
   const { rootFolder, openTabs, activeTabPath, closeWorkspace } = useWorkspaceStore();
-  const { providers } = useProviderStore();
+  const {
+    providers,
+    hasAnyAvailableModel,
+    earliestResetAt,
+    resolveSurfaceModel,
+  } = useProviderStore();
   const { theme, setTheme } = useThemeStore();
   const backendStatus = useAppBootStore((s) => s.backendStatus);
 
@@ -83,7 +88,11 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
   };
 
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
-  const activeProvider = providers.find((p) => p.is_active);
+  const surfaceOpt = resolveSurfaceModel(
+    resolvedDestination === 'chat' ? 'chat' : 'interaction_bar',
+  );
+  const activeProvider = providers.find((p) => p.is_active) || surfaceOpt?.provider;
+  const isAiLocked = providers.length > 0 && !hasAnyAvailableModel;
 
   return (
     <header
@@ -189,13 +198,27 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
           activeProvider && (
             <div
               data-testid="header-model-pill"
-              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-xs"
-              title={`Active AI Provider: ${activeProvider.name} (${activeProvider.default_model})`}
+              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs ${
+                isAiLocked
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-500'
+                  : 'bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+              }`}
+              title={
+                isAiLocked
+                  ? `All AI models paused${earliestResetAt ? ` (resets in ${Math.max(1, Math.ceil((earliestResetAt - Date.now() / 1000) / 60))}m)` : ''}`
+                  : `Active AI Provider: ${activeProvider.name} (${surfaceOpt?.model || activeProvider.default_model})`
+              }
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-success)] shrink-0" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  isAiLocked ? 'bg-amber-500' : 'bg-[var(--status-success)]'
+                }`}
+              />
               <Sparkles size={11} className="text-[var(--accent-primary)] shrink-0" />
               <span className="truncate max-w-[130px] font-medium">
-                {activeProvider.default_model || activeProvider.name}
+                {isAiLocked
+                  ? 'AI Paused'
+                  : surfaceOpt?.model || activeProvider.default_model || activeProvider.name}
               </span>
             </div>
           )

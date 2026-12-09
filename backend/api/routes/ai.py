@@ -36,11 +36,23 @@ from api.schemas.ai import (
     InteractRequest,
     InteractContinueRequest,
 )
-from ai.providers.exceptions import ToolCallingUnsupportedError
+from ai.providers.exceptions import (
+    AIProviderCreditsExhaustedError,
+    AIProviderRateLimitError,
+    AllModelsExhaustedError,
+    ToolCallingUnsupportedError,
+)
 from ai.tools.registry import tool_registry
 from ai.capabilities.registry import REMEMBER_PREFIX_REGEX, parse_memory_statement
 from ai.options import AIRequestOptions
 from ai.operations import get_operation
+from services.ai_routing import (
+    build_model_switched_event,
+    get_embedding_fn_compat,
+    handle_failover_exception,
+    record_usage_and_quota_event,
+    resolve_candidates_compat,
+)
 
 ai_router = APIRouter(prefix="/api/ai", tags=["ai"])
 router = ai_router
@@ -81,7 +93,23 @@ async def interact_endpoint(
     plan = orchestrator_service.classify(req)
     if plan.capability_id != "remember":
         try:
-            await ai_service.get_active_provider()
+            await resolve_candidates_compat(
+                ai_service,
+                db,
+                provider_id=getattr(req, "provider_id", None),
+                model=getattr(req, "model", None),
+                surface="interaction_bar",
+            )
+        except AllModelsExhaustedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "all_models_exhausted",
+                    "message": str(exc),
+                    "next_reset_at": exc.next_reset_at,
+                    "details": exc.details,
+                },
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -162,9 +190,28 @@ async def rewrite_endpoint(
         raise HTTPException(status_code=400, detail=f"Invalid operation: {op_id}")
 
     try:
-        provider = await ai_service.get_active_provider()
+        candidates = await resolve_candidates_compat(
+            ai_service,
+            db,
+            provider_id=getattr(req, "provider_id", None),
+            model=getattr(req, "model", None),
+            surface="rewrite",
+        )
+    except AllModelsExhaustedError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "all_models_exhausted",
+                "message": str(exc),
+                "next_reset_at": exc.next_reset_at,
+                "details": exc.details,
+            },
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+    active_candidate = candidates[0]
+    provider = active_candidate.provider
 
     temperature = (
         req.temperature
@@ -180,7 +227,7 @@ async def rewrite_endpoint(
         or (req.context and req.context.strip())
         or (req.conversation_id and req.conversation_id.strip())
     ):
-        embed_fn = getattr(provider, "embed", None)
+        embed_fn = await get_embedding_fn_compat(ai_service, provider)
         active_range = (
             (req.active_selection_start, req.active_selection_end)
             if req.active_selection_start is not None
@@ -229,26 +276,81 @@ async def rewrite_endpoint(
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
+        if active_candidate.is_fallback:
+            switch_evt = build_model_switched_event(
+                from_provider_id=getattr(req, "provider_id", None),
+                from_model=getattr(req, "model", None),
+                to_candidate=active_candidate,
+                reason="Primary model is currently in cooldown or budget reached.",
+                reset_at=None,
+            )
+            yield f"data: {json.dumps(switch_evt)}\n\n"
         if has_project and assembled is not None:
             yield f"data: {json.dumps({'type': 'context_manifest', 'sources': [s.to_dict() for s in assembled.sources], 'retrieval_mode': assembled.retrieval_mode, 'total_tokens': assembled.total_tokens})}\n\n"
         collected_tokens: list[str] = []
         stream_iter = None
+        cand_idx = 0
+        used_candidate = active_candidate
         try:
-            stream_iter = provider.generate_stream(
-                prompt,
-                system_prompt=EDIT_SYSTEM_PROMPT,
-                options=AIRequestOptions(
-                    temperature=temperature, num_ctx=12288, think=False
-                ),
-            )
-            async for token in stream_iter:
-                if await request.is_disconnected():
-                    return
-                collected_tokens.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            while cand_idx < len(candidates):
+                used_candidate = candidates[cand_idx]
+                cur_provider = used_candidate.provider
+                cur_ctx = used_candidate.context_window
+                stream_iter = None
+                try:
+                    stream_iter = cur_provider.generate_stream(
+                        prompt,
+                        system_prompt=EDIT_SYSTEM_PROMPT,
+                        options=AIRequestOptions(
+                            temperature=temperature, num_ctx=cur_ctx, think=False
+                        ),
+                    )
+                    async for token in stream_iter:
+                        if await request.is_disconnected():
+                            return
+                        collected_tokens.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                    break
+                except (AIProviderRateLimitError, AIProviderCreditsExhaustedError) as exc:
+                    if not collected_tokens:
+                        next_cand = candidates[cand_idx + 1] if cand_idx + 1 < len(candidates) else None
+                        switch_evt, exhausted_err = await handle_failover_exception(
+                            db,
+                            exc=exc,
+                            failed_candidate=used_candidate,
+                            next_candidate=next_cand,
+                        )
+                        if switch_evt is not None:
+                            yield f"data: {json.dumps(switch_evt)}\n\n"
+                            cand_idx += 1
+                            continue
+                        assert exhausted_err is not None
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'all_models_exhausted', 'message': str(exhausted_err), 'next_reset_at': exhausted_err.next_reset_at, 'details': exhausted_err.details})}\n\n"
+                        return
+                    raise
+                finally:
+                    if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                        try:
+                            await stream_iter.aclose()
+                        except Exception:
+                            pass
+                    stream_iter = None
 
             if await request.is_disconnected():
                 return
+
+            full_text = "".join(collected_tokens)
+            quota_evt = await record_usage_and_quota_event(
+                db,
+                provider=used_candidate.provider,
+                provider_config=used_candidate.config,
+                model=used_candidate.model,
+                surface="rewrite",
+                fallback_prompt_tokens=estimate_token_count(prompt),
+                fallback_completion_tokens=estimate_token_count(full_text),
+            )
+            if quota_evt is not None:
+                yield f"data: {json.dumps(quota_evt)}\n\n"
 
             resolved_conv_id = req.conversation_id
             saved_msg_id = None
@@ -283,7 +385,7 @@ async def rewrite_endpoint(
                     conversation_id=conv.id,
                     project_id=req.project_id,
                     role="assistant",
-                    content="".join(collected_tokens),
+                    content=full_text,
                     task_type="edit",
                     active_document_path=req.active_doc_path,
                     context_receipt=receipt_dict,
@@ -291,7 +393,10 @@ async def rewrite_endpoint(
                 saved_msg_id = asst_msg.id
                 await db.commit()
 
-            done_evt = {"type": "done"}
+            done_evt: dict[str, object] = {"type": "done"}
+            if used_candidate.config is not None:
+                done_evt["provider_id"] = getattr(used_candidate.config, "id", None)
+                done_evt["model"] = used_candidate.model
             if resolved_conv_id:
                 done_evt["conversation_id"] = resolved_conv_id
             if saved_msg_id:
@@ -435,9 +540,29 @@ async def chat_endpoint(
         )
 
     try:
-        provider = await ai_service.get_active_provider()
+        candidates = await resolve_candidates_compat(
+            ai_service,
+            db,
+            provider_id=getattr(req, "provider_id", None),
+            model=getattr(req, "model", None),
+            surface="chat",
+        )
+    except AllModelsExhaustedError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "all_models_exhausted",
+                "message": str(exc),
+                "next_reset_at": exc.next_reset_at,
+                "details": exc.details,
+            },
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+    active_candidate = candidates[0]
+    provider = active_candidate.provider
+    num_ctx = active_candidate.context_window
 
     assembled = None
     effective_context = req.context
@@ -456,16 +581,6 @@ async def chat_endpoint(
         distilled_q = web_search_service.distill_query(rag_query)
         web_results = await web_search_service.search(distilled_q, max_results=4)
 
-    provider_cfg = (
-        await ai_service.get_active_provider_config()
-        if hasattr(ai_service, "get_active_provider_config")
-        else None
-    )
-    num_ctx = (
-        ai_service.resolve_context_window(provider_cfg, provider)
-        if hasattr(ai_service, "resolve_context_window")
-        else DEFAULT_MODEL_CONTEXT_WINDOW
-    )
     provider_key = token_calibrator.provider_key(provider)
     openai_tools = (
         tool_registry.to_openai_tools(categories=["memory_read"])
@@ -533,7 +648,7 @@ async def chat_endpoint(
         or (req.active_document_excerpt and req.active_document_excerpt.strip())
         or web_results
     ):
-        embed_fn = getattr(provider, "embed", None)
+        embed_fn = await get_embedding_fn_compat(ai_service, provider)
         active_range = (
             (req.active_selection_start, req.active_selection_end)
             if req.active_selection_start is not None
@@ -580,6 +695,15 @@ async def chat_endpoint(
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'start'})}\n\n"
+        if active_candidate.is_fallback:
+            switch_evt = build_model_switched_event(
+                from_provider_id=getattr(req, "provider_id", None),
+                from_model=getattr(req, "model", None),
+                to_candidate=active_candidate,
+                reason="Primary model is currently in cooldown or budget reached.",
+                reset_at=None,
+            )
+            yield f"data: {json.dumps(switch_evt)}\n\n"
 
         working_history = list(unsummarized_raw)
         rolling_summary = (
@@ -738,6 +862,8 @@ async def chat_endpoint(
 
         collected_tokens: list[str] = []
         stream_iter = None
+        cand_idx = 0
+        used_candidate = active_candidate
         try:
             chat_messages: list[dict[str, object]] = []
             if system_prompt:
@@ -745,127 +871,166 @@ async def chat_endpoint(
             chat_messages.extend(non_system_messages)
 
             reported_prompt_tokens: int | None = None
-            used_tools_stream = False
-            fallback_to_plain = False
+            cur_provider_key = provider_key
+            while cand_idx < len(candidates):
+                used_candidate = candidates[cand_idx]
+                cur_provider = used_candidate.provider
+                cur_num_ctx = used_candidate.context_window
+                cur_provider_key = token_calibrator.provider_key(cur_provider)
+                used_tools_stream = False
+                fallback_to_plain = False
+                reported_prompt_tokens = None
 
-            if has_project and openai_tools and hasattr(provider, "chat_with_tools_stream"):
-                used_tools_stream = True
-                loop_messages = list(chat_messages)
-                for _step in range(3):
-                    step_text: list[str] = []
-                    step_tool_calls: list[dict[str, object]] = []
-                    tool_opts = AIRequestOptions(
-                        temperature=temperature,
-                        num_ctx=num_ctx,
-                        think=False,
-                        tools=openai_tools,
-                    )
-                    try:
-                        async with active_stream_tracker.track():
-                            stream_iter = provider.chat_with_tools_stream(
-                                loop_messages, openai_tools, options=tool_opts
+                try:
+                    if has_project and openai_tools and hasattr(cur_provider, "chat_with_tools_stream"):
+                        used_tools_stream = True
+                        loop_messages = list(chat_messages)
+                        for _step in range(3):
+                            step_text: list[str] = []
+                            step_tool_calls: list[dict[str, object]] = []
+                            tool_opts = AIRequestOptions(
+                                temperature=temperature,
+                                num_ctx=cur_num_ctx,
+                                think=False,
+                                tools=openai_tools,
                             )
-                            async for ev in stream_iter:
+                            try:
+                                async with active_stream_tracker.track():
+                                    stream_iter = cur_provider.chat_with_tools_stream(
+                                        loop_messages, openai_tools, options=tool_opts
+                                    )
+                                    async for ev in stream_iter:
+                                        if await request.is_disconnected():
+                                            return
+                                        ev_type = getattr(ev, "type", "")
+                                        if ev_type == "text" and getattr(ev, "text", ""):
+                                            step_text.append(ev.text)
+                                            collected_tokens.append(ev.text)
+                                            yield f"data: {json.dumps({'type': 'token', 'content': ev.text})}\n\n"
+                                        elif ev_type == "tool_call" and getattr(ev, "tool_name", ""):
+                                            step_tool_calls.append(
+                                                {
+                                                    "id": getattr(ev, "tool_call_id", "") or f"call_{len(step_tool_calls)+1}",
+                                                    "name": ev.tool_name,
+                                                    "arguments": getattr(ev, "arguments", None) or {},
+                                                }
+                                            )
+                                        elif ev_type == "usage" and getattr(ev, "prompt_tokens", None):
+                                            reported_prompt_tokens = int(ev.prompt_tokens)
+                            except ToolCallingUnsupportedError:
+                                fallback_to_plain = True
+                                break
+                            finally:
+                                if stream_iter is not None and hasattr(stream_iter, "aclose"):
+                                    try:
+                                        await stream_iter.aclose()
+                                    except Exception:
+                                        pass
+                                stream_iter = None
+
+                            if not step_tool_calls:
+                                break
+
+                            loop_messages.append(
+                                {
+                                    "role": "assistant",
+                                    "content": "".join(step_text),
+                                    "tool_calls": [
+                                        {
+                                            "id": tc["id"],
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc["name"],
+                                                "arguments": json.dumps(tc["arguments"]),
+                                            },
+                                        }
+                                        for tc in step_tool_calls
+                                    ],
+                                }
+                            )
+                            for tc in step_tool_calls:
+                                tc_name = str(tc["name"])
+                                status_msg = f"Checking {tc_name.replace('_', ' ')}..."
+                                yield f"data: {json.dumps({'type': 'status', 'phase': 'tool', 'message': status_msg})}\n\n"
+                                result_str = await server_tool_executor.execute(
+                                    session=db,
+                                    project_id=req.project_id or "",
+                                    tool_name=tc_name,
+                                    arguments=tc["arguments"],  # type: ignore[arg-type]
+                                    exclude_conversation_id=req.conversation_id,
+                                )
+                                loop_messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "name": tc_name,
+                                        "content": result_str,
+                                    }
+                                )
+
+                    if not used_tools_stream or (fallback_to_plain and not collected_tokens):
+                        chat_options = AIRequestOptions(
+                            temperature=temperature, num_ctx=cur_num_ctx, think=False
+                        )
+                        async with active_stream_tracker.track():
+                            if hasattr(cur_provider, "chat_stream"):
+                                stream_iter = cur_provider.chat_stream(
+                                    chat_messages,
+                                    options=chat_options,
+                                )
+                            else:
+                                stream_iter = cur_provider.generate_stream(
+                                    prompt,
+                                    system_prompt=system_prompt,
+                                    options=chat_options,
+                                )
+
+                            async for token in stream_iter:
                                 if await request.is_disconnected():
                                     return
-                                ev_type = getattr(ev, "type", "")
-                                if ev_type == "text" and getattr(ev, "text", ""):
-                                    step_text.append(ev.text)
-                                    collected_tokens.append(ev.text)
-                                    yield f"data: {json.dumps({'type': 'token', 'content': ev.text})}\n\n"
-                                elif ev_type == "tool_call" and getattr(ev, "tool_name", ""):
-                                    step_tool_calls.append(
-                                        {
-                                            "id": getattr(ev, "tool_call_id", "") or f"call_{len(step_tool_calls)+1}",
-                                            "name": ev.tool_name,
-                                            "arguments": getattr(ev, "arguments", None) or {},
-                                        }
-                                    )
-                                elif ev_type == "usage" and getattr(ev, "prompt_tokens", None):
-                                    reported_prompt_tokens = int(ev.prompt_tokens)
-                    except ToolCallingUnsupportedError:
-                        fallback_to_plain = True
-                        break
-                    finally:
-                        if stream_iter is not None and hasattr(stream_iter, "aclose"):
-                            try:
-                                await stream_iter.aclose()
-                            except Exception:
-                                pass
-                        stream_iter = None
-
-                    if not step_tool_calls:
-                        break
-
-                    loop_messages.append(
-                        {
-                            "role": "assistant",
-                            "content": "".join(step_text),
-                            "tool_calls": [
-                                {
-                                    "id": tc["id"],
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc["name"],
-                                        "arguments": json.dumps(tc["arguments"]),
-                                    },
-                                }
-                                for tc in step_tool_calls
-                            ],
-                        }
-                    )
-                    for tc in step_tool_calls:
-                        tc_name = str(tc["name"])
-                        status_msg = f"Checking {tc_name.replace('_', ' ')}..."
-                        yield f"data: {json.dumps({'type': 'status', 'phase': 'tool', 'message': status_msg})}\n\n"
-                        result_str = await server_tool_executor.execute(
-                            session=db,
-                            project_id=req.project_id or "",
-                            tool_name=tc_name,
-                            arguments=tc["arguments"],  # type: ignore[arg-type]
-                            exclude_conversation_id=req.conversation_id,
+                                collected_tokens.append(token)
+                                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                    break
+                except (AIProviderRateLimitError, AIProviderCreditsExhaustedError) as exc:
+                    if not collected_tokens:
+                        next_cand = candidates[cand_idx + 1] if cand_idx + 1 < len(candidates) else None
+                        switch_evt, exhausted_err = await handle_failover_exception(
+                            db,
+                            exc=exc,
+                            failed_candidate=used_candidate,
+                            next_candidate=next_cand,
                         )
-                        loop_messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["id"],
-                                "name": tc_name,
-                                "content": result_str,
-                            }
-                        )
-
-            if not used_tools_stream or (fallback_to_plain and not collected_tokens):
-                chat_options = AIRequestOptions(
-                    temperature=temperature, num_ctx=num_ctx, think=False
-                )
-                async with active_stream_tracker.track():
-                    if hasattr(provider, "chat_stream"):
-                        stream_iter = provider.chat_stream(
-                            chat_messages,
-                            options=chat_options,
-                        )
-                    else:
-                        stream_iter = provider.generate_stream(
-                            prompt,
-                            system_prompt=system_prompt,
-                            options=chat_options,
-                        )
-
-                    async for token in stream_iter:
-                        if await request.is_disconnected():
-                            return
-                        collected_tokens.append(token)
-                        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+                        if switch_evt is not None:
+                            yield f"data: {json.dumps(switch_evt)}\n\n"
+                            cand_idx += 1
+                            continue
+                        assert exhausted_err is not None
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'all_models_exhausted', 'message': str(exhausted_err), 'next_reset_at': exhausted_err.next_reset_at, 'details': exhausted_err.details})}\n\n"
+                        return
+                    raise
 
             if reported_prompt_tokens is None:
-                u = getattr(provider, "last_usage", None)
+                u = getattr(used_candidate.provider, "last_usage", None)
                 if isinstance(u, dict) and u.get("prompt_tokens"):
                     reported_prompt_tokens = int(u["prompt_tokens"])
             if reported_prompt_tokens:
-                token_calibrator.record_actual(provider_key, prompt_tokens, reported_prompt_tokens)
+                token_calibrator.record_actual(cur_provider_key, prompt_tokens, reported_prompt_tokens)
 
             if await request.is_disconnected():
                 return
+
+            full_reply = "".join(collected_tokens)
+            quota_evt = await record_usage_and_quota_event(
+                db,
+                provider=used_candidate.provider,
+                provider_config=used_candidate.config,
+                model=used_candidate.model,
+                surface="chat",
+                fallback_prompt_tokens=prompt_tokens,
+                fallback_completion_tokens=estimate_token_count(full_reply),
+            )
+            if quota_evt is not None:
+                yield f"data: {json.dumps(quota_evt)}\n\n"
 
             resolved_conv_id = None if req.is_temporary else req.conversation_id
             saved_msg_id = None
@@ -900,7 +1065,7 @@ async def chat_endpoint(
                     conversation_id=conv.id,
                     project_id=req.project_id,
                     role="assistant",
-                    content="".join(collected_tokens),
+                    content=full_reply,
                     task_type=mode_spec.name,
                     active_document_path=req.active_doc_path,
                     context_receipt=receipt_dict,
@@ -909,6 +1074,9 @@ async def chat_endpoint(
                 await db.commit()
 
             done_evt: dict[str, object] = {"type": "done"}
+            if used_candidate.config is not None:
+                done_evt["provider_id"] = getattr(used_candidate.config, "id", None)
+                done_evt["model"] = used_candidate.model
             if resolved_conv_id and not req.is_temporary:
                 done_evt["conversation_id"] = resolved_conv_id
             if saved_msg_id and not req.is_temporary:

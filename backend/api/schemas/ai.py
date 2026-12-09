@@ -29,6 +29,8 @@ class RewriteRequest(BaseModel):
     allow_web_search: bool = Field(
         False, description="Whether to allow online web search during rewrite"
     )
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
 
 
 class ChatMessage(BaseModel):
@@ -63,6 +65,8 @@ class ChatRequest(BaseModel):
     chat_mode: Literal["auto", "brainstorm", "research", "plan", "ask"] = "auto"
     is_temporary: bool = False
     temporary_context: Optional[str] = None
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
 
 
 class EditorScopePayload(BaseModel):
@@ -116,6 +120,8 @@ class InteractRequest(BaseModel):
     persist_to_chat: bool = True
     include_recent_chat: bool = False
     chat_reference_messages: Optional[List[ChatMessage]] = None
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
 
 
 class ToolResultPayload(BaseModel):

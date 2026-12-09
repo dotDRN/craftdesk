@@ -11,7 +11,6 @@ import {
   Plus,
   X,
   FileText,
-  ChevronDown,
   RotateCcw,
   Globe,
   ExternalLink,
@@ -21,7 +20,8 @@ import {
 import { marked } from 'marked';
 import { useChatStore, type ChatMode } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
-import { useProviderStore } from '../../store/useProviderStore';
+import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
+import { ModelPickerPopover } from '../ai/ModelPickerPopover';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
@@ -70,25 +70,38 @@ export const ChatContainer: React.FC = () => {
   const openTabs = useWorkspaceStore((s) => s.openTabs);
   const activeTabPath = useWorkspaceStore((s) => s.activeTabPath);
   const setContextPopoverOpen = useUIStore((s) => s.setContextPopoverOpen);
+  const setActiveDestination = useUIStore((s) => s.setActiveDestination);
 
   const providers = useProviderStore((s) => s.providers);
-  const setActiveProvider = useProviderStore((s) => s.setActiveProvider);
+  const hasAnyAvailableModel = useProviderStore((s) => s.hasAnyAvailableModel);
+  const earliestResetAt = useProviderStore((s) => s.earliestResetAt);
+  const earliestResetModel = useProviderStore((s) => s.earliestResetModel);
+  const resolveSurfaceModel = useProviderStore((s) => s.resolveSurfaceModel);
+  const chatSelection = useProviderStore((s) => s.chatSelection);
+  const routingPrefs = useProviderStore((s) => s.routingPrefs);
+  const quotaStatuses = useProviderStore((s) => s.quotaStatuses);
 
   const [input, setInput] = useState('');
   const [allowWebSearch, setAllowWebSearch] = useState(false);
-  const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [isContextPreviewOpen, setIsContextPreviewOpen] = useState(false);
   const [webSources, setWebSources] = useState<WebSourceItem[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [switchedNotice, setSwitchedNotice] = useState<string | null>(null);
   const [serverContextUsage, setServerContextUsage] = useState<ContextUsagePayload | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
 
-  const activeProvider = providers.find((p) => p.is_active);
-  const modelName = activeProvider?.default_model || activeProvider?.name || 'Local AI';
+  const chatModelOpt = useMemo(
+    () => resolveSurfaceModel('chat'),
+    [providers, quotaStatuses, chatSelection, routingPrefs, resolveSurfaceModel],
+  );
   const activeConversation = conversations.find((c) => c.id === activeConversationId);
+  const isRememberCommand = /^(?:remember|save\s+(?:to\s+)?canon|canon|rule)\b/i.test(
+    input.trim(),
+  );
+  const allModelsExhausted = providers.length > 0 && !hasAnyAvailableModel;
+  const isAiLocked = allModelsExhausted && !isRememberCommand;
 
   const prevAttachedSignatureRef = useRef<string>(
     attachedFiles.map((f) => `${f.path}:${f.charCount}`).join('|'),
@@ -127,7 +140,7 @@ export const ChatContainer: React.FC = () => {
         messages,
         draftInput: input,
         serverUsage: serverContextUsage,
-        providerContextWindow: activeProvider?.context_window,
+        providerContextWindow: chatModelOpt?.contextWindow,
       }),
     [
       combinedMeterAttachments,
@@ -136,7 +149,7 @@ export const ChatContainer: React.FC = () => {
       messages,
       input,
       serverContextUsage,
-      activeProvider?.context_window,
+      chatModelOpt?.contextWindow,
     ],
   );
 
@@ -144,17 +157,6 @@ export const ChatContainer: React.FC = () => {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, activeResponse]);
-
-  // Close model menu on outside click
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
-        setIsModelMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
 
   // Cleanup abort controller on unmount
   useEffect(() => {
@@ -178,6 +180,7 @@ export const ChatContainer: React.FC = () => {
     setError(null);
     setWebSources([]);
     setStatusMessage(null);
+    setSwitchedNotice(null);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -200,11 +203,16 @@ export const ChatContainer: React.FC = () => {
     const isStaleOrAborted = () =>
       controller.signal.aborted || abortControllerRef.current !== controller;
 
+    const resolvedChatModel = useProviderStore.getState().resolveSurfaceModel('chat');
+
     try {
       await aiClient.streamChat(
         {
           messages: chatPayloadMessages,
           context: wsCtx.combinedExplicitContext || undefined,
+          ...(resolvedChatModel
+            ? { provider_id: resolvedChatModel.provider.id, model: resolvedChatModel.model }
+            : {}),
           ...(combinedTempCtx ? { temporary_context: combinedTempCtx } : {}),
           ...(activeProjectId ? { project_id: activeProjectId } : {}),
           ...(!currentChatState.isTemporaryChat && currentConvId
@@ -224,6 +232,13 @@ export const ChatContainer: React.FC = () => {
           onStatus: (statusPayload) => {
             if (isStaleOrAborted()) return;
             setStatusMessage(statusPayload.message || null);
+          },
+          onModelSwitched: (sw) => {
+            if (isStaleOrAborted()) return;
+            setSwitchedNotice(`Switched to ${sw.to_model} (${sw.reason})`);
+          },
+          onQuotaUpdate: (q) => {
+            useProviderStore.getState().applyQuotaUpdate(q);
           },
           onContextUsage: (usage) => {
             if (isStaleOrAborted()) return;
@@ -294,7 +309,7 @@ export const ChatContainer: React.FC = () => {
 
   const handleSend = async () => {
     const trimmed = input.trim();
-    if (!trimmed || isStreaming) return;
+    if (!trimmed || isStreaming || isAiLocked) return;
 
     setInput('');
     if (textareaRef.current) {
@@ -414,61 +429,8 @@ export const ChatContainer: React.FC = () => {
 
           <div className="h-3.5 w-px bg-[var(--border-subtle)] shrink-0" />
 
-          {/* Model Badge / Picker */}
-          <div ref={modelMenuRef} className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                if (providers.length > 1) {
-                  setIsModelMenuOpen((prev) => !prev);
-                }
-              }}
-              data-testid="chat-model-badge"
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] transition-colors cursor-pointer"
-              title={`Active Model: ${modelName}`}
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-              <span className="truncate max-w-[130px]">{modelName}</span>
-              {providers.length > 1 && (
-                <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
-              )}
-            </button>
-
-            {isModelMenuOpen && providers.length > 1 && (
-              <div
-                role="menu"
-                data-testid="chat-model-menu"
-                className="absolute left-0 top-full mt-1 w-52 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg shadow-xl py-1 z-50 text-xs"
-              >
-                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
-                  Select AI Provider
-                </div>
-                {providers.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActiveProvider(p.id);
-                      setIsModelMenuOpen(false);
-                    }}
-                    className={`w-full text-left px-3 py-2 flex items-center justify-between hover:bg-[var(--accent-subtle)] cursor-pointer ${
-                      p.is_active
-                        ? 'bg-[var(--accent-subtle)] text-[var(--accent-text)] font-semibold'
-                        : 'text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <div className="truncate">
-                      <div>{p.name}</div>
-                      <div className="text-[10px] text-[var(--text-secondary)]">
-                        {p.default_model}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          {/* Model Badge / Picker (Independent for AI Chat) */}
+          <ModelPickerPopover surface="chat" />
 
           <button
             type="button"
@@ -684,6 +646,49 @@ export const ChatContainer: React.FC = () => {
       {/* Streamlined Composer Footer */}
       <div className="px-3.5 py-2.5 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] shrink-0">
         <div className="max-w-3xl w-full mx-auto space-y-2">
+          {allModelsExhausted && (
+            <div
+              role="status"
+              data-testid="chat-exhausted-banner"
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  All AI models reached their limit
+                  {earliestResetAt
+                    ? ` · ${earliestResetModel || 'Next model'} resets in ${formatResetCountdown(earliestResetAt)}`
+                    : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveDestination('settings')}
+                className="px-2.5 py-0.5 rounded bg-[var(--bg-surface)] border border-amber-500/40 text-[11px] font-medium hover:opacity-90 cursor-pointer shrink-0"
+              >
+                Manage Providers
+              </button>
+            </div>
+          )}
+
+          {switchedNotice && (
+            <div
+              role="status"
+              data-testid="chat-switched-notice"
+              className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[var(--accent-subtle)] border border-[var(--accent-primary)]/30 text-[var(--accent-text)] text-xs"
+            >
+              <span className="truncate">{switchedNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSwitchedNotice(null)}
+                aria-label="Dismiss model switch notice"
+                className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
           {/* Context Ingestion Error Banner */}
           {contextError && (
             <div
@@ -906,9 +911,9 @@ export const ChatContainer: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleSend}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() || isAiLocked}
                     data-testid="send-message-btn"
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-xs font-medium transition cursor-pointer shrink-0"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium transition cursor-pointer shrink-0"
                     title="Send message"
                     aria-label="Send message"
                   >

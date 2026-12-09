@@ -1,13 +1,18 @@
 import json
+import re
+import time
 import uuid
 from typing import AsyncGenerator, Optional, Any, Dict, List
 import httpx
 
 from .base import BaseAIProvider, ProviderStreamEvent
+from .catalog import infer_model_metadata, parse_duration_seconds
 from .options import AIRequestOptions
 from .exceptions import (
     AIProviderError,
     AIProviderConnectionError,
+    AIProviderCreditsExhaustedError,
+    AIProviderRateLimitError,
     AIProviderTimeoutError,
     ToolCallingUnsupportedError,
 )
@@ -36,7 +41,120 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "Content-Type": "application/json",
         }
         self.last_usage: Optional[Dict[str, int]] = None
+        self.last_rate_limits: Optional[Dict[str, Any]] = None
         self._disable_stream_options: bool = False
+
+    def _is_reasoning_model(self) -> bool:
+        m = (self.model or "").lower().strip()
+        bare = m.split("/")[-1]
+        return bool(
+            re.match(r"^(?:o1|o3|o4)(?:[-]|$)", bare) or bare.startswith("gpt-5")
+        )
+
+    def _supports_custom_sampling(self) -> bool:
+        m = (self.model or "").lower().strip()
+        bare = m.split("/")[-1]
+        return not bool(re.match(r"^(?:o1|o3|o4)(?:[-]|$)", bare))
+
+    @staticmethod
+    def _parse_int_header(headers: Any, name: str) -> Optional[int]:
+        if not headers or not hasattr(headers, "get"):
+            return None
+        val = headers.get(name)
+        if not isinstance(val, (str, int, float)):
+            return None
+        try:
+            return int(float(str(val).strip()))
+        except (ValueError, TypeError):
+            return None
+
+    def _capture_rate_limits(self, headers: Any) -> Optional[Dict[str, Any]]:
+        if not headers or not hasattr(headers, "get"):
+            return None
+        rpm_limit = self._parse_int_header(headers, "x-ratelimit-limit-requests")
+        rpm_remaining = self._parse_int_header(headers, "x-ratelimit-remaining-requests")
+        tpm_limit = self._parse_int_header(headers, "x-ratelimit-limit-tokens")
+        tpm_remaining = self._parse_int_header(headers, "x-ratelimit-remaining-tokens")
+        raw_req_r = headers.get("x-ratelimit-reset-requests")
+        raw_tok_r = headers.get("x-ratelimit-reset-tokens")
+        raw_retry = headers.get("retry-after")
+        reset_req_s = parse_duration_seconds(raw_req_r) if isinstance(raw_req_r, (str, int, float)) else None
+        reset_tok_s = parse_duration_seconds(raw_tok_r) if isinstance(raw_tok_r, (str, int, float)) else None
+        retry_after_s = parse_duration_seconds(raw_retry) if isinstance(raw_retry, (str, int, float)) else None
+
+        delays = [d for d in (retry_after_s, reset_tok_s, reset_req_s) if d is not None]
+        reset_at = (time.time() + max(delays)) if delays else None
+
+        if (
+            rpm_limit is None
+            and rpm_remaining is None
+            and tpm_limit is None
+            and tpm_remaining is None
+            and reset_at is None
+        ):
+            return None
+
+        info: Dict[str, Any] = {
+            "rpm_limit": rpm_limit,
+            "rpm_remaining": rpm_remaining,
+            "tpm_limit": tpm_limit,
+            "tpm_remaining": tpm_remaining,
+            "reset_at": reset_at,
+            "retry_after_seconds": retry_after_s or reset_tok_s or reset_req_s,
+        }
+        self.last_rate_limits = info
+        return info
+
+    def _raise_for_http_error_payload(
+        self, status_code: int, body_text: str, headers: Any
+    ) -> None:
+        detail = ""
+        err_code = ""
+        try:
+            err_data = json.loads(body_text)
+            if isinstance(err_data, dict):
+                err_obj = err_data.get("error")
+                if isinstance(err_obj, dict):
+                    detail = str(err_obj.get("message", ""))
+                    err_code = str(err_obj.get("code", "") or err_obj.get("type", ""))
+                elif err_obj:
+                    detail = str(err_obj)
+        except Exception:
+            detail = body_text.strip()
+
+        lower_all = f"{err_code} {detail}".lower()
+        if status_code == 402 or (
+            status_code in (400, 403, 429)
+            and any(
+                marker in lower_all
+                for marker in (
+                    "insufficient_quota",
+                    "credit_balance_exhausted",
+                    "billing_hard_limit_reached",
+                    "exceeded your current quota",
+                    "insufficient credits",
+                )
+            )
+        ):
+            raise AIProviderCreditsExhaustedError(
+                detail or f"Provider credits or billing quota exhausted (HTTP {status_code})."
+            )
+
+        if status_code == 429:
+            rl = self._capture_rate_limits(headers) or {}
+            retry_s = rl.get("retry_after_seconds") or 60.0
+            reset_at = rl.get("reset_at") or (time.time() + float(retry_s))
+            scope = "tpm" if "token" in lower_all else "rpm"
+            raise AIProviderRateLimitError(
+                detail or "Rate limit exceeded (HTTP 429).",
+                retry_after_seconds=float(retry_s),
+                scope=scope,
+                reset_at=float(reset_at),
+                rate_limit_info=rl,
+            )
+
+        if detail:
+            raise AIProviderError(f"OpenAI error (HTTP {status_code}): {detail}")
 
     def _capture_usage(self, data: Dict[str, Any]) -> Optional[Dict[str, int]]:
         usage_obj = data.get("usage")
@@ -53,16 +171,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         return None
 
     def infer_context_window(self) -> int:
-        m = (self.model or "").lower().strip()
-        if any(m.startswith(p) for p in ("claude-", "anthropic/claude")):
-            return 200000
-        if any(p in m for p in ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "o1", "o3", "o4", "gemini-")):
-            return 128000
-        if "deepseek" in m:
-            return 65536
-        if "gpt-3.5" in m:
-            return 16384
-        return 16384
+        return int(infer_model_metadata("openai", self.model)["context_window"])
 
     def _build_payload(
         self,
@@ -85,12 +194,16 @@ class OpenAICompatibleProvider(BaseAIProvider):
             payload["stream_options"] = {"include_usage": True}
 
         if options:
-            if options.temperature is not None:
+            allow_sampling = self._supports_custom_sampling()
+            if allow_sampling and options.temperature is not None:
                 payload["temperature"] = options.temperature
-            if options.top_p is not None:
+            if allow_sampling and options.top_p is not None:
                 payload["top_p"] = options.top_p
             if options.max_tokens is not None:
-                payload["max_tokens"] = options.max_tokens
+                if self._is_reasoning_model():
+                    payload["max_completion_tokens"] = options.max_tokens
+                else:
+                    payload["max_tokens"] = options.max_tokens
             if options.stop_sequences:
                 payload["stop"] = options.stop_sequences
 
@@ -123,12 +236,16 @@ class OpenAICompatibleProvider(BaseAIProvider):
                         "schema": options.json_schema,
                     },
                 }
-            if options.temperature is not None:
+            allow_sampling = self._supports_custom_sampling()
+            if allow_sampling and options.temperature is not None:
                 payload["temperature"] = options.temperature
-            if options.top_p is not None:
+            if allow_sampling and options.top_p is not None:
                 payload["top_p"] = options.top_p
             if options.max_tokens is not None:
-                payload["max_tokens"] = options.max_tokens
+                if self._is_reasoning_model():
+                    payload["max_completion_tokens"] = options.max_tokens
+                else:
+                    payload["max_tokens"] = options.max_tokens
             if options.stop_sequences:
                 payload["stop"] = options.stop_sequences
         return payload
@@ -160,9 +277,20 @@ class OpenAICompatibleProvider(BaseAIProvider):
                         headers=self.headers,
                         json=fallback_payload,
                     )
+                if (
+                    isinstance(getattr(response, "status_code", None), int)
+                    and response.status_code >= 400
+                ):
+                    self._raise_for_http_error_payload(
+                        response.status_code,
+                        getattr(response, "text", "") or "",
+                        getattr(response, "headers", None),
+                    )
                 response.raise_for_status()
+                self._capture_rate_limits(getattr(response, "headers", None))
                 try:
                     data = response.json()
+                    self._capture_usage(data)
                     return str(data["choices"][0]["message"]["content"])
                 except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
                     raise AIProviderError(
@@ -226,11 +354,14 @@ class OpenAICompatibleProvider(BaseAIProvider):
                                     self._disable_stream_options = True
                                     payload.pop("stream_options", None)
                                     continue
-                                if detail:
-                                    raise AIProviderError(
-                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                if detail or response.status_code in (402, 429):
+                                    self._raise_for_http_error_payload(
+                                        response.status_code,
+                                        body_bytes.decode("utf-8", errors="replace"),
+                                        getattr(response, "headers", None),
                                     )
                             response.raise_for_status()
+                            self._capture_rate_limits(getattr(response, "headers", None))
                             try:
                                 async for line in response.aiter_lines():
                                     if not line:
@@ -265,7 +396,13 @@ class OpenAICompatibleProvider(BaseAIProvider):
                         raise AIProviderError(
                             f"OpenAI HTTP error during streaming: {exc}"
                         ) from exc
-        except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
+        except (
+            AIProviderConnectionError,
+            AIProviderTimeoutError,
+            AIProviderRateLimitError,
+            AIProviderCreditsExhaustedError,
+            AIProviderError,
+        ):
             raise
         except Exception as exc:
             raise AIProviderError(f"Unexpected error in OpenAI stream: {exc}") from exc
@@ -341,11 +478,14 @@ class OpenAICompatibleProvider(BaseAIProvider):
                                     raise ToolCallingUnsupportedError(
                                         f"Model '{self.model}' does not support tool calling: {detail}"
                                     )
-                                if detail:
-                                    raise AIProviderError(
-                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                if detail or response.status_code in (402, 429):
+                                    self._raise_for_http_error_payload(
+                                        response.status_code,
+                                        body_bytes.decode("utf-8", errors="replace"),
+                                        getattr(response, "headers", None),
                                     )
                             response.raise_for_status()
+                            self._capture_rate_limits(getattr(response, "headers", None))
                             try:
                                 async for line in response.aiter_lines():
                                     if not line:
@@ -413,6 +553,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
             ToolCallingUnsupportedError,
             AIProviderConnectionError,
             AIProviderTimeoutError,
+            AIProviderRateLimitError,
+            AIProviderCreditsExhaustedError,
             AIProviderError,
         ):
             raise
@@ -462,9 +604,20 @@ class OpenAICompatibleProvider(BaseAIProvider):
                     headers=self.headers,
                     json=payload,
                 )
+                if (
+                    isinstance(getattr(response, "status_code", None), int)
+                    and response.status_code >= 400
+                ):
+                    self._raise_for_http_error_payload(
+                        response.status_code,
+                        getattr(response, "text", "") or "",
+                        getattr(response, "headers", None),
+                    )
                 response.raise_for_status()
+                self._capture_rate_limits(getattr(response, "headers", None))
                 try:
                     data = response.json()
+                    self._capture_usage(data)
                     return str(data["choices"][0]["message"]["content"])
                 except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
                     raise AIProviderError(
@@ -531,11 +684,14 @@ class OpenAICompatibleProvider(BaseAIProvider):
                                     self._disable_stream_options = True
                                     payload.pop("stream_options", None)
                                     continue
-                                if detail:
-                                    raise AIProviderError(
-                                        f"OpenAI error (HTTP {response.status_code}): {detail}"
+                                if detail or response.status_code in (402, 429):
+                                    self._raise_for_http_error_payload(
+                                        response.status_code,
+                                        body_bytes.decode("utf-8", errors="replace"),
+                                        getattr(response, "headers", None),
                                     )
                             response.raise_for_status()
+                            self._capture_rate_limits(getattr(response, "headers", None))
                             try:
                                 async for line in response.aiter_lines():
                                     if not line:
@@ -570,7 +726,13 @@ class OpenAICompatibleProvider(BaseAIProvider):
                         raise AIProviderError(
                             f"OpenAI HTTP error during streaming: {exc}"
                         ) from exc
-        except (AIProviderConnectionError, AIProviderTimeoutError, AIProviderError):
+        except (
+            AIProviderConnectionError,
+            AIProviderTimeoutError,
+            AIProviderRateLimitError,
+            AIProviderCreditsExhaustedError,
+            AIProviderError,
+        ):
             raise
         except Exception as exc:
             raise AIProviderError(f"Unexpected error in OpenAI stream: {exc}") from exc
@@ -684,6 +846,96 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 "error_type": "network_failure",
                 "message": f"Connection check failed: {exc}",
             }
+
+    async def list_models(self) -> List[Dict[str, Any]]:
+        """Lists available models from an OpenAI-compatible /models endpoint."""
+        if not self.base_url.startswith(("http://", "https://")):
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                response = await client.get(
+                    f"{self.base_url}/models", headers=self.headers
+                )
+                if response.status_code >= 400:
+                    return []
+                data = response.json()
+                raw_list = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(raw_list, list):
+                    return []
+                models: List[Dict[str, Any]] = []
+                is_official_openai = "api.openai.com" in self.base_url
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id", "")).strip()
+                    if not mid:
+                        continue
+                    if is_official_openai:
+                        lower = mid.lower()
+                        if not any(
+                            lower.startswith(p)
+                            for p in ("gpt-", "o1", "o3", "o4", "chatgpt-")
+                        ):
+                            continue
+                        if any(
+                            skip in lower
+                            for skip in (
+                                "embedding",
+                                "whisper",
+                                "tts",
+                                "dall-e",
+                                "moderation",
+                                "realtime",
+                                "audio",
+                                "transcribe",
+                                "image",
+                            )
+                        ):
+                            continue
+                    meta = infer_model_metadata("openai", mid)
+                    ctx = item.get("context_length") or meta["context_window"]
+                    models.append(
+                        {
+                            "id": mid,
+                            "label": str(item.get("name") or mid),
+                            "context_window": int(ctx),
+                            "input_price_per_1m": meta["input_price_per_1m"],
+                            "output_price_per_1m": meta["output_price_per_1m"],
+                        }
+                    )
+                models.sort(key=lambda m: m["id"])
+                return models
+        except Exception:
+            return []
+
+    async def fetch_openrouter_key_info(self) -> Optional[Dict[str, Any]]:
+        """Fetches real-time key credit limits and usage from OpenRouter /api/v1/key."""
+        if "openrouter.ai" not in self.base_url or not self.api_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self.base_url}/key",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+                if response.status_code >= 400:
+                    return None
+                payload = response.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(data, dict):
+                    return None
+                return {
+                    "limit": data.get("limit"),
+                    "limit_remaining": data.get("limit_remaining"),
+                    "limit_reset": data.get("limit_reset"),
+                    "usage": data.get("usage"),
+                    "usage_daily": data.get("usage_daily"),
+                    "usage_weekly": data.get("usage_weekly"),
+                    "usage_monthly": data.get("usage_monthly"),
+                    "is_free_tier": data.get("is_free_tier"),
+                }
+        except Exception:
+            return None
 
     async def validate_connection(self) -> bool:
         try:

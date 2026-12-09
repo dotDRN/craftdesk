@@ -104,9 +104,36 @@ export interface StatusEventPayload {
   message: string;
 }
 
+export interface ModelSwitchedEventPayload {
+  from_provider_id?: string | null;
+  from_model?: string | null;
+  to_provider_id?: string | null;
+  to_provider_name?: string | null;
+  to_model: string;
+  reason: string;
+  reset_at?: number | null;
+}
+
+export interface QuotaUpdateEventPayload {
+  provider_id: string;
+  model: string;
+  status: string;
+  remaining_percent?: number | null;
+  reset_at?: number | null;
+  reason?: string | null;
+  usage_today?: {
+    requests: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cost_usd: number;
+  };
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
   onStatus?: (status: StatusEventPayload) => void;
+  onModelSwitched?: (switched: ModelSwitchedEventPayload) => void;
+  onQuotaUpdate?: (quota: QuotaUpdateEventPayload) => void;
   onIntent?: (intent: IntentEventPayload) => void;
   onContextManifest?: (manifest: ContextManifestPayload) => void;
   onContextUsage?: (usage: ContextUsagePayload) => void;
@@ -124,6 +151,8 @@ export interface StreamCallbacks {
       message_id?: string;
       awaiting_continuation?: boolean;
       run_id?: string;
+      provider_id?: string | null;
+      model?: string | null;
     },
   ) => void;
   onError?: (error: Error) => void;
@@ -146,6 +175,8 @@ export interface RewriteRequestPayload {
   chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
   is_temporary?: boolean;
   temporary_context?: string;
+  provider_id?: string | null;
+  model?: string | null;
 }
 
 export interface ChatMessage {
@@ -168,6 +199,8 @@ export interface ChatRequestPayload {
   chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
   is_temporary?: boolean;
   temporary_context?: string;
+  provider_id?: string | null;
+  model?: string | null;
 }
 
 export interface EditorScopePayload {
@@ -242,6 +275,8 @@ export interface InteractRequestPayload {
   persist_to_chat?: boolean;
   include_recent_chat?: boolean;
   chat_reference_messages?: ChatMessage[] | null;
+  provider_id?: string | null;
+  model?: string | null;
 }
 
 export interface InteractContinuePayload {
@@ -259,6 +294,8 @@ export interface InteractContinuePayload {
 export type SSEEvent =
   | { type: 'start'; task_type?: string; tools_used?: string[] }
   | ({ type: 'status' } & StatusEventPayload)
+  | ({ type: 'model_switched' } & ModelSwitchedEventPayload)
+  | ({ type: 'quota_update' } & QuotaUpdateEventPayload)
   | ({ type: 'intent' } & IntentEventPayload)
   | {
       type: 'context_manifest';
@@ -286,8 +323,10 @@ export type SSEEvent =
       message_id?: string;
       awaiting_continuation?: boolean;
       run_id?: string;
+      provider_id?: string | null;
+      model?: string | null;
     }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; code?: string; next_reset_at?: number | null };
 
 /**
  * Reads a Server-Sent Events (SSE) stream from a fetch Response, invoking lifecycle callbacks.
@@ -306,19 +345,33 @@ export async function readEventStream(
 
   if (!response.ok) {
     let errorMsg = `HTTP ${response.status}: ${response.statusText}`;
+    let errorCode: string | undefined;
+    let nextResetAt: number | null | undefined;
     try {
       const errorBody = await response.text();
       try {
         const errorJson = JSON.parse(errorBody);
-        errorMsg = errorJson.detail || errorJson.message || errorBody;
+        if (errorJson.detail && typeof errorJson.detail === 'object') {
+          errorMsg = errorJson.detail.message || errorMsg;
+          errorCode = errorJson.detail.code;
+          nextResetAt = errorJson.detail.next_reset_at;
+        } else {
+          errorMsg = errorJson.detail || errorJson.message || errorBody;
+        }
       } catch {
         if (errorBody) errorMsg = errorBody;
       }
     } catch {
       // Ignore text decoding failure on error response
     }
-    const err = new Error(errorMsg) as Error & { _emitted?: boolean };
+    const err = new Error(errorMsg) as Error & {
+      _emitted?: boolean;
+      code?: string;
+      next_reset_at?: number | null;
+    };
     err._emitted = true;
+    if (errorCode) err.code = errorCode;
+    if (nextResetAt !== undefined) err.next_reset_at = nextResetAt;
     callbacks.onError?.(err);
     throw err;
   }
@@ -364,6 +417,26 @@ export async function readEventStream(
           callbacks.onStatus?.({
             phase: data.phase || 'working',
             message: data.message || '',
+          });
+        } else if (data.type === 'model_switched') {
+          callbacks.onModelSwitched?.({
+            from_provider_id: data.from_provider_id,
+            from_model: data.from_model,
+            to_provider_id: data.to_provider_id,
+            to_provider_name: data.to_provider_name,
+            to_model: data.to_model,
+            reason: data.reason,
+            reset_at: data.reset_at,
+          });
+        } else if (data.type === 'quota_update') {
+          callbacks.onQuotaUpdate?.({
+            provider_id: data.provider_id,
+            model: data.model,
+            status: data.status,
+            remaining_percent: data.remaining_percent,
+            reset_at: data.reset_at,
+            reason: data.reason,
+            usage_today: data.usage_today,
           });
         } else if (data.type === 'intent') {
           callbacks.onIntent?.({
@@ -441,20 +514,29 @@ export async function readEventStream(
             data.conversation_id ||
             data.message_id ||
             data.awaiting_continuation ||
-            data.run_id
+            data.run_id ||
+            data.provider_id ||
+            data.model
           ) {
             callbacks.onDone?.(accumulatedText, {
               conversation_id: data.conversation_id,
               message_id: data.message_id,
               awaiting_continuation: data.awaiting_continuation,
               run_id: data.run_id,
+              provider_id: data.provider_id,
+              model: data.model,
             });
           } else {
             callbacks.onDone?.(accumulatedText);
           }
         } else if (data.type === 'error') {
           errorEmitted = true;
-          const err = new Error(data.message || 'AI streaming error');
+          const err = new Error(data.message || 'AI streaming error') as Error & {
+            code?: string;
+            next_reset_at?: number | null;
+          };
+          if (data.code) err.code = data.code;
+          if (data.next_reset_at !== undefined) err.next_reset_at = data.next_reset_at;
           callbacks.onError?.(err);
           return true; // Stop processing further events
         }

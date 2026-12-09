@@ -94,8 +94,10 @@ export const useAppBootStore = create<AppBootState>((set, get) => ({
       // Run deferred background setup tasks without blocking the UI
       Promise.allSettled([
         useProviderStore.getState().providers.length === 0
-          ? useProviderStore.getState().fetchProviders()
-          : Promise.resolve(),
+          ? useProviderStore.getState().fetchProviders().then(() =>
+              useProviderStore.getState().fetchQuotaStatus(),
+            )
+          : useProviderStore.getState().fetchQuotaStatus(),
         useWorkspaceStore.getState().refreshRecentProjects(),
       ]).catch(() => {});
     })().finally(() => {

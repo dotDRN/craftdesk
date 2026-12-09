@@ -8,6 +8,7 @@ import {
   Minimize2,
 } from 'lucide-react';
 import type { OperationId } from '../../core/operations/OperationRegistry';
+import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
 
 export interface FloatingActionMenuProps {
   position: { top: number; left: number } | null;
@@ -24,6 +25,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [isOverflowOpen, setIsOverflowOpen] = useState(false);
+  const providers = useProviderStore((s) => s.providers);
+  const hasAnyAvailableModel = useProviderStore((s) => s.hasAnyAvailableModel);
+  const earliestResetAt = useProviderStore((s) => s.earliestResetAt);
+  const isAiLocked = providers.length > 0 && !hasAnyAvailableModel;
+  const resetHint = earliestResetAt
+    ? `All AI models reached their limit — resets in ${formatResetCountdown(earliestResetAt)}`
+    : 'All AI models reached their limit — check Settings';
 
   useEffect(() => {
     if (!position) return;
@@ -79,12 +87,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
       {/* Primary: Rewrite */}
       <button
         type="button"
+        disabled={isAiLocked}
         onClick={(e) => {
           e.stopPropagation();
-          handleOperationClick('rewrite');
+          if (!isAiLocked) handleOperationClick('rewrite');
         }}
-        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-text)] bg-[var(--accent-subtle)] hover:opacity-90 rounded-md transition-opacity cursor-pointer"
-        title="Rewrite selection with AI"
+        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-text)] bg-[var(--accent-subtle)] hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-opacity cursor-pointer"
+        title={isAiLocked ? resetHint : 'Rewrite selection with AI'}
       >
         <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
         <span>Rewrite</span>
@@ -93,12 +102,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
       {/* Primary: Fix Grammar */}
       <button
         type="button"
+        disabled={isAiLocked}
         onClick={(e) => {
           e.stopPropagation();
-          handleOperationClick('grammar');
+          if (!isAiLocked) handleOperationClick('grammar');
         }}
-        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[var(--status-success)] bg-[var(--status-success-bg)] hover:opacity-90 rounded-md transition-opacity cursor-pointer"
-        title="Fix grammar & typos"
+        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[var(--status-success)] bg-[var(--status-success-bg)] hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-opacity cursor-pointer"
+        title={isAiLocked ? resetHint : 'Fix grammar & typos'}
       >
         <CheckCheck className="w-3.5 h-3.5 text-[var(--status-success)]" />
         <span>Fix Grammar</span>
@@ -135,11 +145,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
             <button
               type="button"
               role="menuitem"
+              disabled={isAiLocked}
+              title={isAiLocked ? resetHint : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                handleOperationClick('improve_description');
+                if (!isAiLocked) handleOperationClick('improve_description');
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] transition-colors cursor-pointer text-left"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer text-left"
             >
               <Eye className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
               <div className="flex flex-col">
@@ -151,11 +163,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
             <button
               type="button"
               role="menuitem"
+              disabled={isAiLocked}
+              title={isAiLocked ? resetHint : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                handleOperationClick('expand');
+                if (!isAiLocked) handleOperationClick('expand');
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] transition-colors cursor-pointer text-left"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer text-left"
             >
               <Maximize2 className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
               <div className="flex flex-col">
@@ -167,11 +181,13 @@ export const FloatingActionMenu: React.FC<FloatingActionMenuProps> = ({
             <button
               type="button"
               role="menuitem"
+              disabled={isAiLocked}
+              title={isAiLocked ? resetHint : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                handleOperationClick('condense');
+                if (!isAiLocked) handleOperationClick('condense');
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] transition-colors cursor-pointer text-left"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--accent-subtle)] hover:text-[var(--accent-text)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer text-left"
             >
               <Minimize2 className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
               <div className="flex flex-col">

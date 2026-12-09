@@ -12,7 +12,7 @@ from .exceptions import (
     ToolCallingUnsupportedError,
 )
 
-DEFAULT_OLLAMA_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+DEFAULT_OLLAMA_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=10.0, pool=10.0)
 
 
 class OllamaProvider(BaseAIProvider):
@@ -622,6 +622,68 @@ class OllamaProvider(BaseAIProvider):
         except Exception:
             return None
         return None
+
+    async def list_models(self) -> List[Dict[str, Any]]:
+        """Lists installed Ollama models from /api/tags."""
+        if not self.base_url.startswith(("http://", "https://")):
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"{self.base_url}/api/tags")
+                if response.status_code >= 400:
+                    return []
+                data = response.json()
+                raw = data.get("models") if isinstance(data, dict) else None
+                if not isinstance(raw, list):
+                    return []
+                out: List[Dict[str, Any]] = []
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name", "")).strip()
+                    if not name:
+                        continue
+                    out.append(
+                        {
+                            "id": name,
+                            "label": name,
+                            "context_window": 32768 if "qwen3" in name.lower() else 12288,
+                            "input_price_per_1m": 0.0,
+                            "output_price_per_1m": 0.0,
+                        }
+                    )
+                return out
+        except Exception:
+            return []
+
+    async def get_loaded_models(self) -> List[Dict[str, Any]]:
+        """Queries Ollama /api/ps to return models currently resident in GPU VRAM / RAM."""
+        if not self.base_url.startswith(("http://", "https://")):
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                response = await client.get(f"{self.base_url}/api/ps")
+                if response.status_code >= 400:
+                    return []
+                data = response.json()
+                raw = data.get("models") if isinstance(data, dict) else None
+                if not isinstance(raw, list):
+                    return []
+                out: List[Dict[str, Any]] = []
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    out.append(
+                        {
+                            "name": str(item.get("name") or item.get("model") or ""),
+                            "size": int(item.get("size") or 0),
+                            "size_vram": int(item.get("size_vram") or 0),
+                            "expires_at": item.get("expires_at"),
+                        }
+                    )
+                return out
+        except Exception:
+            return []
 
     async def validate_connection(self) -> bool:
         try:
