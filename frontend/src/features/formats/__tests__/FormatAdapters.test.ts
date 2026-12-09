@@ -1,4 +1,17 @@
 import { describe, it, expect } from 'vitest';
+import { createEditor } from 'lexical';
+import { HeadingNode, QuoteNode } from '@lexical/rich-text';
+import { ListNode, ListItemNode } from '@lexical/list';
+import { CodeNode, CodeHighlightNode } from '@lexical/code';
+import { AutoLinkNode, LinkNode } from '@lexical/link';
+import { TableNode, TableRowNode, TableCellNode } from '@lexical/table';
+import { HorizontalRuleNode } from '@lexical/react/LexicalHorizontalRuleNode';
+import { CalloutNode } from '../../../components/editor/nodes/CalloutNode';
+import { PageBreakNode } from '../../../components/editor/nodes/PageBreakNode';
+import { ImageNode } from '../../../components/editor/nodes/ImageNode';
+import { BookmarkNode } from '../../../components/editor/nodes/BookmarkNode';
+import { FootnoteRefNode } from '../../../components/editor/nodes/FootnoteRefNode';
+import { TableOfContentsNode } from '../../../components/editor/nodes/TableOfContentsNode';
 import { MarkdownFormatAdapter } from '../adapters/MarkdownFormatAdapter';
 import { TextFormatAdapter } from '../adapters/TextFormatAdapter';
 import { HtmlFormatAdapter } from '../adapters/HtmlFormatAdapter';
@@ -6,7 +19,8 @@ import { DocxFormatAdapter } from '../adapters/DocxFormatAdapter';
 import { RtfFormatAdapter } from '../adapters/RtfFormatAdapter';
 import { formatRegistry } from '../FormatRegistry';
 import { markdownFixtures, plainTextFixtures, edgeCases } from './fixtures';
-import type { CanonicalDocument, TextNode } from '../CanonicalDocument';
+import type { CanonicalDocument, LinkInlineNode, TextNode } from '../CanonicalDocument';
+import { canonicalToLexical, lexicalToCanonical } from '../../editor/CanonicalLexicalConverter';
 
 describe('MarkdownFormatAdapter Round-Trip Fidelity', () => {
     const adapter = new MarkdownFormatAdapter();
@@ -425,5 +439,484 @@ describe('FormatRegistry Extension Mapping', () => {
         expect(ids).toContain('html');
         expect(ids).toContain('docx');
         expect(ids).toContain('rtf');
+    });
+});
+
+describe('Phase 0 AST v2 Cross-Format Round-Trip & Data-Loss Fixes', () => {
+    const mdAdapter = new MarkdownFormatAdapter();
+    const htmlAdapter = new HtmlFormatAdapter();
+    const docxAdapter = new DocxFormatAdapter();
+    const rtfAdapter = new RtfFormatAdapter();
+    const txtAdapter = new TextFormatAdapter();
+
+    it('round-trips links, underline, subscript, superscript, highlight, color, and alignment in Markdown', async () => {
+        const mdInput = [
+            '---',
+            'page_size: Letter',
+            'line_height: 1.5',
+            '---',
+            '',
+            '# Centered Title',
+            '',
+            '<p align="center">Visit [Studio](https://example.com) with <u>underline</u>, H<sub>2</sub>O, x<sup>2</sup>, <mark>highlight</mark>, and <span style="color:#dc2626">red</span>.</p>',
+            '',
+            '- [ ] First task',
+            '- [x] Completed task',
+            '',
+            '```typescript',
+            'const x: number = 1;',
+            '```',
+        ].join('\n');
+
+        const doc = await mdAdapter.import(mdInput);
+        expect(doc.meta?.pageSize).toBe('Letter');
+        expect(doc.meta?.lineHeight).toBe(1.5);
+
+        const para = doc.children[1];
+        expect(para.type).toBe('paragraph');
+        expect(para.align).toBe('center');
+        const linkNode = para.children.find((c) => c.type === 'link') as LinkInlineNode;
+        expect(linkNode).toBeDefined();
+        expect(linkNode.url).toBe('https://example.com');
+
+        const list = doc.children[2];
+        expect(list.type).toBe('list');
+        expect(list.listType).toBe('check');
+        expect((list.children[0] as any).checked).toBe(false);
+        expect((list.children[1] as any).checked).toBe(true);
+
+        const code = doc.children[3];
+        expect(code.type).toBe('codeblock');
+        expect(code.language).toBe('typescript');
+
+        const exported = await mdAdapter.export(doc);
+        expect(exported).toContain('page_size: Letter');
+        expect(exported).toContain('[Studio](https://example.com)');
+        expect(exported).toContain('<u>underline</u>');
+        expect(exported).toContain('<sub>2</sub>');
+        expect(exported).toContain('<sup>2</sup>');
+        expect(exported).toContain('<mark>highlight</mark>');
+        expect(exported).toContain('<span style="color:#dc2626">red</span>');
+        expect(exported).toContain('- [ ] First task');
+        expect(exported).toContain('- [x] Completed task');
+        expect(exported).toContain('```typescript');
+    });
+
+    it('escapes HTML entities safely on HtmlFormatAdapter export and round-trips links & styles', async () => {
+        const doc: CanonicalDocument = {
+            type: 'document',
+            children: [
+                {
+                    type: 'paragraph',
+                    align: 'right',
+                    indent: 2,
+                    children: [
+                        { type: 'text', text: '<script>alert("xss")</script> & ' },
+                        {
+                            type: 'link',
+                            url: 'https://example.org/?a=1&b=2',
+                            title: 'Say "hi"',
+                            children: [{ type: 'text', text: 'Click' }],
+                        },
+                        { type: 'text', text: ' ' },
+                        { type: 'text', text: 'H2O', marks: ['subscript'] },
+                        { type: 'text', text: ' ' },
+                        { type: 'text', text: 'Note', marks: ['highlight'], style: { color: '#1d4ed8' } },
+                    ],
+                },
+            ],
+        };
+
+        const html = await htmlAdapter.export(doc);
+        expect(html).not.toContain('<script>alert');
+        expect(html).toContain('&lt;script&gt;alert("xss")&lt;/script&gt; &amp;');
+        expect(html).toContain('<a href="https://example.org/?a=1&amp;b=2" title="Say &quot;hi&quot;">Click</a>');
+        expect(html).toContain('<sub>H2O</sub>');
+        expect(html).toContain('<mark>Note</mark>');
+
+        const reimported = await htmlAdapter.import(html);
+        expect(reimported.children[0].align).toBe('right');
+        expect(reimported.children[0].indent).toBe(2);
+        const link = reimported.children[0].children.find((c) => c.type === 'link') as LinkInlineNode;
+        expect(link?.url).toBe('https://example.org/?a=1&b=2');
+    });
+
+    it('exports and imports links, sub/sup, hr, and alignment cleanly across DOCX, RTF, and TXT', async () => {
+        const doc: CanonicalDocument = {
+            type: 'document',
+            children: [
+                {
+                    type: 'heading',
+                    level: 4,
+                    align: 'center',
+                    children: [{ type: 'text', text: 'Subheading 4' }],
+                },
+                {
+                    type: 'paragraph',
+                    children: [
+                        { type: 'text', text: 'See ' },
+                        {
+                            type: 'link',
+                            url: 'https://example.com',
+                            children: [{ type: 'text', text: 'Docs' }],
+                        },
+                        { type: 'text', text: ' H' },
+                        { type: 'text', text: '2', marks: ['subscript'] },
+                        { type: 'text', text: 'O x' },
+                        { type: 'text', text: '2', marks: ['superscript'] },
+                    ],
+                },
+                { type: 'hr', children: [] },
+            ],
+        };
+
+        const docxBin = await docxAdapter.export(doc);
+        const docxImported = await docxAdapter.import(docxBin);
+        expect(docxImported.children[0].type).toBe('heading');
+        expect(docxImported.children[0].level).toBe(4);
+        const docxLink = docxImported.children[1].children.find((c) => c.type === 'link') as LinkInlineNode;
+        expect(docxLink?.url).toBe('https://example.com');
+
+        const rtfOut = await rtfAdapter.export(doc);
+        const rtfImported = await rtfAdapter.import(rtfOut);
+        expect(rtfImported.children[0].align).toBe('center');
+        expect(rtfImported.children[2].type).toBe('hr');
+        const rtfLink = rtfImported.children[1].children.find((c) => c.type === 'link') as LinkInlineNode;
+        expect(rtfLink?.url).toBe('https://example.com');
+
+        const txtOut = await txtAdapter.export(doc);
+        expect(txtOut).toContain('Docs (https://example.com)');
+        expect(txtOut).toContain('---');
+    });
+
+    it('round-trips links, inline styles, indent, code language, and meta via CanonicalLexicalConverter', () => {
+        const editor = createEditor({
+            namespace: 'TestConverter',
+            nodes: [HeadingNode, ListNode, ListItemNode, QuoteNode, CodeNode, CodeHighlightNode, AutoLinkNode, LinkNode],
+            onError: (e) => {
+                throw e;
+            },
+        });
+
+        const source: CanonicalDocument = {
+            type: 'document',
+            meta: { pageSize: 'Letter', frontmatterRaw: '---\npage_size: Letter\n---', frontmatter: { page_size: 'Letter' } },
+            children: [
+                {
+                    type: 'heading',
+                    level: 5,
+                    align: 'center',
+                    children: [{ type: 'text', text: 'Deep Heading' }],
+                },
+                {
+                    type: 'paragraph',
+                    indent: 2,
+                    children: [
+                        { type: 'text', text: 'Styled', marks: ['bold', 'subscript', 'highlight'], style: { color: '#dc2626', fontFamily: 'Georgia, serif' } },
+                        { type: 'text', text: ' ' },
+                        { type: 'link', url: 'https://writing.ai', children: [{ type: 'text', text: 'Home' }] },
+                    ],
+                },
+                {
+                    type: 'codeblock',
+                    language: 'python',
+                    children: [{ type: 'text', text: 'print(1)' }],
+                },
+            ],
+        };
+
+        canonicalToLexical(editor, source);
+        const roundTripped = lexicalToCanonical(editor);
+
+        expect(roundTripped.meta?.pageSize).toBe('Letter');
+        expect(roundTripped.children[0].level).toBe(5);
+        expect(roundTripped.children[0].align).toBe('center');
+        expect(roundTripped.children[1].indent).toBe(2);
+        const styledText = roundTripped.children[1].children[0] as TextNode;
+        expect(styledText.marks).toContain('subscript');
+        expect(styledText.marks).toContain('highlight');
+        expect(styledText.style?.color).toBe('#dc2626');
+        const linkNode = roundTripped.children[1].children[2] as LinkInlineNode;
+        expect(linkNode.type).toBe('link');
+        expect(linkNode.url).toBe('https://writing.ai');
+        expect(roundTripped.children[2].language).toBe('python');
+    });
+});
+
+describe('Phase 2 Rich Structural Blocks (Tables, Callouts, Page Breaks, Images)', () => {
+    const mdAdapter = new MarkdownFormatAdapter();
+    const htmlAdapter = new HtmlFormatAdapter();
+    const docxAdapter = new DocxFormatAdapter();
+    const rtfAdapter = new RtfFormatAdapter();
+    const txtAdapter = new TextFormatAdapter();
+
+    it('round-trips GFM tables with alignments, callouts, page breaks, and images across all 5 formats', async () => {
+        const mdInput = [
+            '| Name | Role | Score |',
+            '| :--- | :---: | ---: |',
+            '| Alice | Lead | 98 |',
+            '| Bob | Editor | 92 |',
+            '',
+            '> [!TIP]',
+            '> Keep chapters concise.',
+            '',
+            '<!-- pagebreak -->',
+            '',
+            '![Map](assets/map.png "World Map")',
+        ].join('\n');
+
+        const doc = await mdAdapter.import(mdInput);
+        expect(doc.children).toHaveLength(4);
+        expect(doc.children[0].type).toBe('table');
+        expect(doc.children[0].colAlignments).toEqual(['left', 'center', 'right']);
+        expect(doc.children[1].type).toBe('callout');
+        expect(doc.children[1].calloutType).toBe('tip');
+        expect(doc.children[2].type).toBe('pagebreak');
+        expect(doc.children[3].type).toBe('image');
+        expect(doc.children[3].src).toBe('assets/map.png');
+
+        // MD export
+        const mdOut = await mdAdapter.export(doc);
+        expect(mdOut).toContain('| Name | Role | Score |');
+        expect(mdOut).toContain('| :--- | :---: | ---: |');
+        expect(mdOut).toContain('> [!TIP]');
+        expect(mdOut).toContain('<!-- pagebreak -->');
+        expect(mdOut).toContain('![Map](assets/map.png "World Map")');
+
+        // HTML export + re-import
+        const htmlOut = await htmlAdapter.export(doc);
+        expect(htmlOut).toContain('<table>');
+        expect(htmlOut).toContain('data-callout="tip"');
+        expect(htmlOut).toContain('data-page-break="true"');
+        expect(htmlOut).toContain('<img src="assets/map.png" alt="Map"');
+        const htmlReimported = await htmlAdapter.import(htmlOut);
+        expect(htmlReimported.children[0].type).toBe('table');
+        expect(htmlReimported.children[1].type).toBe('callout');
+        expect(htmlReimported.children[2].type).toBe('pagebreak');
+        expect(htmlReimported.children[3].type).toBe('image');
+
+        // DOCX export + mammoth re-import (verifies table survived OOXML)
+        const docxBin = await docxAdapter.export(doc);
+        expect(docxBin.byteLength).toBeGreaterThan(200);
+        const docxReimported = await docxAdapter.import(docxBin);
+        expect(docxReimported.children.some((c) => c.type === 'table')).toBe(true);
+
+        // RTF export + re-import
+        const rtfOut = await rtfAdapter.export(doc);
+        expect(rtfOut).toContain('\\trowd');
+        expect(rtfOut).toContain('\\page');
+        const rtfReimported = await rtfAdapter.import(rtfOut);
+        expect(rtfReimported.children.some((c) => c.type === 'table')).toBe(true);
+        expect(rtfReimported.children.some((c) => c.type === 'pagebreak')).toBe(true);
+
+        // TXT export
+        const txtOut = await txtAdapter.export(doc);
+        expect(txtOut).toContain('Name | Role | Score');
+        expect(txtOut).toContain('[TIP] Keep chapters concise.');
+        expect(txtOut).toContain('[Image: Map]');
+    });
+
+    it('round-trips TableNode, CalloutNode, PageBreakNode, and ImageNode via CanonicalLexicalConverter', () => {
+        const editor = createEditor({
+            namespace: 'TestPhase2Converter',
+            nodes: [
+                HeadingNode,
+                ListNode,
+                ListItemNode,
+                QuoteNode,
+                CodeNode,
+                CodeHighlightNode,
+                AutoLinkNode,
+                LinkNode,
+                HorizontalRuleNode,
+                TableNode,
+                TableRowNode,
+                TableCellNode,
+                CalloutNode,
+                PageBreakNode,
+                ImageNode,
+            ],
+            onError: (e) => {
+                throw e;
+            },
+        });
+
+        const doc: CanonicalDocument = {
+            type: 'document',
+            children: [
+                {
+                    type: 'table',
+                    colAlignments: ['left', 'right'],
+                    children: [
+                        {
+                            type: 'tablerow',
+                            isHeader: true,
+                            children: [
+                                { type: 'tablecell', isHeader: true, align: 'left', children: [{ type: 'text', text: 'Item' }] },
+                                { type: 'tablecell', isHeader: true, align: 'right', children: [{ type: 'text', text: 'Qty' }] },
+                            ],
+                        },
+                        {
+                            type: 'tablerow',
+                            children: [
+                                { type: 'tablecell', align: 'left', children: [{ type: 'text', text: 'Quill' }] },
+                                { type: 'tablecell', align: 'right', children: [{ type: 'text', text: '3' }] },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    type: 'callout',
+                    calloutType: 'warning',
+                    children: [{ type: 'paragraph', children: [{ type: 'text', text: 'Fragile ink' }] }],
+                },
+                { type: 'pagebreak', children: [] },
+                { type: 'image', src: 'assets/cover.png', alt: 'Cover', width: 320, children: [] },
+            ],
+        };
+
+        canonicalToLexical(editor, doc);
+        const back = lexicalToCanonical(editor);
+
+        expect(back.children).toHaveLength(4);
+        expect(back.children[0].type).toBe('table');
+        expect(back.children[0].children).toHaveLength(2);
+        expect(back.children[1].type).toBe('callout');
+        expect(back.children[1].calloutType).toBe('warning');
+        expect(back.children[2].type).toBe('pagebreak');
+        expect(back.children[3].type).toBe('image');
+        expect(back.children[3].width).toBe(320);
+    });
+});
+
+describe('Phase 3 Bookmarks, Footnotes & Dynamic Table of Contents', () => {
+    const mdAdapter = new MarkdownFormatAdapter();
+    const htmlAdapter = new HtmlFormatAdapter();
+    const docxAdapter = new DocxFormatAdapter();
+    const rtfAdapter = new RtfFormatAdapter();
+    const txtAdapter = new TextFormatAdapter();
+
+    it('round-trips Bookmarks, Footnotes, and TOC across MD, HTML, DOCX, RTF, and TXT', async () => {
+        const mdInput = [
+            '<!-- toc -->',
+            '- [Introduction](#introduction)',
+            '<!-- /toc -->',
+            '',
+            '# Introduction',
+            '',
+            'Here is <a id="key-clue" data-bookmark="Key Clue"></a>an important clue[^1] with [jump link](#key-clue).',
+            '',
+            '[^1]: Found inside the vault ledger.',
+        ].join('\n');
+
+        const doc = await mdAdapter.import(mdInput);
+        expect(doc.children[0].type).toBe('toc');
+        expect(doc.children[1].type).toBe('heading');
+        const para = doc.children[2];
+        expect(para.children.some((c) => c.type === 'bookmark' && c.id === 'key-clue')).toBe(true);
+        expect(para.children.some((c) => c.type === 'footnote_ref' && c.id === '1')).toBe(true);
+        expect(doc.meta?.footnotes?.['1']).toBeDefined();
+
+        // MD export
+        const mdOut = await mdAdapter.export(doc);
+        expect(mdOut).toContain('<!-- toc -->');
+        expect(mdOut).toContain('- [Introduction](#introduction)');
+        expect(mdOut).toContain('<a id="key-clue" data-bookmark="Key Clue"></a>');
+        expect(mdOut).toContain('[^1]');
+        expect(mdOut).toContain('[^1]: Found inside the vault ledger.');
+
+        // HTML export & re-import
+        const htmlOut = await htmlAdapter.export(doc);
+        expect(htmlOut).toContain('data-toc="true"');
+        expect(htmlOut).toContain('id="key-clue"');
+        expect(htmlOut).toContain('<section class="footnotes">');
+        const htmlDoc = await htmlAdapter.import(htmlOut);
+        expect(htmlDoc.children.some((c) => c.type === 'toc')).toBe(true);
+        expect(htmlDoc.meta?.footnotes?.['1']).toBeDefined();
+
+        // DOCX export
+        const docxBin = await docxAdapter.export(doc);
+        expect(docxBin.byteLength).toBeGreaterThan(200);
+
+        // RTF export & re-import
+        const rtfOut = await rtfAdapter.export(doc);
+        expect(rtfOut).toContain('{\\*\\bkmkstart key-clue}');
+        expect(rtfOut).toContain('{\\footnote');
+        const rtfDoc = await rtfAdapter.import(rtfOut);
+        const hasBm = rtfDoc.children.some((b) =>
+            b.children.some((c) => c.type === 'bookmark' && c.id === 'key-clue'),
+        );
+        expect(hasBm).toBe(true);
+
+        // TXT export
+        const txtOut = await txtAdapter.export(doc);
+        expect(txtOut).toContain('[1]: Found inside the vault ledger.');
+    });
+
+    it('round-trips BookmarkNode, FootnoteRefNode, and TableOfContentsNode via CanonicalLexicalConverter', () => {
+        const editor = createEditor({
+            namespace: 'TestPhase3Converter',
+            nodes: [
+                HeadingNode,
+                ListNode,
+                ListItemNode,
+                QuoteNode,
+                CodeNode,
+                CodeHighlightNode,
+                AutoLinkNode,
+                LinkNode,
+                HorizontalRuleNode,
+                TableNode,
+                TableRowNode,
+                TableCellNode,
+                CalloutNode,
+                PageBreakNode,
+                ImageNode,
+                BookmarkNode,
+                FootnoteRefNode,
+                TableOfContentsNode,
+            ],
+            onError: (e) => {
+                throw e;
+            },
+        });
+
+        const source: CanonicalDocument = {
+            type: 'document',
+            meta: {
+                footnotes: {
+                    '1': [{ type: 'text', text: 'Citation note' }],
+                },
+            },
+            children: [
+                { type: 'toc', maxDepth: 4, children: [] },
+                { type: 'heading', level: 1, children: [{ type: 'text', text: 'Prologue' }] },
+                {
+                    type: 'paragraph',
+                    children: [
+                        { type: 'bookmark', id: 'start-anchor', label: 'Start Anchor' },
+                        { type: 'text', text: 'Opening sentence' },
+                        { type: 'footnote_ref', id: '1' },
+                    ],
+                },
+            ],
+        };
+
+        canonicalToLexical(editor, source);
+        const back = lexicalToCanonical(editor);
+
+        expect(back.children[0].type).toBe('toc');
+        expect(back.children[0].maxDepth).toBe(4);
+        expect(back.children[2].children[0]).toEqual({
+            type: 'bookmark',
+            id: 'start-anchor',
+            label: 'Start Anchor',
+        });
+        expect(back.children[2].children[2]).toEqual({
+            type: 'footnote_ref',
+            id: '1',
+            content: 'Citation note',
+        });
+        expect(back.meta?.footnotes?.['1']).toEqual([{ type: 'text', text: 'Citation note' }]);
     });
 });

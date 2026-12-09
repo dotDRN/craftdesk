@@ -102,3 +102,34 @@ def test_sanitizer_strips_hallucinated_content_on_bare_create_file():
     )
     assert "Launch Checklist" in explicit_create["content_markdown"]
 
+
+def test_sanitizer_preserves_rich_gfm_tables_callouts_footnotes_bookmarks_and_pagebreaks():
+    rich_md = (
+        '### Milestones <a id="sec-mile" data-bookmark="Milestones"></a>\n\n'
+        "> [!NOTE]\n"
+        "> Launch requires sign-off[^1].\n\n"
+        "| Task | Status |\n"
+        "| :--- | :--- |\n"
+        "| Audit | Done |\n\n"
+        "- [x] Verify backups\n\n"
+        "<!-- pagebreak -->\n\n"
+        "[^1]: Signed by operations team."
+    )
+    cleaned = sanitize_document_markdown(rich_md)
+    assert '<a id="sec-mile" data-bookmark="Milestones"></a>' in cleaned
+    assert "> [!NOTE]" in cleaned
+    assert "| Task | Status |" in cleaned
+    assert "- [x] Verify backups" in cleaned
+    assert "<!-- pagebreak -->" in cleaned
+    assert "[^1]: Signed by operations team." in cleaned
+
+    special_args = sanitize_tool_arguments(
+        "insert_special_block",
+        {
+            "kind": "callout",
+            "callout_type": "tip",
+            "content_markdown": "Sure, here is the callout:\n\nUse `<!-- pagebreak -->` before appendices.",
+        },
+    )
+    assert special_args["content_markdown"] == "Use `<!-- pagebreak -->` before appendices."
+

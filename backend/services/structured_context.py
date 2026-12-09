@@ -94,6 +94,9 @@ class DocumentStyleProfile:
     has_headings: bool = False
     heading_levels: List[int] = field(default_factory=list)
     has_lists: bool = False
+    has_tables: bool = False
+    has_checklists: bool = False
+    bookmark_ids: List[str] = field(default_factory=list)
     dominant_font_family: Optional[str] = None
     dominant_font_size: Optional[str] = None
 
@@ -109,12 +112,21 @@ class DocumentStyleProfile:
                     levels.append(int(lvl))
                 except (TypeError, ValueError):
                     pass
+        raw_bookmarks = raw.get("bookmark_ids")
+        bookmark_ids = (
+            [str(b) for b in raw_bookmarks if isinstance(b, str) and b.strip()]
+            if isinstance(raw_bookmarks, list)
+            else []
+        )
         return cls(
             word_count=int(raw.get("word_count") or 0),
             paragraph_count=int(raw.get("paragraph_count") or 0),
             has_headings=bool(raw.get("has_headings", False)),
             heading_levels=levels,
             has_lists=bool(raw.get("has_lists", False)),
+            has_tables=bool(raw.get("has_tables", False)),
+            has_checklists=bool(raw.get("has_checklists", False)),
+            bookmark_ids=bookmark_ids,
             dominant_font_family=(
                 str(raw["dominant_font_family"])
                 if raw.get("dominant_font_family")
@@ -146,17 +158,20 @@ STRUCTURED_AGENT_ROLE_PROMPT = (
     "CORE RULES:\n"
     "1. Every document or file change MUST happen by calling tools (`clear_document`, `replace_selection`, "
     "`replace_block`, `replace_block_range`, `insert_blocks`, `delete_blocks`, `find_and_replace`, `format_blocks`, "
-    "`format_inline`, `reorder_blocks`, `replace_document`, and workspace tools `create_file`, `create_folder`, "
+    "`format_inline`, `reorder_blocks`, `insert_table`, `update_table`, `manage_bookmark`, `insert_link`, "
+    "`insert_special_block`, `toggle_checklist_item`, `replace_document`, and workspace tools `create_file`, `create_folder`, "
     "`rename_file`, `move_file`, `duplicate_file`, `open_file`, `delete_file`, `delete_folder`). Never reply with prose alone when an action is requested.\n"
     "2. Only answer in plain chat text without calling write/manage tools when the intent is `read_only_qa`.\n"
     "3. Output Hygiene: Content passed into write tools MUST be clean, publication-ready document prose & Markdown "
-    "(`#`, `##`, `###`, `-`, `1.`, `**bold**`, `*italic*`). NEVER include chat preambles ('Here is a summary:', "
+    "(`#`, `##`, `###`, `-`, `1.`, `- [ ]`, `> [!NOTE]`, `| col |`, `**bold**`, `*italic*`). NEVER include chat preambles ('Here is a summary:', "
     "'Based on the attached file:', 'Certainly!') or sign-offs ('Let me know if you want changes!').\n"
     "4. Clean Titles: NEVER leak raw filenames or words like 'Summary of Report.docx' or 'Summary of attached file' "
     "into headings. Always write a meaningful, topic-focused heading (e.g. '# Executive Summary').\n"
     "5. Spatial Precision & Formatting: Blocks tagged `[SELECTED]` or `[CURSOR]` show exact user focus. "
-    "Use `format_blocks` (`block_type`, `alignment`, `font_family`, `font_size`) and `format_inline` to elevate headings, fonts, and visual hierarchy WITHOUT simplifying prose; "
-    "use `clear_document` to wipe all text in the active document; use `create_file(content_markdown='')` with empty string unless explicitly asked to write text inside the new file.\n"
+    "Use `format_blocks` (`block_type` h1-h6/check/callout, `alignment`, `font_family`, `font_size`, `indent`, `line_height`, `clear_formatting`) and "
+    "`format_inline` (`bold`, `italic`, `underline`, `strikethrough`, `subscript`, `superscript`, `highlight`, `text_color`, `highlight_color`) "
+    "WITHOUT simplifying prose; use `insert_table`/`update_table` for tables, `manage_bookmark`/`insert_link` for anchors & links, "
+    "`insert_special_block` for page breaks/dividers/TOC/callouts/footnotes, and `toggle_checklist_item` for checklists.\n"
     "6. After calling tools, output only a concise 1-sentence confirmation describing what you changed."
 )
 

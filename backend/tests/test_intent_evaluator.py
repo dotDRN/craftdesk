@@ -272,3 +272,37 @@ async def test_intent_delete_with_workspace_tree_quotes_and_bare_stems():
         assert "editor_write" not in pkt.tool_categories
 
 
+@pytest.mark.asyncio
+async def test_intent_phase5_rich_docs_tools_routing():
+    evaluator = IntentEvaluator()
+    scope = EditorScopePayload(
+        document_path="Report.md",
+        document_blocks=[
+            {"id": "b0", "type": "h1", "markdown": "# Quarterly Report"},
+            {"id": "b1", "type": "paragraph", "markdown": "Launch metrics improved."},
+        ],
+    )
+
+    for p, expected_tool in [
+        ("Insert a 3-column metrics table at the end", "insert_table"),
+        ("Update the second row of the table in b1", "update_table"),
+        ("Add a bookmark called intro to b0", "manage_bookmark"),
+        ("Insert a callout warning after b1", "insert_special_block"),
+        ("Insert a page break and table of contents", "insert_special_block"),
+        ("Toggle checklist item 0 in b1", "toggle_checklist_item"),
+    ]:
+        pkt = await evaluator.evaluate(prompt=p, editor_scope=scope)
+        assert pkt.requires_write_tool is True, f"Expected write action for: {p} (got {pkt.action_kind})"
+        assert pkt.action_kind != "file_manage", f"Misrouted to file_manage: {p}"
+        assert expected_tool in pkt.preferred_tools, f"Expected {expected_tool} in {pkt.preferred_tools} for: {p}"
+
+    for fmt_prompt in [
+        "Set line spacing to 1.5 and highlight key metrics in yellow",
+        "Make the selected phrase superscript and set text color to blue",
+        "Clear formatting on b1 and convert it to h4",
+    ]:
+        pkt = await evaluator.evaluate(prompt=fmt_prompt, editor_scope=scope)
+        assert pkt.action_kind == "format_only", f"Expected format_only for: {fmt_prompt}"
+        assert "format_blocks" in pkt.preferred_tools
+
+

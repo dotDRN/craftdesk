@@ -36,6 +36,9 @@ export const PaginationPlugin = (): null => {
       if (child.style.marginTop) {
         child.style.marginTop = '';
       }
+      if (child.style.marginBottom) {
+        child.style.marginBottom = '';
+      }
       if (child.hasAttribute('data-page-break')) {
         child.removeAttribute('data-page-break');
       }
@@ -90,6 +93,24 @@ export const PaginationPlugin = (): null => {
       const style = window.getComputedStyle(child);
       const marginBottom = parseFloat(style.marginBottom) || 0;
       const blockTotalHeight = naturalHeight + marginBottom;
+
+      const isExplicitPageBreak =
+        child.hasAttribute('data-lexical-page-break') ||
+        Boolean(child.querySelector?.('[data-lexical-page-break="true"]'));
+
+      if (isExplicitPageBreak) {
+        const remainingOnPage = Math.max(0, usableHeight - currentHeightOnPage);
+        child.style.marginBottom = `${remainingOnPage + deadZone}px`;
+        child.setAttribute('data-page-break', 'true');
+        currentPage += 1;
+        currentHeightOnPage = 0;
+        prevMarginBottom = 0;
+        continue;
+      }
+
+      if (child.style.marginBottom) {
+        child.style.marginBottom = '';
+      }
 
       const isHeading = /^H[1-6]$/i.test(child.tagName);
 

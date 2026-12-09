@@ -266,6 +266,24 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
       return { query, match_count: matches.length, matches };
     },
   },
+  {
+    name: 'list_bookmarks',
+    category: 'editor_read',
+    permissionDomain: null,
+    isReadOnly: true,
+    describe: () => ({
+      label: 'List bookmarks in active document',
+      title: 'List Document Bookmarks',
+      summary: 'List all bookmarks and their block IDs',
+    }),
+    execute: async (_args, ctx: ToolExecutionContext) => {
+      const snap = captureDocumentBlocks(ctx.activeEditor, ctx.bufferVersion);
+      return {
+        count: snap.bookmarks.length,
+        bookmarks: snap.bookmarks,
+      };
+    },
+  },
 
   // --- Workspace Read ---
   {

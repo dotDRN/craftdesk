@@ -70,6 +70,12 @@ const EDITOR_WRITE_TOOL_NAMES = new Set([
   'format_blocks',
   'format_inline',
   'reorder_blocks',
+  'insert_table',
+  'update_table',
+  'manage_bookmark',
+  'insert_link',
+  'insert_special_block',
+  'toggle_checklist_item',
   'replace_document',
   'clear_document',
 ]);
@@ -128,6 +134,10 @@ export function mapToolCallToEditorOperation(
         alignment: (args.alignment as any) || undefined,
         font_family: (args.font_family as any) || undefined,
         font_size: (args.font_size as any) || undefined,
+        callout_type: (args.callout_type as any) || undefined,
+        indent: typeof args.indent === 'number' ? args.indent : undefined,
+        line_height: typeof args.line_height === 'number' ? args.line_height : undefined,
+        clear_formatting: typeof args.clear_formatting === 'boolean' ? args.clear_formatting : undefined,
       };
     case 'format_inline':
       return {
@@ -136,6 +146,8 @@ export function mapToolCallToEditorOperation(
         target_text: String(args.target_text || ''),
         marks: Array.isArray(args.marks) ? (args.marks as any) : [],
         action: (args.action as any) || 'add',
+        text_color: typeof args.text_color === 'string' ? args.text_color : undefined,
+        highlight_color: typeof args.highlight_color === 'string' ? args.highlight_color : undefined,
       };
     case 'reorder_blocks':
       return {
@@ -143,6 +155,65 @@ export function mapToolCallToEditorOperation(
         block_ids: Array.isArray(args.block_ids) ? args.block_ids.map(String) : [],
         target_anchor_id: String(args.target_anchor_id || ''),
         position: args.position === 'before' ? 'before' : 'after',
+      };
+    case 'insert_table':
+      return {
+        type: 'insert_table',
+        anchor_block_id: args.anchor_block_id ? String(args.anchor_block_id) : 'end',
+        position: args.position === 'before' ? 'before' : 'after',
+        headers: Array.isArray(args.headers) ? args.headers.map(String) : [],
+        rows: Array.isArray(args.rows)
+          ? args.rows.map((r) => (Array.isArray(r) ? r.map(String) : []))
+          : [],
+        alignments: Array.isArray(args.alignments) ? (args.alignments as any) : undefined,
+      };
+    case 'update_table':
+      return {
+        type: 'update_table',
+        block_id: String(args.block_id || ''),
+        action: (args.action as any) || 'set_cell',
+        row_index: typeof args.row_index === 'number' ? args.row_index : undefined,
+        col_index: typeof args.col_index === 'number' ? args.col_index : undefined,
+        cell_value: typeof args.cell_value === 'string' ? args.cell_value : undefined,
+        row_values: Array.isArray(args.row_values) ? args.row_values.map(String) : undefined,
+        col_header: typeof args.col_header === 'string' ? args.col_header : undefined,
+        col_values: Array.isArray(args.col_values) ? args.col_values.map(String) : undefined,
+        alignment: (args.alignment as any) || undefined,
+      };
+    case 'manage_bookmark':
+      return {
+        type: 'manage_bookmark',
+        action: (args.action as any) || 'add',
+        block_id: args.block_id ? String(args.block_id) : undefined,
+        bookmark_id: String(args.bookmark_id || ''),
+        label: typeof args.label === 'string' ? args.label : undefined,
+        new_bookmark_id: typeof args.new_bookmark_id === 'string' ? args.new_bookmark_id : undefined,
+      };
+    case 'insert_link':
+      return {
+        type: 'insert_link',
+        block_id: String(args.block_id || ''),
+        target_text: String(args.target_text || ''),
+        url: String(args.url || ''),
+        title: typeof args.title === 'string' ? args.title : undefined,
+      };
+    case 'insert_special_block':
+      return {
+        type: 'insert_special_block',
+        anchor_block_id: args.anchor_block_id ? String(args.anchor_block_id) : 'end',
+        position: args.position === 'before' ? 'before' : 'after',
+        kind: (args.kind as any) || 'horizontal_rule',
+        callout_type: (args.callout_type as any) || undefined,
+        content_markdown: typeof args.content_markdown === 'string' ? args.content_markdown : undefined,
+        footnote_id: typeof args.footnote_id === 'string' ? args.footnote_id : undefined,
+        block_id: typeof args.block_id === 'string' ? args.block_id : undefined,
+      };
+    case 'toggle_checklist_item':
+      return {
+        type: 'toggle_checklist_item',
+        block_id: String(args.block_id || ''),
+        item_index: typeof args.item_index === 'number' ? args.item_index : 0,
+        checked: Boolean(args.checked),
       };
     case 'replace_document':
       return {
@@ -362,6 +433,18 @@ export class ToolExecutorRegistry {
         return `Replaced "${String(args.find || '')}"`;
       case 'reorder_blocks':
         return 'Reordered sections';
+      case 'insert_table':
+        return 'Inserted table';
+      case 'update_table':
+        return `Updated table in ${String(args.block_id || 'block')}`;
+      case 'manage_bookmark':
+        return `Bookmark ${String(args.action || 'update')}: ${String(args.bookmark_id || '')}`;
+      case 'insert_link':
+        return `Linked "${String(args.target_text || '')}"`;
+      case 'insert_special_block':
+        return `Inserted ${String(args.kind || 'block').replace(/_/g, ' ')}`;
+      case 'toggle_checklist_item':
+        return `Updated checklist item`;
       case 'replace_document':
         return 'Updated full document';
       case 'clear_document':

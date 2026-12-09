@@ -18,6 +18,7 @@ import { formatRegistry } from '../features/formats/FormatRegistry';
 import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
 import { extractTextFromWorkspaceFile } from '../features/formats/extractContextFileText';
 import { useUIStore } from '../stores/useUIStore';
+import { DocumentOutlinePanel } from './workspace/DocumentOutlinePanel';
 
 export const Sidebar = () => {
     const { rootFolder, rootHandle, openWorkspace, requestPermission, refreshWorkspace, loading, error, createFile, createFolder, renameFile, renameFolder, deleteFile, deleteFolder } = useWorkspaceStore();
@@ -38,6 +39,7 @@ export const Sidebar = () => {
     const [dialogInput, setDialogInput] = useState('');
     const [dialogError, setDialogError] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [sidebarTab, setSidebarTab] = useState<'files' | 'outline'>('files');
 
     useEffect(() => {
         const handleClick = () => setContextMenu(null);
@@ -221,14 +223,48 @@ export const Sidebar = () => {
                 </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2">
-                <FolderNode 
-                    folder={rootFolder} 
-                    isRoot={true} 
-                    onContextMenu={handleContextMenu}
-                    onTogglePin={handleTogglePin}
-                />
+            {/* Segmented Switcher: Files | Outline */}
+            <div className="px-2 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 shrink-0">
+                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[11px]">
+                    <button
+                        type="button"
+                        data-testid="sidebar-tab-files"
+                        onClick={() => setSidebarTab('files')}
+                        className={`py-1 rounded text-center font-medium transition-colors cursor-pointer ${
+                            sidebarTab === 'files'
+                                ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                    >
+                        Files
+                    </button>
+                    <button
+                        type="button"
+                        data-testid="sidebar-tab-outline"
+                        onClick={() => setSidebarTab('outline')}
+                        className={`py-1 rounded text-center font-medium transition-colors cursor-pointer ${
+                            sidebarTab === 'outline'
+                                ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs font-semibold'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                    >
+                        Outline
+                    </button>
+                </div>
             </div>
+
+            {sidebarTab === 'outline' ? (
+                <DocumentOutlinePanel />
+            ) : (
+                <div className="flex-1 overflow-y-auto p-2">
+                    <FolderNode 
+                        folder={rootFolder} 
+                        isRoot={true} 
+                        onContextMenu={handleContextMenu}
+                        onTogglePin={handleTogglePin}
+                    />
+                </div>
+            )}
 
             {/* Context Menu Overlay */}
             {contextMenu && (

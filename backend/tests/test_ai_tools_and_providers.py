@@ -199,3 +199,71 @@ async def test_openai_chat_with_tools_stream_assembles_deltas(monkeypatch):
     assert events[1].tool_call_id == "call_1"
     assert events[1].tool_name == "replace_block"
     assert events[1].arguments == {"block_id": "b1", "content_markdown": "New"}
+
+
+def test_phase5_rich_editor_tools_registered_and_validated():
+    write_tools = {t["function"]["name"] for t in tool_registry.to_openai_tools(categories=["editor_write"])}
+    read_tools = {t["function"]["name"] for t in tool_registry.to_openai_tools(categories=["editor_read"])}
+
+    for expected in (
+        "insert_table",
+        "update_table",
+        "manage_bookmark",
+        "insert_link",
+        "insert_special_block",
+        "toggle_checklist_item",
+    ):
+        assert expected in write_tools, f"Missing write tool schema: {expected}"
+    assert "list_bookmarks" in read_tools
+
+    # Validate table insertion & update schemas
+    tbl_args = tool_registry.validate_call(
+        "insert_table",
+        {"headers": ["Metric", "Value"], "rows": [["Revenue", "$2M"]], "alignments": ["left", "right"]},
+    )
+    assert tbl_args["headers"] == ["Metric", "Value"]
+
+    upd_args = tool_registry.validate_call(
+        "update_table",
+        {"block_id": "b1", "action": "set_cell", "row_index": 1, "col_index": 1, "cell_value": "$3M"},
+    )
+    assert upd_args["action"] == "set_cell"
+
+    # Extended format_blocks (H4, callout, line_height, indent, clear_formatting) & format_inline colors/sub/sup
+    fmt_args = tool_registry.validate_call(
+        "format_blocks",
+        {"block_ids": ["b0"], "block_type": "callout", "callout_type": "warning", "line_height": 1.5, "indent": 1},
+    )
+    assert fmt_args["callout_type"] == "warning"
+
+    inl_args = tool_registry.validate_call(
+        "format_inline",
+        {"block_id": "b1", "target_text": "H2O", "marks": ["subscript", "highlight"], "text_color": "#dc2626"},
+    )
+    assert inl_args["text_color"] == "#dc2626"
+
+    bkm_args = tool_registry.validate_call(
+        "manage_bookmark",
+        {"action": "add", "bookmark_id": "sec-overview", "block_id": "b0", "label": "Overview"},
+    )
+    assert bkm_args["bookmark_id"] == "sec-overview"
+
+    lnk_args = tool_registry.validate_call(
+        "insert_link",
+        {"block_id": "b1", "target_text": "Overview", "url": "#sec-overview"},
+    )
+    assert lnk_args["url"] == "#sec-overview"
+
+    spc_args = tool_registry.validate_call(
+        "insert_special_block",
+        {"kind": "page_break", "anchor_block_id": "b1", "position": "after"},
+    )
+    assert spc_args["kind"] == "page_break"
+
+    chk_args = tool_registry.validate_call(
+        "toggle_checklist_item",
+        {"block_id": "b2", "item_index": 0, "checked": True},
+    )
+    assert chk_args["checked"] is True
+
+    assert tool_registry.validate_call("list_bookmarks", {}) == {}

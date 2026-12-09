@@ -75,13 +75,15 @@ FILE_MANAGEMENT_REGEX = re.compile(
 )
 
 DOCUMENT_EDIT_FORMAT_REGEX = re.compile(
-    r"(?:\b(?:format|heading|h1|h2|h3|bold|italic|underline|strikethrough|bullet|numbered\s+list|"
-    r"blockquote|quote|align|center|justify|reorder|reorganize|rearrange|restructure|"
-    r"find\s+and\s+replace|replace\s+all|delete\s+(?:the\s+)?(?:last|first|paragraph|section|block)|"
-    r"remove\s+(?:the\s+)?(?:last|first|paragraph|section|block)|"
-    r"fix\s+(?:all\s+)?grammar|edit\s+(?:the\s+)?(?:document|file|chapter|opening|ending)|"
+    r"(?:\b(?:format|heading|h[1-6]|bold|italic|underline|strikethrough|subscript|superscript|highlight|"
+    r"text\s+color|line\s+spacing|clear\s+formatting|bullet|numbered\s+list|checklist|checkbox|callout|footnote|"
+    r"table\s+of\s+contents|toc|page\s+break|horizontal\s+rule|divider|table|bookmark|hyperlink|link\b|"
+    r"blockquote|quote|align|center|justify|reorder|reorganize|rearrange|restructure|toggle|"
+    r"find\s+and\s+replace|replace\s+all|delete\s+(?:the\s+)?(?:last|first|paragraph|section|block|row|column)|"
+    r"remove\s+(?:the\s+)?(?:last|first|paragraph|section|block|row|column)|"
+    r"fix\s+(?:all\s+)?grammar|edit\s+(?:the\s+)?(?:document|file|chapter|opening|ending|table)|"
     r"rewrite\s+(?:the\s+)?(?:document|file|chapter|opening|ending|entire)|"
-    r"add\s+(?:a\s+)?(?:title|heading|conclusion|summary|paragraph|section|list))\b"
+    r"add\s+(?:a\s+)?(?:title|heading|conclusion|summary|paragraph|section|list|table|bookmark|callout|checklist|footnote))\b"
     r"|\b(?:write|put|add|insert|summarize|draft|generate)\b.{0,80}\b(?:in|into|to)\s+(?:this|the)\s+(?:file|document|doc|chapter|page)\b)",
     re.IGNORECASE,
 )

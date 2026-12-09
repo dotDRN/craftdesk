@@ -21,6 +21,195 @@
   max-width: 100%;
 }
 
+/* Google Docs-grade Editor Elements: Checklists, HRs, Links, Sub/Sup/Highlight */
+.doc-hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.25rem 0;
+  cursor: pointer;
+}
+
+.doc-hr.selected {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.doc-link {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.doc-link:hover {
+  color: var(--accent-hover);
+}
+
+.doc-checklist {
+  list-style: none !important;
+  padding-left: 0.25rem;
+  margin-bottom: 1rem;
+}
+
+.doc-listitem-checked,
+.doc-listitem-unchecked {
+  position: relative;
+  padding-left: 1.65rem;
+  list-style: none !important;
+  outline: none;
+  margin-bottom: 0.35rem;
+}
+
+.doc-listitem-checked::before,
+.doc-listitem-unchecked::before {
+  content: '';
+  position: absolute;
+  left: 0.15rem;
+  top: 0.32rem;
+  width: 0.95rem;
+  height: 0.95rem;
+  border-radius: 0.22rem;
+  border: 1.5px solid var(--text-muted);
+  background-color: var(--bg-page);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.doc-listitem-checked::before {
+  background-color: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+.doc-listitem-checked::after {
+  content: '';
+  position: absolute;
+  left: 0.45rem;
+  top: 0.45rem;
+  width: 0.32rem;
+  height: 0.56rem;
+  border: solid #ffffff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.doc-listitem-checked {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.doc-nested-listitem {
+  list-style: none !important;
+}
+
+.doc-nested-listitem::before,
+.doc-nested-listitem::after {
+  display: none !important;
+}
+
+.doc-text-subscript {
+  font-size: 0.75em;
+  vertical-align: sub;
+}
+
+.doc-text-superscript {
+  font-size: 0.75em;
+  vertical-align: super;
+}
+
+.doc-text-highlight {
+  background-color: rgba(250, 204, 21, 0.38);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+/* Google Docs Tables */
+.doc-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0;
+  table-layout: fixed;
+  border: 1px solid var(--border-subtle);
+  font-size: 0.9375rem;
+}
+
+.doc-table-cell,
+.doc-table-cell-header {
+  border: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.65rem;
+  vertical-align: top;
+  min-width: 60px;
+  position: relative;
+  text-align: left;
+}
+
+.doc-table-cell p,
+.doc-table-cell-header p {
+  margin-bottom: 0.2rem;
+}
+
+.doc-table-cell p:last-child,
+.doc-table-cell-header p:last-child {
+  margin-bottom: 0;
+}
+
+.doc-table-cell-header {
+  background-color: var(--bg-canvas);
+  font-weight: 600;
+}
+
+.doc-table-cell-selected {
+  background-color: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+}
+
+/* GitHub-compatible Callouts */
+.doc-callout {
+  border-left: 4px solid var(--accent-primary);
+  background-color: var(--accent-subtle);
+  border-radius: 0.375rem;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0;
+}
+
+.doc-callout::before {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 0.3rem;
+  color: var(--accent-text);
+  content: attr(data-callout);
+}
+
+.doc-callout p:last-child {
+  margin-bottom: 0;
+}
+
+.doc-callout-tip {
+  border-left-color: #16a34a;
+  background-color: color-mix(in srgb, #16a34a 10%, transparent);
+}
+.doc-callout-tip::before { color: #15803d; }
+
+.doc-callout-important {
+  border-left-color: #9333ea;
+  background-color: color-mix(in srgb, #9333ea 10%, transparent);
+}
+.doc-callout-important::before { color: #7e22ce; }
+
+.doc-callout-warning {
+  border-left-color: #d97706;
+  background-color: color-mix(in srgb, #d97706 11%, transparent);
+}
+.doc-callout-warning::before { color: #b45309; }
+
+.doc-callout-caution {
+  border-left-color: #dc2626;
+  background-color: color-mix(in srgb, #dc2626 10%, transparent);
+}
+.doc-callout-caution::before { color: #b91c1c; }
+
 /* Highlight blocks modified by autonomous AI edits until Keep / Undo All */
 .ai-edited-block {
   border-left: 3px solid var(--status-success);
@@ -329,9 +518,25 @@ html, body {
   }
 
   [data-testid="lexical-content-editable"] blockquote,
-  [data-testid="lexical-content-editable"] pre {
+  [data-testid="lexical-content-editable"] pre,
+  [data-testid="lexical-content-editable"] aside,
+  [data-testid="lexical-content-editable"] tr {
     break-inside: avoid;
     page-break-inside: avoid;
+  }
+
+  [data-testid="lexical-content-editable"] thead {
+    display: table-header-group;
+  }
+
+  [data-lexical-page-break="true"],
+  .doc-page-break-wrapper {
+    break-after: page;
+    page-break-after: always;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    visibility: hidden;
   }
 }
 

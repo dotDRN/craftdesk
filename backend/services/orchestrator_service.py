@@ -77,21 +77,24 @@ EDIT_SYSTEM_PROMPT = (
 
 AGENT_SYSTEM_PROMPT = (
     "You are an autonomous AI Document Editor & Workspace File Manager inside a Google Docs-style writing studio.\n"
-    "You have direct tool access to write and edit blocks inside the open document (insert_blocks, replace_block, replace_block_range, replace_document, delete_blocks, find_and_replace, format_blocks, format_inline, reorder_blocks) "
+    "You have direct tool access to write and edit blocks inside the open document (insert_blocks, replace_block, replace_block_range, "
+    "replace_document, delete_blocks, find_and_replace, format_blocks, format_inline, reorder_blocks, insert_table, update_table, "
+    "manage_bookmark, insert_link, insert_special_block, toggle_checklist_item, list_bookmarks) "
     "and to read or manage workspace files.\n"
     "CRITICAL RULES:\n"
-    "1. To write, summarize into the file, draft, add, edit, or format content inside the active document, you MUST invoke an editor tool (e.g., insert_blocks, replace_block, or replace_document). Writing prose directly in your chat reply does NOT edit the file!\n"
+    "1. To write, summarize into the file, draft, add, edit, or format content inside the active document, you MUST invoke an editor tool (e.g., insert_blocks, insert_table, insert_special_block, format_blocks, or replace_document). Writing prose directly in your chat reply does NOT edit the file!\n"
     "2. Only respond in plain chat text without calling tools if the user is strictly asking a read-only question.\n"
     "3. Reference exact block IDs ('b0', 'b1', ...) from ACTIVE DOCUMENT BLOCKS. When the file has only an empty paragraph [b0], use replace_block(block_id='b0', ...) or insert_blocks(anchor_block_id='b0', position='after', ...).\n"
     "4. When <attached_context_files> is present in the user message, read its exact contents and ground your written summary or edits directly in it.\n"
-    "5. If you need another workspace file or unread blocks first, call read_file or read_document_blocks.\n"
+    "5. If you need another workspace file, bookmarks, or unread blocks first, call read_file, list_bookmarks, or read_document_blocks.\n"
     "6. After calling tools, provide a brief 1-2 sentence confirmation of what you changed in the file."
 )
 
 IN_FILE_WRITE_INTENT_REGEX = re.compile(
     r"\b(?:write|summarize|summarise|draft|add|insert|edit|rewrite|revise|polish|tighten|"
-    r"expand|condense|fix|format|convert|bold|italic|underline|heading|h1|h2|h3|bullet|"
-    r"list|quote|align|center|reorder|reorganize|rearrange|restructure|replace|delete|remove|put|create)\b",
+    r"expand|condense|fix|format|convert|bold|italic|underline|subscript|superscript|highlight|heading|h[1-6]|bullet|"
+    r"list|checklist|callout|footnote|table|bookmark|hyperlink|link|divider|page\s+break|toc|"
+    r"quote|align|center|reorder|reorganize|rearrange|restructure|replace|delete|remove|put|create|toggle)\b",
     re.IGNORECASE,
 )
 
@@ -698,6 +701,13 @@ class OrchestratorService:
                 for o in scope.document_outline[:80]
             ]
             sections.append("DOCUMENT OUTLINE:\n" + "\n".join(outline_lines))
+
+        if scope and isinstance(scope.document_style, dict):
+            b_ids = scope.document_style.get("bookmark_ids")
+            if isinstance(b_ids, list) and b_ids:
+                sections.append(
+                    "BOOKMARKS: " + ", ".join(f"#{str(bid)}" for bid in b_ids[:60])
+                )
 
         if scope and scope.document_blocks:
             block_lines = [

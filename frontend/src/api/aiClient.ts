@@ -204,6 +204,9 @@ export interface EditorScopePayload {
     has_headings: boolean;
     heading_levels: number[];
     has_lists: boolean;
+    has_tables?: boolean;
+    has_checklists?: boolean;
+    bookmark_ids?: string[];
     dominant_font_family?: string;
     dominant_font_size?: string;
   } | null;

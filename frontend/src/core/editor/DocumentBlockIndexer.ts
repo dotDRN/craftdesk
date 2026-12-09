@@ -9,11 +9,25 @@ import type { LexicalEditor, LexicalNode } from 'lexical';
 import { $isHeadingNode, $isQuoteNode } from '@lexical/rich-text';
 import { $isListNode, $isListItemNode } from '@lexical/list';
 import { $isCodeNode } from '@lexical/code';
+import { $isLinkNode, $isAutoLinkNode } from '@lexical/link';
+import { $isHorizontalRuleNode } from '@lexical/react/LexicalHorizontalRuleNode';
+import {
+  $isTableNode,
+  $isTableRowNode,
+  $isTableCellNode,
+} from '@lexical/table';
+import { $isCalloutNode } from '../../components/editor/nodes/CalloutNode';
+import { $isPageBreakNode } from '../../components/editor/nodes/PageBreakNode';
+import { $isImageNode } from '../../components/editor/nodes/ImageNode';
+import { $isBookmarkNode } from '../../components/editor/nodes/BookmarkNode';
+import { $isFootnoteRefNode } from '../../components/editor/nodes/FootnoteRefNode';
+import { $isTableOfContentsNode } from '../../components/editor/nodes/TableOfContentsNode';
 import type {
   DocumentBlocksSnapshot,
   DocumentOutlineEntry,
   DocumentStyleProfile,
   IndexedBlock,
+  IndexedBookmark,
 } from './aiEditorOperationTypes';
 
 /**
@@ -29,6 +43,18 @@ export function hashBlockText(text: string): string {
 }
 
 function serializeInlineNodeToMarkdown(node: LexicalNode): string {
+  if ($isBookmarkNode(node)) {
+    const id = node.getBookmarkId();
+    const label = node.getLabel();
+    return `<a id="${id}" data-bookmark="${label}"></a>`;
+  }
+  if ($isFootnoteRefNode(node)) {
+    return `[^${node.getFootnoteId()}]`;
+  }
+  if ($isLinkNode(node) || $isAutoLinkNode(node)) {
+    const inner = node.getChildren().map(serializeInlineNodeToMarkdown).join('');
+    return `[${inner}](${node.getURL()})`;
+  }
   if ($isTextNode(node)) {
     const text = node.getTextContent();
     if (!text) return '';
@@ -42,6 +68,10 @@ function serializeInlineNodeToMarkdown(node: LexicalNode): string {
     if (node.hasFormat('strikethrough')) formatted = `~~${formatted}~~`;
     if (node.hasFormat('italic')) formatted = `*${formatted}*`;
     if (node.hasFormat('bold')) formatted = `**${formatted}**`;
+    if (node.hasFormat('underline')) formatted = `<u>${formatted}</u>`;
+    if (node.hasFormat('subscript')) formatted = `<sub>${formatted}</sub>`;
+    if (node.hasFormat('superscript')) formatted = `<sup>${formatted}</sup>`;
+    if (node.hasFormat('highlight')) formatted = `<mark>${formatted}</mark>`;
     return `${leading}${formatted}${trailing}`;
   }
   if ($isElementNode(node)) {
@@ -50,13 +80,101 @@ function serializeInlineNodeToMarkdown(node: LexicalNode): string {
   return node.getTextContent();
 }
 
+function collectBookmarksInNode(
+  node: LexicalNode,
+  blockId: string,
+  out: IndexedBookmark[],
+): void {
+  if ($isBookmarkNode(node)) {
+    out.push({
+      id: node.getBookmarkId(),
+      label: node.getLabel(),
+      block_id: blockId,
+    });
+    return;
+  }
+  if ($isElementNode(node)) {
+    for (const child of node.getChildren()) {
+      collectBookmarksInNode(child, blockId, out);
+    }
+  }
+}
+
 function serializeTopLevelBlock(node: LexicalNode): {
   type: IndexedBlock['type'];
   level?: number;
-  listType?: 'bullet' | 'number';
+  listType?: 'bullet' | 'number' | 'check';
   text: string;
   markdown: string;
 } {
+  if ($isHorizontalRuleNode(node)) {
+    return { type: 'hr', text: '---', markdown: '---' };
+  }
+  if ($isPageBreakNode(node)) {
+    return { type: 'pagebreak', text: '[Page Break]', markdown: '<!-- pagebreak -->' };
+  }
+  if ($isTableOfContentsNode(node)) {
+    return { type: 'toc', text: '[Table of Contents]', markdown: '<!-- toc -->' };
+  }
+  if ($isImageNode(node)) {
+    const alt = node.getAlt();
+    const src = node.getSrc();
+    return { type: 'image', text: alt || src, markdown: `![${alt}](${src})` };
+  }
+  if ($isCalloutNode(node)) {
+    const tag = node.getCalloutType().toUpperCase();
+    const text = node.getTextContent();
+    const mdLines = node
+      .getChildren()
+      .map((c) =>
+        $isElementNode(c)
+          ? c.getChildren().map(serializeInlineNodeToMarkdown).join('')
+          : c.getTextContent(),
+      )
+      .map((l) => `> ${l}`);
+    return {
+      type: 'callout',
+      text,
+      markdown: [`> [!${tag}]`, ...mdLines].join('\n'),
+    };
+  }
+  if ($isTableNode(node)) {
+    const rowNodes = node.getChildren().filter($isTableRowNode);
+    if (rowNodes.length === 0) {
+      return { type: 'table', text: '', markdown: '' };
+    }
+    const rowLines: string[] = [];
+    const plainLines: string[] = [];
+    let colCount = 0;
+
+    rowNodes.forEach((row) => {
+      const cells = row.getChildren().filter($isTableCellNode);
+      colCount = Math.max(colCount, cells.length);
+      const cellMd = cells.map((cell) =>
+        cell
+          .getChildren()
+          .map((inner) =>
+            $isElementNode(inner)
+              ? inner.getChildren().map(serializeInlineNodeToMarkdown).join('')
+              : inner.getTextContent(),
+          )
+          .join(' ')
+          .replace(/\|/g, '\\|'),
+      );
+      const cellPlain = cells.map((c) => c.getTextContent().trim());
+      rowLines.push(`| ${cellMd.join(' | ')} |`);
+      plainLines.push(cellPlain.join(' | '));
+    });
+
+    const sep = `| ${Array(Math.max(1, colCount)).fill('---').join(' | ')} |`;
+    const mdOut = [rowLines[0], sep, ...rowLines.slice(1)].join('\n');
+    return {
+      type: 'table',
+      text: plainLines.join('\n'),
+      markdown: mdOut,
+    };
+  }
+
   const text = node.getTextContent();
 
   if ($isHeadingNode(node)) {
@@ -93,10 +211,19 @@ function serializeTopLevelBlock(node: LexicalNode): {
   }
 
   if ($isListNode(node)) {
-    const listType = node.getListType() === 'number' ? 'number' : 'bullet';
+    const rawListType = node.getListType();
+    const listType: 'bullet' | 'number' | 'check' =
+      rawListType === 'number' ? 'number' : rawListType === 'check' ? 'check' : 'bullet';
     const items = $isElementNode(node) ? node.getChildren() : [];
     const lines = items.map((item, idx) => {
-      const prefix = listType === 'number' ? `${idx + 1}.` : '-';
+      const prefix =
+        listType === 'number'
+          ? `${idx + 1}.`
+          : listType === 'check'
+            ? $isListItemNode(item) && item.getChecked()
+              ? '- [x]'
+              : '- [ ]'
+            : '-';
       const content = $isListItemNode(item)
         ? item.getChildren().map(serializeInlineNodeToMarkdown).join('')
         : item.getTextContent();
@@ -124,7 +251,12 @@ function serializeTopLevelBlock(node: LexicalNode): {
 export function buildDocumentOutline(blocks: IndexedBlock[]): DocumentOutlineEntry[] {
   const outline: DocumentOutlineEntry[] = [];
   for (const blk of blocks) {
-    if (blk.type === 'heading' || blk.index === 0 || blk.index === blocks.length - 1) {
+    if (
+      blk.type === 'heading' ||
+      blk.type === 'table' ||
+      blk.index === 0 ||
+      blk.index === blocks.length - 1
+    ) {
       outline.push({
         block_id: blk.id,
         type: blk.type === 'heading' ? `h${blk.level || 1}` : blk.type,
@@ -180,7 +312,7 @@ function topCountKey(counts: Map<string, number>): string | undefined {
 
 /**
  * Captures all top-level Lexical blocks with stable turn IDs (`b0..bN`),
- * Lexical node keys, Markdown representations, content hashes, and spatial/style state.
+ * Lexical node keys, Markdown representations, content hashes, bookmarks, and spatial/style state.
  */
 export function captureDocumentBlocks(
   editor: LexicalEditor | null | undefined,
@@ -198,6 +330,7 @@ export function captureDocumentBlocks(
     return {
       blocks: [],
       outline: [],
+      bookmarks: [],
       bufferVersion,
       totalChars: 0,
       estimatedTokens: 0,
@@ -208,6 +341,7 @@ export function captureDocumentBlocks(
   }
 
   let blocks: IndexedBlock[] = [];
+  const bookmarks: IndexedBookmark[] = [];
   let totalChars = 0;
   let focusBlockIndex: number | undefined;
   let selectedBlockIds: string[] = [];
@@ -242,17 +376,19 @@ export function captureDocumentBlocks(
 
       blocks = children.map((child, idx) => {
         const key = child.getKey();
+        const bid = `b${idx}`;
         if (focusTopKey && key === focusTopKey) {
           focusBlockIndex = idx;
         }
         if (selLo !== -1 && idx >= selLo && idx <= selHi) {
-          selectedBlockIds.push(`b${idx}`);
+          selectedBlockIds.push(bid);
         }
         collectStyleCounts(child, fontFamilyCounts, fontSizeCounts);
+        collectBookmarksInNode(child, bid, bookmarks);
         const serialized = serializeTopLevelBlock(child);
         totalChars += serialized.markdown.length;
         return {
-          id: `b${idx}`,
+          id: bid,
           lexicalKey: key,
           index: idx,
           type: serialized.type,
@@ -268,6 +404,7 @@ export function captureDocumentBlocks(
     return {
       blocks: [],
       outline: [],
+      bookmarks: [],
       bufferVersion,
       totalChars: 0,
       estimatedTokens: 0,
@@ -281,6 +418,8 @@ export function captureDocumentBlocks(
   let paragraphCount = 0;
   let hasHeadings = false;
   let hasLists = false;
+  let hasTables = false;
+  let hasChecklists = false;
   const headingLevelSet = new Set<number>();
 
   for (const blk of blocks) {
@@ -293,11 +432,19 @@ export function captureDocumentBlocks(
       hasHeadings = true;
       if (blk.level) headingLevelSet.add(blk.level);
     }
-    if (blk.type === 'list') hasLists = true;
+    if (blk.type === 'list') {
+      hasLists = true;
+      if (blk.listType === 'check') hasChecklists = true;
+    }
+    if (blk.type === 'table') hasTables = true;
   }
 
   const isEmptyDocument =
-    blocks.length === 0 || (blocks.length === 1 && blocks[0].text.trim().length === 0);
+    blocks.length === 0 ||
+    (blocks.length === 1 &&
+      blocks[0].type === 'paragraph' &&
+      blocks[0].text.trim().length === 0 &&
+      bookmarks.length === 0);
 
   const documentStyle: DocumentStyleProfile = {
     word_count: wordCount,
@@ -305,6 +452,9 @@ export function captureDocumentBlocks(
     has_headings: hasHeadings,
     heading_levels: Array.from(headingLevelSet).sort((a, b) => a - b),
     has_lists: hasLists,
+    ...(hasTables ? { has_tables: true } : {}),
+    ...(hasChecklists ? { has_checklists: true } : {}),
+    ...(bookmarks.length > 0 ? { bookmark_ids: bookmarks.map((b) => b.id) } : {}),
     ...(topCountKey(fontFamilyCounts)
       ? { dominant_font_family: topCountKey(fontFamilyCounts) }
       : {}),
@@ -316,6 +466,7 @@ export function captureDocumentBlocks(
   return {
     blocks,
     outline: buildDocumentOutline(blocks),
+    bookmarks,
     bufferVersion,
     totalChars,
     estimatedTokens: Math.ceil(totalChars / 4),
@@ -367,7 +518,6 @@ export function selectBlocksForPrompt(
   const selectedIndices = new Set<number>();
   let usedChars = 0;
 
-  // Always include first 3 blocks and expanding window around focusIdx
   const seedOrder: number[] = [];
   for (let i = 0; i < Math.min(3, snapshot.blocks.length); i++) {
     seedOrder.push(i);

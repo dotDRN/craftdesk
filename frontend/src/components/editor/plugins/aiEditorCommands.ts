@@ -6,6 +6,7 @@ import {
   $getNodeByKey,
   $isElementNode,
   $isTextNode,
+  $nodesOfType,
   $createParagraphNode,
   $createTextNode,
 } from 'lexical';
@@ -28,7 +29,24 @@ import {
   $isListItemNode,
 } from '@lexical/list';
 import { $createCodeNode } from '@lexical/code';
+import { $createLinkNode, $isLinkNode } from '@lexical/link';
+import { $createHorizontalRuleNode } from '@lexical/react/LexicalHorizontalRuleNode';
+import {
+  $createTableNode,
+  $createTableRowNode,
+  $createTableCellNode,
+  $isTableNode,
+  $isTableRowNode,
+  $isTableCellNode,
+  TableCellHeaderStates,
+} from '@lexical/table';
+import { $createCalloutNode, $isCalloutNode } from '../nodes/CalloutNode';
+import { $createPageBreakNode } from '../nodes/PageBreakNode';
+import { BookmarkNode, $createBookmarkNode, slugifyBookmarkId } from '../nodes/BookmarkNode';
+import { FootnoteRefNode, $createFootnoteRefNode } from '../nodes/FootnoteRefNode';
+import { $createTableOfContentsNode } from '../nodes/TableOfContentsNode';
 import type {
+  CalloutType,
   CanonicalDocument,
   Mark,
   TextAlign,
@@ -38,8 +56,9 @@ import {
   lexicalToCanonical,
 } from '../../../features/editor/CanonicalLexicalConverter';
 import {
-  editorSupportsRichBlocks,
+  getEditorBlockCapabilities,
   markdownToLexicalBlocks,
+  type RichBlockCapabilities,
 } from '../../../features/editor/markdownToLexicalBlocks';
 import type {
   AIBlockType,
@@ -91,6 +110,20 @@ function getReferencedBlockIds(op: AIEditorOperation): string[] {
       return [op.block_id];
     case 'reorder_blocks':
       return [...op.block_ids, op.target_anchor_id];
+    case 'update_table':
+    case 'insert_link':
+    case 'toggle_checklist_item':
+      return [op.block_id];
+    case 'manage_bookmark':
+      return op.block_id ? [op.block_id] : [];
+    case 'insert_table':
+    case 'insert_special_block':
+      return op.anchor_block_id &&
+        op.anchor_block_id !== 'start' &&
+        op.anchor_block_id !== 'end' &&
+        op.anchor_block_id !== 'cursor'
+        ? [op.anchor_block_id]
+        : [];
     case 'replace_document':
     case 'clear_document':
       return [];
@@ -133,6 +166,7 @@ function convertNodeBlockType(
   node: LexicalNode,
   targetType: AIBlockType,
   supportsRichBlocks: boolean,
+  calloutType: CalloutType = 'note',
 ): ElementNode {
   if (!supportsRichBlocks && targetType !== 'paragraph') {
     const p = $createParagraphNode();
@@ -140,12 +174,19 @@ function convertNodeBlockType(
     return p;
   }
 
-  if (targetType === 'bullet' || targetType === 'number') {
+  if (targetType === 'bullet' || targetType === 'number' || targetType === 'check') {
     const listNode = $createListNode(targetType);
     if ($isListNode(node)) {
-      listNode.append(...node.getChildren());
+      const items = node.getChildren();
+      for (const it of items) {
+        if ($isListItemNode(it) && targetType === 'check' && it.getChecked() === undefined) {
+          it.setChecked(false);
+        }
+      }
+      listNode.append(...items);
     } else {
-      const li = $createListItemNode();
+      const li = $createListItemNode(targetType === 'check' ? false : undefined);
+      if (targetType === 'check') li.setChecked(false);
       const children = extractInlineChildren(node);
       if (children.length > 0) {
         li.append(...children);
@@ -157,8 +198,26 @@ function convertNodeBlockType(
     return listNode;
   }
 
+  if (targetType === 'callout') {
+    const callout = $createCalloutNode(calloutType);
+    const p = $createParagraphNode();
+    const children = extractInlineChildren(node);
+    if (children.length > 0) {
+      p.append(...children);
+    }
+    callout.append(p);
+    return callout;
+  }
+
   let newBlock: ElementNode;
-  if (targetType === 'h1' || targetType === 'h2' || targetType === 'h3') {
+  if (
+    targetType === 'h1' ||
+    targetType === 'h2' ||
+    targetType === 'h3' ||
+    targetType === 'h4' ||
+    targetType === 'h5' ||
+    targetType === 'h6'
+  ) {
     newBlock = $createHeadingNode(targetType as HeadingTagType);
   } else if (targetType === 'quote') {
     newBlock = $createQuoteNode();
@@ -184,6 +243,8 @@ function applyInlineMarksOnBlock(
   targetText: string,
   marks: Mark[],
   action: 'add' | 'remove' | 'toggle',
+  textColor?: string | null,
+  highlightColor?: string | null,
 ): boolean {
   if (!targetText) return false;
   const textNodes = collectTextNodes(blockNode);
@@ -241,9 +302,58 @@ function applyInlineMarksOnBlock(
         seg.toggleFormat(mark);
       }
     }
+    if (textColor || highlightColor) {
+      patchBlockTextStyle(seg, null, null, textColor, highlightColor);
+    }
   }
 
   return targetSegments.length > 0;
+}
+
+function applyLinkInBlock(
+  blockNode: LexicalNode,
+  targetText: string,
+  url: string,
+  title?: string,
+  supportsLinks = true,
+): boolean {
+  if (!targetText || !supportsLinks) return false;
+  const textNodes = collectTextNodes(blockNode);
+  if (textNodes.length === 0) return false;
+
+  for (const tn of textNodes) {
+    const txt = tn.getTextContent();
+    const idx = txt.indexOf(targetText);
+    if (idx === -1) continue;
+
+    // If removing link
+    if (!url.trim()) {
+      const parent = tn.getParent();
+      if ($isLinkNode(parent)) {
+        for (const c of parent.getChildren()) {
+          parent.insertBefore(c);
+        }
+        parent.remove();
+        return true;
+      }
+      return false;
+    }
+
+    let targetSeg: TextNode = tn;
+    if (idx > 0 || idx + targetText.length < txt.length) {
+      const splits: number[] = [];
+      if (idx > 0) splits.push(idx);
+      if (idx + targetText.length < txt.length) splits.push(idx + targetText.length);
+      const parts = tn.splitText(...splits);
+      targetSeg = idx > 0 ? parts[1] : parts[0];
+    }
+
+    const linkNode = $createLinkNode(url.trim(), { title: title ?? null });
+    targetSeg.replace(linkNode);
+    linkNode.append(targetSeg);
+    return true;
+  }
+  return false;
 }
 
 function applyFindAndReplaceOnNodes(
@@ -306,8 +416,10 @@ function patchBlockTextStyle(
   blockNode: LexicalNode,
   fontFamily?: string | null,
   fontSize?: string | null,
+  textColor?: string | null,
+  highlightColor?: string | null,
 ): void {
-  if (!fontFamily && !fontSize) return;
+  if (!fontFamily && !fontSize && !textColor && !highlightColor) return;
   const textNodes = collectTextNodes(blockNode);
   if (textNodes.length === 0) return;
 
@@ -328,6 +440,12 @@ function patchBlockTextStyle(
     }
     if (fontSize) {
       styleMap.set('font-size', fontSize.trim());
+    }
+    if (textColor) {
+      styleMap.set('color', textColor.trim());
+    }
+    if (highlightColor) {
+      styleMap.set('background-color', highlightColor.trim());
     }
     const serialized = Array.from(styleMap.entries())
       .map(([k, v]) => `${k}: ${v}`)
@@ -420,6 +538,18 @@ function describeOperations(commands: AIEditorOperation[], appliedCount: number)
         return `Styled "${cmd.target_text}"`;
       case 'reorder_blocks':
         return 'Reordered sections';
+      case 'insert_table':
+        return 'Inserted table';
+      case 'update_table':
+        return `Updated table (${cmd.action})`;
+      case 'manage_bookmark':
+        return `${cmd.action === 'remove' ? 'Removed' : cmd.action === 'rename' ? 'Renamed' : 'Added'} bookmark #${cmd.bookmark_id}`;
+      case 'insert_link':
+        return `Linked "${cmd.target_text}"`;
+      case 'insert_special_block':
+        return `Inserted ${cmd.kind.replace(/_/g, ' ')}`;
+      case 'toggle_checklist_item':
+        return `${cmd.checked ? 'Checked' : 'Unchecked'} checklist item`;
       case 'replace_document':
         return 'Rewrote document';
       case 'clear_document':
@@ -427,6 +557,138 @@ function describeOperations(commands: AIEditorOperation[], appliedCount: number)
     }
   }
   return `Applied ${appliedCount} AI edits`;
+}
+
+function insertNodesAtAnchor(
+  root: ElementNode,
+  newNodes: LexicalNode[],
+  anchorRaw: string | null | undefined,
+  pos: 'before' | 'after' = 'after',
+  resolveNode: (id: string) => LexicalNode | null,
+  affectedKeysSet: Set<string>,
+  idToKey: Map<string, string>,
+): void {
+  const anchor = (anchorRaw || 'end').trim();
+  const onlyChild = root.getChildrenSize() === 1 ? root.getFirstChild() : null;
+  if (
+    onlyChild &&
+    $isElementNode(onlyChild) &&
+    onlyChild.getType() === 'paragraph' &&
+    onlyChild.getTextContent().trim().length === 0
+  ) {
+    const first = newNodes[0];
+    onlyChild.replace(first);
+    affectedKeysSet.add(first.getKey());
+    let prev: LexicalNode = first;
+    for (let i = 1; i < newNodes.length; i++) {
+      prev.insertAfter(newNodes[i]);
+      prev = newNodes[i];
+      affectedKeysSet.add(prev.getKey());
+    }
+    idToKey.set('b0', first.getKey());
+    return;
+  }
+
+  if (anchor === 'start') {
+    const firstChild = root.getFirstChild();
+    if (!firstChild) {
+      for (const n of newNodes) {
+        root.append(n);
+        affectedKeysSet.add(n.getKey());
+      }
+    } else {
+      for (const n of newNodes) {
+        firstChild.insertBefore(n);
+        affectedKeysSet.add(n.getKey());
+      }
+    }
+  } else if (anchor === 'end') {
+    for (const n of newNodes) {
+      root.append(n);
+      affectedKeysSet.add(n.getKey());
+    }
+  } else if (anchor === 'cursor') {
+    const sel = $getSelection();
+    const cursorTop = $isRangeSelection(sel)
+      ? sel.anchor.getNode().getTopLevelElement()
+      : null;
+    if (cursorTop && cursorTop.isAttached()) {
+      if (pos === 'before') {
+        for (const n of newNodes) {
+          cursorTop.insertBefore(n);
+          affectedKeysSet.add(n.getKey());
+        }
+      } else {
+        let prev: LexicalNode = cursorTop;
+        for (const n of newNodes) {
+          prev.insertAfter(n);
+          prev = n;
+          affectedKeysSet.add(n.getKey());
+        }
+      }
+    } else {
+      for (const n of newNodes) {
+        root.append(n);
+        affectedKeysSet.add(n.getKey());
+      }
+    }
+  } else {
+    const target = resolveNode(anchor);
+    if (!target) {
+      for (const n of newNodes) {
+        root.append(n);
+        affectedKeysSet.add(n.getKey());
+      }
+    } else if (pos === 'before') {
+      for (const n of newNodes) {
+        target.insertBefore(n);
+        affectedKeysSet.add(n.getKey());
+      }
+    } else {
+      let prev: LexicalNode = target;
+      for (const n of newNodes) {
+        prev.insertAfter(n);
+        prev = n;
+        affectedKeysSet.add(n.getKey());
+      }
+    }
+  }
+}
+
+function buildTableFromData(
+  headers: string[],
+  rows: string[][],
+  alignments: ('left' | 'center' | 'right')[] | undefined,
+  caps: RichBlockCapabilities,
+): LexicalNode {
+  if (!caps.tables) {
+    const p = $createParagraphNode();
+    p.append($createTextNode(headers.join(' | ')));
+    return p;
+  }
+  const tableNode = $createTableNode();
+  const makeRow = (cells: string[], isHeader: boolean) => {
+    const rowNode = $createTableRowNode();
+    cells.forEach((cellText, colIdx) => {
+      const cellNode = $createTableCellNode(
+        isHeader ? TableCellHeaderStates.ROW : TableCellHeaderStates.NO_STATUS,
+      );
+      const p = $createParagraphNode();
+      const align = alignments?.[colIdx];
+      if (align) p.setFormat(align);
+      if (cellText) p.append($createTextNode(cellText));
+      cellNode.append(p);
+      rowNode.append(cellNode);
+    });
+    return rowNode;
+  };
+  if (headers.length > 0) {
+    tableNode.append(makeRow(headers, true));
+  }
+  for (const r of rows) {
+    tableNode.append(makeRow(r, false));
+  }
+  return tableNode;
 }
 
 /**
@@ -437,7 +699,8 @@ export function executeAIEditorCommands(
   payload: ExecuteAIEditorCommandsPayload,
 ): AIEditorExecutionResult {
   const beforeCanonical = lexicalToCanonical(editor);
-  const supportsRichBlocks = editorSupportsRichBlocks(editor);
+  const blockCaps = getEditorBlockCapabilities(editor);
+  const supportsRichBlocks = blockCaps.richBlocks;
 
   let appliedCount = 0;
   const affectedKeysSet = new Set<string>();
@@ -561,7 +824,7 @@ export function executeAIEditorCommands(
 
         if (op.type === 'replace_document') {
           root.clear();
-          const newNodes = markdownToLexicalBlocks(op.content_markdown, supportsRichBlocks);
+          const newNodes = markdownToLexicalBlocks(op.content_markdown, blockCaps);
           for (const n of newNodes) {
             root.append(n);
             affectedKeysSet.add(n.getKey());
@@ -598,7 +861,7 @@ export function executeAIEditorCommands(
         if (op.type === 'replace_block') {
           const target = resolveNode(op.block_id);
           if (!target) continue;
-          const newNodes = markdownToLexicalBlocks(op.content_markdown, supportsRichBlocks);
+          const newNodes = markdownToLexicalBlocks(op.content_markdown, blockCaps);
           const first = newNodes[0];
           target.replace(first);
           affectedKeysSet.add(first.getKey());
@@ -626,7 +889,7 @@ export function executeAIEditorCommands(
           const lo = Math.min(startIdx, endIdx);
           const hi = Math.max(startIdx, endIdx);
           const toRemove = children.slice(lo + 1, hi + 1);
-          const newNodes = markdownToLexicalBlocks(op.content_markdown, supportsRichBlocks);
+          const newNodes = markdownToLexicalBlocks(op.content_markdown, blockCaps);
 
           const anchor = children[lo];
           const first = newNodes[0];
@@ -648,96 +911,16 @@ export function executeAIEditorCommands(
         }
 
         if (op.type === 'insert_blocks') {
-          const newNodes = markdownToLexicalBlocks(op.content_markdown, supportsRichBlocks);
-          const anchor = (op.anchor_block_id || 'end').trim();
-          const pos = op.position || 'after';
-
-          // If the document currently consists of only a single empty paragraph, replace it directly
-          const onlyChild = root.getChildrenSize() === 1 ? root.getFirstChild() : null;
-          if (
-            onlyChild &&
-            $isElementNode(onlyChild) &&
-            onlyChild.getType() === 'paragraph' &&
-            onlyChild.getTextContent().trim().length === 0
-          ) {
-            const first = newNodes[0];
-            onlyChild.replace(first);
-            affectedKeysSet.add(first.getKey());
-            let prev: LexicalNode = first;
-            for (let i = 1; i < newNodes.length; i++) {
-              prev.insertAfter(newNodes[i]);
-              prev = newNodes[i];
-              affectedKeysSet.add(prev.getKey());
-            }
-            idToKey.set('b0', first.getKey());
-            appliedCount += 1;
-            continue;
-          }
-
-          if (anchor === 'start') {
-            const firstChild = root.getFirstChild();
-            if (!firstChild) {
-              for (const n of newNodes) {
-                root.append(n);
-                affectedKeysSet.add(n.getKey());
-              }
-            } else {
-              for (const n of newNodes) {
-                firstChild.insertBefore(n);
-                affectedKeysSet.add(n.getKey());
-              }
-            }
-          } else if (anchor === 'end') {
-            for (const n of newNodes) {
-              root.append(n);
-              affectedKeysSet.add(n.getKey());
-            }
-          } else if (anchor === 'cursor') {
-            const sel = $getSelection();
-            const cursorTop = $isRangeSelection(sel)
-              ? sel.anchor.getNode().getTopLevelElement()
-              : null;
-            if (cursorTop && cursorTop.isAttached()) {
-              if (pos === 'before') {
-                for (const n of newNodes) {
-                  cursorTop.insertBefore(n);
-                  affectedKeysSet.add(n.getKey());
-                }
-              } else {
-                let prev: LexicalNode = cursorTop;
-                for (const n of newNodes) {
-                  prev.insertAfter(n);
-                  prev = n;
-                  affectedKeysSet.add(n.getKey());
-                }
-              }
-            } else {
-              for (const n of newNodes) {
-                root.append(n);
-                affectedKeysSet.add(n.getKey());
-              }
-            }
-          } else {
-            const target = resolveNode(anchor);
-            if (!target) {
-              for (const n of newNodes) {
-                root.append(n);
-                affectedKeysSet.add(n.getKey());
-              }
-            } else if (pos === 'before') {
-              for (const n of newNodes) {
-                target.insertBefore(n);
-                affectedKeysSet.add(n.getKey());
-              }
-            } else {
-              let prev: LexicalNode = target;
-              for (const n of newNodes) {
-                prev.insertAfter(n);
-                prev = n;
-                affectedKeysSet.add(n.getKey());
-              }
-            }
-          }
+          const newNodes = markdownToLexicalBlocks(op.content_markdown, blockCaps);
+          insertNodesAtAnchor(
+            root,
+            newNodes,
+            op.anchor_block_id,
+            op.position || 'after',
+            resolveNode,
+            affectedKeysSet,
+            idToKey,
+          );
           appliedCount += 1;
           continue;
         }
@@ -793,14 +976,32 @@ export function executeAIEditorCommands(
                 node,
                 op.block_type,
                 supportsRichBlocks,
+                op.callout_type || 'note',
               );
               node.replace(converted);
               activeNode = converted;
               idToKey.set(bid, converted.getKey());
+            } else if (op.callout_type && $isCalloutNode(activeNode)) {
+              activeNode.setCalloutType(op.callout_type);
             }
 
             if (op.alignment && $isElementNode(activeNode)) {
               activeNode.setFormat(op.alignment as TextAlign);
+            }
+
+            if (typeof op.indent === 'number' && $isElementNode(activeNode)) {
+              activeNode.setIndent(Math.max(0, Math.min(6, op.indent)));
+            }
+
+            if (typeof op.line_height === 'number' && $isElementNode(activeNode) && typeof activeNode.setStyle === 'function') {
+              activeNode.setStyle(`line-height: ${op.line_height};`);
+            }
+
+            if (op.clear_formatting) {
+              for (const tn of collectTextNodes(activeNode)) {
+                tn.setFormat(0);
+                tn.setStyle('');
+              }
             }
 
             if (op.font_family || op.font_size) {
@@ -822,9 +1023,257 @@ export function executeAIEditorCommands(
             op.target_text,
             op.marks,
             op.action || 'toggle',
+            op.text_color,
+            op.highlight_color,
           );
           if (ok) {
             affectedKeysSet.add(node.getKey());
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        if (op.type === 'insert_table') {
+          const tableNode = buildTableFromData(
+            op.headers || [],
+            op.rows || [],
+            op.alignments,
+            blockCaps,
+          );
+          insertNodesAtAnchor(
+            root,
+            [tableNode],
+            op.anchor_block_id,
+            op.position || 'after',
+            resolveNode,
+            affectedKeysSet,
+            idToKey,
+          );
+          appliedCount += 1;
+          continue;
+        }
+
+        if (op.type === 'update_table') {
+          const tbl = resolveNode(op.block_id);
+          if (!tbl || !$isTableNode(tbl)) continue;
+          const rows = tbl.getChildren().filter($isTableRowNode);
+          let modified = false;
+
+          if (op.action === 'set_cell' && op.row_index !== undefined && op.col_index !== undefined) {
+            const targetRow = rows[op.row_index];
+            const targetCell = targetRow?.getChildAtIndex(op.col_index);
+            if ($isTableCellNode(targetCell)) {
+              targetCell.clear();
+              const p = $createParagraphNode();
+              if (op.cell_value) p.append($createTextNode(op.cell_value));
+              targetCell.append(p);
+              modified = true;
+            }
+          } else if (op.action === 'add_row') {
+            const colCount = rows[0]?.getChildrenSize() || op.row_values?.length || 1;
+            const newRow = $createTableRowNode();
+            for (let c = 0; c < colCount; c++) {
+              const cell = $createTableCellNode(TableCellHeaderStates.NO_STATUS);
+              const p = $createParagraphNode();
+              const val = op.row_values?.[c];
+              if (val) p.append($createTextNode(val));
+              cell.append(p);
+              newRow.append(cell);
+            }
+            const idx = op.row_index;
+            if (typeof idx === 'number' && idx >= 0 && idx < rows.length) {
+              rows[idx].insertBefore(newRow);
+            } else {
+              tbl.append(newRow);
+            }
+            modified = true;
+          } else if (op.action === 'delete_row' && op.row_index !== undefined) {
+            const r = rows[op.row_index];
+            if (r && rows.length > 1) {
+              r.remove();
+              modified = true;
+            }
+          } else if (op.action === 'add_column') {
+            rows.forEach((row, rIdx) => {
+              const isHeader = rIdx === 0;
+              const cell = $createTableCellNode(
+                isHeader ? TableCellHeaderStates.ROW : TableCellHeaderStates.NO_STATUS,
+              );
+              const p = $createParagraphNode();
+              const val = isHeader ? op.col_header : op.col_values?.[rIdx - 1];
+              if (val) p.append($createTextNode(val));
+              cell.append(p);
+              row.append(cell);
+            });
+            modified = true;
+          } else if (op.action === 'delete_column' && op.col_index !== undefined) {
+            const colIdx = op.col_index;
+            if ((rows[0]?.getChildrenSize() || 0) > 1) {
+              for (const row of rows) {
+                const cell = row.getChildAtIndex(colIdx);
+                if (cell) cell.remove();
+              }
+              modified = true;
+            }
+          } else if (op.action === 'set_alignment' && op.col_index !== undefined && op.alignment) {
+            for (const row of rows) {
+              const cell = row.getChildAtIndex(op.col_index);
+              if ($isTableCellNode(cell)) {
+                for (const inner of cell.getChildren()) {
+                  if ($isElementNode(inner)) inner.setFormat(op.alignment);
+                }
+              }
+            }
+            modified = true;
+          }
+
+          if (modified) {
+            affectedKeysSet.add(tbl.getKey());
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        if (op.type === 'manage_bookmark') {
+          if (!blockCaps.bookmarks) continue;
+          const cleanId = slugifyBookmarkId(op.bookmark_id);
+          if (op.action === 'add') {
+            const target = op.block_id ? resolveNode(op.block_id) : root.getFirstChild();
+            if (target && $isElementNode(target)) {
+              const bm = $createBookmarkNode({ id: cleanId, label: op.label || op.bookmark_id });
+              const firstChild = target.getFirstChild();
+              if (firstChild) firstChild.insertBefore(bm);
+              else target.append(bm);
+              affectedKeysSet.add(target.getKey());
+              appliedCount += 1;
+            }
+          } else if (op.action === 'remove') {
+            let removed = false;
+            for (const bm of $nodesOfType(BookmarkNode)) {
+              if (bm.getBookmarkId() === cleanId || bm.getBookmarkId() === op.bookmark_id) {
+                const parent = bm.getTopLevelElement();
+                bm.remove();
+                if (parent) affectedKeysSet.add(parent.getKey());
+                removed = true;
+              }
+            }
+            if (removed) appliedCount += 1;
+          } else if (op.action === 'rename') {
+            let renamed = false;
+            const nextId = slugifyBookmarkId(op.new_bookmark_id || op.label || cleanId);
+            for (const bm of $nodesOfType(BookmarkNode)) {
+              if (bm.getBookmarkId() === cleanId || bm.getBookmarkId() === op.bookmark_id) {
+                bm.setBookmark(nextId, op.label || bm.getLabel());
+                const parent = bm.getTopLevelElement();
+                if (parent) affectedKeysSet.add(parent.getKey());
+                renamed = true;
+              }
+            }
+            if (renamed) appliedCount += 1;
+          }
+          continue;
+        }
+
+        if (op.type === 'insert_link') {
+          const target = resolveNode(op.block_id);
+          if (!target) continue;
+          const ok = applyLinkInBlock(
+            target,
+            op.target_text,
+            op.url,
+            op.title,
+            blockCaps.links,
+          );
+          if (ok) {
+            affectedKeysSet.add(target.getKey());
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        if (op.type === 'insert_special_block') {
+          if (op.kind === 'footnote') {
+            if (!blockCaps.footnotes) continue;
+            const target = op.block_id
+              ? resolveNode(op.block_id)
+              : op.anchor_block_id
+                ? resolveNode(op.anchor_block_id)
+                : root.getLastChild();
+            if (target && $isElementNode(target)) {
+              const existingIds = new Set(
+                $nodesOfType(FootnoteRefNode).map((n) => n.getFootnoteId()),
+              );
+              const fnId = op.footnote_id || String(existingIds.size + 1);
+              const fn = $createFootnoteRefNode({
+                id: fnId,
+                content: op.content_markdown || '',
+              });
+              target.append(fn);
+              affectedKeysSet.add(target.getKey());
+              appliedCount += 1;
+            }
+            continue;
+          }
+
+          let specialNode: LexicalNode | null = null;
+          if (op.kind === 'horizontal_rule') {
+            specialNode = blockCaps.hr
+              ? $createHorizontalRuleNode()
+              : (() => {
+                  const p = $createParagraphNode();
+                  p.append($createTextNode('---'));
+                  return p;
+                })();
+          } else if (op.kind === 'page_break') {
+            specialNode = blockCaps.pageBreaks
+              ? $createPageBreakNode()
+              : (() => {
+                  const p = $createParagraphNode();
+                  p.append($createTextNode('---'));
+                  return p;
+                })();
+          } else if (op.kind === 'table_of_contents') {
+            specialNode = blockCaps.toc
+              ? $createTableOfContentsNode(6)
+              : $createParagraphNode();
+          } else if (op.kind === 'callout') {
+            if (blockCaps.callouts) {
+              const callout = $createCalloutNode(op.callout_type || 'note');
+              const inner = op.content_markdown
+                ? markdownToLexicalBlocks(op.content_markdown, blockCaps)
+                : [$createParagraphNode()];
+              for (const n of inner) callout.append(n);
+              specialNode = callout;
+            } else {
+              const q = $createQuoteNode();
+              q.append($createTextNode(op.content_markdown || ''));
+              specialNode = q;
+            }
+          }
+
+          if (specialNode) {
+            insertNodesAtAnchor(
+              root,
+              [specialNode],
+              op.anchor_block_id,
+              op.position || 'after',
+              resolveNode,
+              affectedKeysSet,
+              idToKey,
+            );
+            appliedCount += 1;
+          }
+          continue;
+        }
+
+        if (op.type === 'toggle_checklist_item') {
+          const listNode = resolveNode(op.block_id);
+          if (!listNode || !$isListNode(listNode)) continue;
+          const items = listNode.getChildren().filter($isListItemNode);
+          const item = items[op.item_index];
+          if (item) {
+            item.setChecked(Boolean(op.checked));
+            affectedKeysSet.add(listNode.getKey());
             appliedCount += 1;
           }
           continue;

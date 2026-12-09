@@ -185,7 +185,7 @@ def sanitize_tool_arguments(
     """Deterministic hygiene filter for content-bearing AI editor & file write tool calls."""
     cleaned_args = copy.deepcopy(args)
 
-    if tool_name in ("insert_blocks", "replace_block", "replace_block_range", "replace_document", "create_file"):
+    if tool_name in ("insert_blocks", "replace_block", "replace_block_range", "replace_document", "create_file", "insert_special_block"):
         if (
             tool_name == "create_file"
             and user_prompt.strip()

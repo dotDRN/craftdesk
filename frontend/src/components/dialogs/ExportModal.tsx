@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download, FileText, Printer, X } from 'lucide-react';
 import { formatRegistry } from '../../features/formats/FormatRegistry';
 import type { CanonicalDocument } from '../../features/formats/CanonicalDocument';
+import { analyzeExportFidelity } from '../../features/formats/ExportFidelityAnalyzer';
 import { browserFileSystemAdapter } from '../../core/filesystem/BrowserFileSystemAdapter';
 import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
@@ -125,6 +126,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         : fileName || 'Untitled';
 
     const selectedOption = EXPORT_OPTIONS.find((o) => o.id === selectedId) ?? EXPORT_OPTIONS[0];
+    const fidelityReport = analyzeExportFidelity(canonicalContent, selectedId);
 
     const handleConfirmExport = async () => {
         if (!canonicalContent) {
@@ -305,6 +307,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                         );
                     })}
                 </div>
+
+                {fidelityReport.notes.length > 0 && (
+                    <div
+                        data-testid="export-fidelity-notice"
+                        className="mb-3 p-2.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] space-y-1"
+                    >
+                        <div className="font-semibold text-[var(--text-primary)]">
+                            Format Compatibility ({fidelityReport.level})
+                        </div>
+                        {fidelityReport.notes.map((note, idx) => (
+                            <p key={idx}>{note}</p>
+                        ))}
+                    </div>
+                )}
 
                 {error && (
                     <div

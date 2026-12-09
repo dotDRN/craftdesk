@@ -1,6 +1,6 @@
 import re
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 PROTECTED_DIR_NAMES = {".git", ".studio", "node_modules"}
@@ -90,7 +90,21 @@ class FindAndReplaceArgs(BaseModel):
 class FormatBlocksArgs(BaseModel):
     block_ids: List[str] = Field(..., min_length=1, description="Block IDs to format.")
     block_type: Optional[
-        Literal["paragraph", "h1", "h2", "h3", "quote", "bullet", "number", "code"]
+        Literal[
+            "paragraph",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "quote",
+            "bullet",
+            "number",
+            "check",
+            "code",
+            "callout",
+        ]
     ] = Field(None, description="Target block style.")
     alignment: Optional[Literal["left", "center", "right", "justify"]] = Field(
         None, description="Optional text alignment."
@@ -100,6 +114,18 @@ class FormatBlocksArgs(BaseModel):
     )
     font_size: Optional[str] = Field(
         None, description="Optional font size in points, e.g. '11pt', '14pt', '18pt', '24pt'."
+    )
+    callout_type: Optional[Literal["note", "tip", "important", "warning", "caution"]] = Field(
+        None, description="Callout variant when block_type is 'callout'."
+    )
+    indent: Optional[int] = Field(
+        None, ge=0, le=8, description="Optional block indentation level (0–8)."
+    )
+    line_height: Optional[float] = Field(
+        None, ge=1.0, le=3.0, description="Optional line spacing multiplier (e.g. 1.15, 1.5, 2.0)."
+    )
+    clear_formatting: Optional[bool] = Field(
+        None, description="Reset custom inline formatting and block styling."
     )
 
     @field_validator("font_family", mode="before")
@@ -143,10 +169,111 @@ class FormatBlocksArgs(BaseModel):
 class FormatInlineArgs(BaseModel):
     block_id: str = Field(..., min_length=2, description="Target block ID.")
     target_text: str = Field(..., min_length=1, description="Exact text inside the block to style.")
-    marks: List[Literal["bold", "italic", "underline", "strikethrough", "code"]] = Field(
-        ..., min_length=1, description="Inline formatting marks to apply."
-    )
+    marks: List[
+        Literal[
+            "bold",
+            "italic",
+            "underline",
+            "strikethrough",
+            "code",
+            "subscript",
+            "superscript",
+            "highlight",
+        ]
+    ] = Field(default_factory=list, description="Inline formatting marks to apply.")
     action: Literal["add", "remove", "toggle"] = Field("add", description="Mark operation.")
+    text_color: Optional[str] = Field(
+        None, description="Optional CSS/hex text color (e.g. '#dc2626') or empty to clear."
+    )
+    highlight_color: Optional[str] = Field(
+        None, description="Optional CSS/hex background highlight color (e.g. '#fef08a') or empty to clear."
+    )
+
+    @model_validator(mode="after")
+    def _ensure_some_format(self) -> "FormatInlineArgs":
+        if not self.marks and self.text_color is None and self.highlight_color is None:
+            raise ValueError("Provide at least one mark, text_color, or highlight_color.")
+        return self
+
+
+class InsertTableArgs(BaseModel):
+    anchor_block_id: Optional[str] = Field(
+        "end", description="Target block_id, 'start', 'end', or 'cursor'."
+    )
+    position: Literal["before", "after"] = Field("after", description="Insert relative to anchor.")
+    headers: List[str] = Field(..., min_length=1, description="Column header labels.")
+    rows: List[List[str]] = Field(
+        default_factory=list, description="Table body rows; each row matches headers length."
+    )
+    alignments: Optional[List[Literal["left", "center", "right"]]] = Field(
+        None, description="Optional per-column horizontal alignments."
+    )
+
+
+class UpdateTableArgs(BaseModel):
+    block_id: str = Field(..., min_length=2, description="Target table block ID (e.g. 'b2').")
+    action: Literal[
+        "set_cell",
+        "add_row",
+        "delete_row",
+        "add_column",
+        "delete_column",
+        "set_alignment",
+    ] = Field(..., description="Table mutation operation.")
+    row_index: Optional[int] = Field(None, ge=0, description="Zero-based row index (0 = header row).")
+    col_index: Optional[int] = Field(None, ge=0, description="Zero-based column index.")
+    cell_value: Optional[str] = Field(None, description="New cell text for set_cell.")
+    row_values: Optional[List[str]] = Field(None, description="Cell values for add_row.")
+    col_header: Optional[str] = Field(None, description="Header text for add_column.")
+    col_values: Optional[List[str]] = Field(None, description="Body cell values for add_column.")
+    alignment: Optional[Literal["left", "center", "right"]] = Field(
+        None, description="Column alignment for set_alignment."
+    )
+
+
+class ManageBookmarkArgs(BaseModel):
+    action: Literal["add", "remove", "rename"] = Field(..., description="Bookmark operation.")
+    bookmark_id: str = Field(..., min_length=1, description="Slug ID of the bookmark (e.g. 'sec-overview').")
+    block_id: Optional[str] = Field(None, description="Target block ID when adding a bookmark.")
+    label: Optional[str] = Field(None, description="Human-readable label for the bookmark.")
+    new_bookmark_id: Optional[str] = Field(None, description="New bookmark slug when renaming.")
+
+
+class InsertLinkArgs(BaseModel):
+    block_id: str = Field(..., min_length=2, description="Target block ID containing target_text.")
+    target_text: str = Field(..., min_length=1, description="Exact substring inside block_id to link.")
+    url: str = Field(..., min_length=1, description="URL (https://...) or internal bookmark '#slug'.")
+    title: Optional[str] = Field(None, description="Optional link tooltip title.")
+
+
+class InsertSpecialBlockArgs(BaseModel):
+    kind: Literal[
+        "horizontal_rule",
+        "page_break",
+        "table_of_contents",
+        "callout",
+        "footnote",
+    ] = Field(..., description="Kind of special block or inline footnote to insert.")
+    anchor_block_id: Optional[str] = Field(
+        "end", description="Target block_id, 'start', 'end', or 'cursor'."
+    )
+    position: Literal["before", "after"] = Field("after", description="Insert relative to anchor.")
+    callout_type: Optional[Literal["note", "tip", "important", "warning", "caution"]] = Field(
+        None, description="Callout variant when kind='callout'."
+    )
+    content_markdown: Optional[str] = Field(
+        None, description="Body markdown for kind='callout' or footnote note text for kind='footnote'."
+    )
+    footnote_id: Optional[str] = Field(None, description="Optional footnote identifier (e.g. '1').")
+    block_id: Optional[str] = Field(
+        None, description="Target block ID for attaching an inline footnote reference."
+    )
+
+
+class ToggleChecklistItemArgs(BaseModel):
+    block_id: str = Field(..., min_length=2, description="Target checklist block ID.")
+    item_index: int = Field(..., ge=0, description="Zero-based index of item inside the checklist.")
+    checked: bool = Field(..., description="Target checked state.")
 
 
 class ReorderBlocksArgs(BaseModel):
@@ -175,6 +302,10 @@ class ReadDocumentBlocksArgs(BaseModel):
 
 class SearchDocumentArgs(BaseModel):
     query: str = Field(..., min_length=1, description="Text or keyword to search in active document.")
+
+
+class ListBookmarksArgs(BaseModel):
+    pass
 
 
 # ---------------------------------------------------------------------------

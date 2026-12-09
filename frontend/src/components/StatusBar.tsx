@@ -2,7 +2,8 @@ import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useProviderStore } from '../store/useProviderStore';
 import { useUIStore } from '../stores/useUIStore';
-import type { ElementNode, TextNode } from '../features/formats/CanonicalDocument';
+import { extractNodeText, type CanonicalNode } from '../features/formats/CanonicalDocument';
+import { DocumentStatsModal } from './dialogs/DocumentStatsModal';
 import {
   CheckCircle,
   Save,
@@ -12,16 +13,8 @@ import {
   ChevronUp,
 } from 'lucide-react';
 
-const extractText = (nodes: (TextNode | ElementNode)[]): string => {
-  let text = '';
-  for (const node of nodes) {
-    if (node.type === 'text') {
-      text += node.text;
-    } else if ('children' in node && Array.isArray(node.children)) {
-      text += extractText(node.children) + ' ';
-    }
-  }
-  return text;
+const extractText = (nodes: CanonicalNode[]): string => {
+  return nodes.map(extractNodeText).filter(Boolean).join(' ');
 };
 
 const ZOOM_OPTIONS = [90, 100, 110, 125];
@@ -41,10 +34,24 @@ export const StatusBar: React.FC = () => {
   } = useUIStore();
 
   const [isZoomMenuOpen, setIsZoomMenuOpen] = useState(false);
+  const [isStatsOpen, setIsStatsOpen] = useState(false);
   const zoomMenuRef = useRef<HTMLDivElement>(null);
 
   const activeFile = openTabs.find((tab) => tab.path === activeTabPath);
   const activeProvider = providers.find((p) => p.is_active);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') {
+        if (activeFile) {
+          e.preventDefault();
+          setIsStatsOpen((prev) => !prev);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeFile]);
 
   // Close zoom menu on outside click or Escape
   useEffect(() => {
@@ -125,7 +132,13 @@ export const StatusBar: React.FC = () => {
         className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]"
       >
         {activeFile && (
-          <>
+          <button
+            type="button"
+            data-testid="status-open-stats-btn"
+            onClick={() => setIsStatsOpen(true)}
+            title="Click for detailed document statistics (Ctrl+Shift+C)"
+            className="flex items-center gap-2 hover:text-[var(--text-primary)] px-1.5 py-0.5 rounded hover:bg-[var(--accent-subtle)] transition-colors cursor-pointer"
+          >
             <span data-testid="status-word-count" className="hidden sm:inline">
               {wordCount.toLocaleString()} {wordCount === 1 ? 'word' : 'words'}
             </span>
@@ -145,7 +158,7 @@ export const StatusBar: React.FC = () => {
                 </span>
               </>
             )}
-          </>
+          </button>
         )}
       </div>
 
@@ -259,6 +272,15 @@ export const StatusBar: React.FC = () => {
           )}
         </div>
       </div>
+
+      {activeFile && (
+        <DocumentStatsModal
+          isOpen={isStatsOpen}
+          fileName={activeFile.name}
+          canonicalContent={activeFile.canonicalContent}
+          onClose={() => setIsStatsOpen(false)}
+        />
+      )}
     </footer>
   );
 };

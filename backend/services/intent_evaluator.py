@@ -76,10 +76,12 @@ CLEAR_DOCUMENT_REGEX = re.compile(
 FORMAT_ACTION_REGEX = re.compile(
     r"\b(?:"
     r"format(?:ting|ted|s)?|reformat(?:ting)?|fonts?|font\s+sizes?|typograph\w*|styl(?:e|es|ing)|layout|visual\s+hierarchy|"
-    r"bold|italic|italicize|underline|strikethrough|headings?\s*[123]?|subheadings?|h[123]|"
+    r"bold|italic|italicize|underline|strikethrough|subscript|superscript|highlight(?:ing|ed)?|"
+    r"(?:text\s+|font\s+)?color(?:s|ed)?|line\s+spacing|indent(?:ation|ed)?|clear\s+formatting|"
+    r"headings?\s*[1-6]?|subheadings?|h[1-6]|"
     r"align(?:ment)?(?:\s*(?:left|center|right|justify))?|center(?:ed)?|justify|"
     r"georgia|garamond|inter|jetbrains\s*mono|monospace|serif|sans|"
-    r"bullet(?:ed)?\s+list|numbered\s+list|convert\s+to\s+(?:heading|list|quote|paragraph)|"
+    r"bullet(?:ed)?\s+list|numbered\s+list|checklist|callout|convert\s+to\s+(?:heading|list|checklist|callout|quote|paragraph)|"
     r"(?:8|9|10|11|12|14|16|18|20|24|28|32|36)\s*pt|"
     r"look\s+(?:better|cleaner|nicer|professional|polished)"
     r")\b",
@@ -106,6 +108,8 @@ EDIT_EXISTING_REGEX = re.compile(
     r"\b(?:"
     r"change|modify|update|edit|rewrite|rephrase|revise|fix|correct|improve|polish|"
     r"shorten|tighten|condense|punchier|punchy|replace|delete|remove|cut|trim|"
+    r"toggle|check\s+off|uncheck|link\b|"
+    r"(?:update|edit|modify|add|delete|remove)\s+(?:a\s+|the\s+)?(?:row|column|cell|table|bookmark)|"
     r"make\s+(?:it|this|the\s+\w+|b\d+)\s+(?:more|less|shorter|longer|clearer|formal|casual|concise|punchier|better)"
     r")\b",
     re.IGNORECASE,
@@ -113,9 +117,10 @@ EDIT_EXISTING_REGEX = re.compile(
 
 INSERT_NEW_REGEX = re.compile(
     r"\b(?:"
-    r"add|append|insert|include|continue|draft|compose|write\s+(?:a|an|the|some)?\s*"
-    r"(?:summary|conclusion|intro|introduction|section|paragraph|outline|list|bullets|notes|overview)|"
-    r"summarize|summarise|at\s+the\s+end|at\s+the\s+start|at\s+cursor|below\s+(?:this|paragraph|b\d+)"
+    r"add|append|insert|include|continue|draft|compose|create\s+(?:a|an|the)?\s*(?:table|checklist|callout|bookmark|toc|table\s+of\s+contents)|"
+    r"write\s+(?:a|an|the|some)?\s*(?:summary|conclusion|intro|introduction|section|paragraph|outline|list|bullets|notes|overview|table|checklist|callout)|"
+    r"summarize|summarise|at\s+the\s+end|at\s+the\s+start|at\s+cursor|below\s+(?:this|paragraph|b\d+)|"
+    r"(?:insert|add)\s+(?:a|an|the)?\s*(?:table|bookmark|hyperlink|link|checklist|checkbox|to-?do|callout|footnote|divider|horizontal\s+rule|page\s+break|table\s+of\s+contents|toc)"
     r")\b",
     re.IGNORECASE,
 )
@@ -212,7 +217,11 @@ def _tools_for_action(
     is_large_doc: bool,
 ) -> Tuple[List[str], List[str], bool]:
     """Maps intent action_kind + scope to (preferred_tools, tool_categories, requires_write_tool)."""
-    read_tools = ["read_document_blocks", "search_document"] if is_large_doc else []
+    read_tools = (
+        ["read_document_blocks", "search_document", "list_bookmarks"]
+        if is_large_doc
+        else ["list_bookmarks"]
+    )
 
     if action_kind == "read_only_qa":
         return [], ["editor_read", "file_read"], False
@@ -233,7 +242,7 @@ def _tools_for_action(
 
     if action_kind == "edit_existing":
         if target_scope == "selection" or has_selection:
-            preferred = ["replace_selection", "replace_block", "format_inline"]
+            preferred = ["replace_selection", "replace_block", "format_inline", "insert_link"]
         else:
             preferred = [
                 "replace_block",
@@ -241,11 +250,23 @@ def _tools_for_action(
                 "find_and_replace",
                 "delete_blocks",
                 "reorder_blocks",
+                "update_table",
+                "manage_bookmark",
+                "insert_link",
+                "toggle_checklist_item",
             ]
         return preferred + read_tools, ["editor_write", "editor_read"], True
 
     if action_kind == "insert_new":
-        preferred = ["insert_blocks", "replace_block", "replace_document"]
+        preferred = [
+            "insert_blocks",
+            "insert_table",
+            "insert_special_block",
+            "manage_bookmark",
+            "insert_link",
+            "replace_block",
+            "replace_document",
+        ]
         return preferred + read_tools, ["editor_write", "editor_read"], True
 
     if action_kind == "file_manage":
@@ -274,6 +295,12 @@ def _tools_for_action(
             "replace_block",
             "replace_block_range",
             "insert_blocks",
+            "insert_table",
+            "update_table",
+            "manage_bookmark",
+            "insert_link",
+            "insert_special_block",
+            "toggle_checklist_item",
             "format_blocks",
             "format_inline",
             "delete_blocks",
@@ -526,7 +553,9 @@ class IntentEvaluator:
                     re.IGNORECASE,
                 )
             )
-            if is_explicit_file_cmd and not is_attachment_summarize:
+            if is_explicit_file_cmd and not is_attachment_summarize and not re.search(
+                r"\bbookmarks?\b", clean, re.IGNORECASE
+            ):
                 wants_compound_doc_edit = bool(
                     re.search(
                         r"\band\s+(?:also\s+)?(?:write|edit|rewrite|summarize|add\s+(?:a\s+)?(?:paragraph|section|content|text)|insert)\b",
@@ -560,7 +589,7 @@ class IntentEvaluator:
         # 4. Format-only (e.g. "Improve the formatting", "Make the title Heading 1 in Georgia 18pt centered")
         non_format_content_verb = bool(
             re.search(
-                r"\b(?:write|summarize|summarise|draft|add\s+(?:a|an|the|some|more)|insert|append|continue|rewrite|rephrase|expand|condense|shorten|delete|remove|replace)\b",
+                r"\b(?:write|summarize|summarise|draft|add\s+(?:a|an|the|some|more)|insert|append|continue|rewrite|rephrase|expand|condense|shorten|delete|remove|replace|toggle|check\s+off|uncheck)\b",
                 clean,
                 re.IGNORECASE,
             )

@@ -13,6 +13,16 @@ import { HeadingNode, QuoteNode, $isHeadingNode, $isQuoteNode } from '@lexical/r
 import { ListNode, ListItemNode, $isListNode } from '@lexical/list';
 import { CodeNode, CodeHighlightNode } from '@lexical/code';
 import { AutoLinkNode, LinkNode } from '@lexical/link';
+import { TableNode, TableRowNode, TableCellNode, $isTableNode } from '@lexical/table';
+import { HorizontalRuleNode } from '@lexical/react/LexicalHorizontalRuleNode';
+import { CalloutNode, $isCalloutNode } from '../nodes/CalloutNode';
+import { PageBreakNode, $isPageBreakNode } from '../nodes/PageBreakNode';
+import { BookmarkNode } from '../nodes/BookmarkNode';
+import { FootnoteRefNode } from '../nodes/FootnoteRefNode';
+import { TableOfContentsNode, $isTableOfContentsNode } from '../nodes/TableOfContentsNode';
+import { ImageNode } from '../nodes/ImageNode';
+import { MarkdownFormatAdapter } from '../../../features/formats/adapters/MarkdownFormatAdapter';
+import { DocxFormatAdapter } from '../../../features/formats/adapters/DocxFormatAdapter';
 import {
   EXECUTE_AI_EDITOR_COMMANDS,
   RESTORE_AI_SNAPSHOT_COMMAND,
@@ -35,6 +45,16 @@ function setupEditor(paragraphs: string[]) {
       CodeHighlightNode,
       AutoLinkNode,
       LinkNode,
+      TableNode,
+      TableRowNode,
+      TableCellNode,
+      HorizontalRuleNode,
+      CalloutNode,
+      PageBreakNode,
+      BookmarkNode,
+      FootnoteRefNode,
+      TableOfContentsNode,
+      ImageNode,
     ],
     onError: (err) => {
       throw err;
@@ -316,5 +336,172 @@ describe('AIEditorCommands & CanonicalPatchApplier', () => {
       expect($getRoot().getChildren()).toHaveLength(4);
       expect($getRoot().getChildren()[0].getTextContent()).toBe('The Harbor Incident');
     });
+  });
+
+  it('executes Phase 5 rich tool commands in live Lexical and CanonicalDocument with round-trip export fidelity', async () => {
+    const snap = captureDocumentBlocks(editor, 1);
+    let result: any;
+
+    editor.dispatchCommand(EXECUTE_AI_EDITOR_COMMANDS, {
+      blockSnapshot: snap.blocks,
+      commands: [
+        {
+          type: 'insert_table',
+          anchor_block_id: 'b0',
+          position: 'after',
+          headers: ['Item', 'Status'],
+          rows: [['Auth', 'Ready']],
+          alignments: ['left', 'center'],
+        },
+        {
+          type: 'manage_bookmark',
+          action: 'add',
+          block_id: 'b0',
+          bookmark_id: 'sec-harbor',
+          label: 'Harbor Section',
+        },
+        {
+          type: 'insert_link',
+          block_id: 'b1',
+          target_text: 'burned manifest',
+          url: '#sec-harbor',
+        },
+        {
+          type: 'insert_special_block',
+          anchor_block_id: 'end',
+          position: 'after',
+          kind: 'callout',
+          callout_type: 'warning',
+          content_markdown: 'Check anchor integrity.',
+        },
+        {
+          type: 'insert_special_block',
+          anchor_block_id: 'end',
+          position: 'after',
+          kind: 'page_break',
+        },
+        {
+          type: 'insert_special_block',
+          anchor_block_id: 'end',
+          position: 'after',
+          kind: 'table_of_contents',
+        },
+        {
+          type: 'insert_special_block',
+          block_id: 'b1',
+          kind: 'footnote',
+          footnote_id: 'fn1',
+          content_markdown: 'Recorded at Pier 9.',
+        },
+        {
+          type: 'format_blocks',
+          block_ids: ['b0'],
+          block_type: 'h4',
+          line_height: 1.5,
+        },
+        {
+          type: 'format_inline',
+          block_id: 'b1',
+          target_text: 'Mara',
+          marks: ['highlight', 'superscript'],
+          text_color: '#dc2626',
+          highlight_color: '#fef08a',
+        },
+      ],
+      onResult: (res) => {
+        result = res;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.appliedCount).toBe(9);
+
+    editor.getEditorState().read(() => {
+      const children = $getRoot().getChildren();
+      expect($isHeadingNode(children[0])).toBe(true);
+      expect((children[0] as any).getTag()).toBe('h4');
+      expect($isTableNode(children[1])).toBe(true);
+      expect(children.some((n) => $isCalloutNode(n))).toBe(true);
+      expect(children.some((n) => $isPageBreakNode(n))).toBe(true);
+      expect(children.some((n) => $isTableOfContentsNode(n))).toBe(true);
+    });
+
+    const postSnap = captureDocumentBlocks(editor, 2);
+    expect(postSnap.bookmarks.some((b) => b.id === 'sec-harbor')).toBe(true);
+    expect(postSnap.documentStyle.has_tables).toBe(true);
+
+    // Now test update_table & bookmark rename on updated snapshot
+    const tableBlock = postSnap.blocks.find((b) => b.type === 'table');
+    expect(tableBlock).toBeDefined();
+    let tableUpdRes: any;
+    editor.dispatchCommand(EXECUTE_AI_EDITOR_COMMANDS, {
+      blockSnapshot: postSnap.blocks,
+      commands: [
+        {
+          type: 'update_table',
+          block_id: tableBlock!.id,
+          action: 'add_row',
+          row_values: ['Billing', 'Pending'],
+        },
+        {
+          type: 'update_table',
+          block_id: tableBlock!.id,
+          action: 'set_cell',
+          row_index: 1,
+          col_index: 1,
+          cell_value: 'Verified',
+        },
+        {
+          type: 'manage_bookmark',
+          action: 'rename',
+          bookmark_id: 'sec-harbor',
+          new_bookmark_id: 'sec-harbor-v2',
+          label: 'Harbor V2',
+        },
+      ],
+      onResult: (res) => {
+        tableUpdRes = res;
+      },
+    });
+    expect(tableUpdRes.ok).toBe(true);
+    expect(tableUpdRes.appliedCount).toBe(3);
+
+    const updatedSnap = captureDocumentBlocks(editor, 3);
+    expect(updatedSnap.bookmarks.some((b) => b.id === 'sec-harbor-v2')).toBe(true);
+    expect(updatedSnap.blocks.find((b) => b.type === 'table')?.markdown).toContain('Verified');
+    expect(updatedSnap.blocks.find((b) => b.type === 'table')?.markdown).toContain('Billing');
+
+    // Canonical patch applier (used in Review-First & edit_other_file) + MD/DOCX export
+    const initialCanonical = lexicalToCanonical(editor);
+    const patched = await applyOperationsToCanonical(initialCanonical, [
+      {
+        type: 'insert_blocks',
+        anchor_block_id: 'end',
+        position: 'after',
+        content_markdown: '- [ ] Finalize dispatch',
+      },
+    ]);
+    const listIdx = patched.document.children.findIndex((n) => n.type === 'list');
+    expect(listIdx).toBeGreaterThanOrEqual(0);
+    const toggled = await applyOperationsToCanonical(patched.document, [
+      {
+        type: 'toggle_checklist_item',
+        block_id: `b${listIdx}`,
+        item_index: 0,
+        checked: true,
+      },
+    ]);
+    expect(toggled.appliedCount).toBe(1);
+
+    const mdOut = String(await new MarkdownFormatAdapter().export(toggled.document));
+    expect(mdOut).toContain('sec-harbor-v2');
+    expect(mdOut).toContain('| Item | Status |');
+    expect(mdOut).toContain('> [!WARNING]');
+    expect(mdOut).toContain('<!-- pagebreak -->');
+    expect(mdOut).toContain('- [x] Finalize dispatch');
+
+    const docxOut = await new DocxFormatAdapter().export(toggled.document);
+    expect(docxOut).toBeInstanceOf(Uint8Array);
+    expect(docxOut.byteLength).toBeGreaterThan(500);
   });
 });
