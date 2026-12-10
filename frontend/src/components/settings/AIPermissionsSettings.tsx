@@ -57,13 +57,14 @@ const FILE_DOMAIN_ROWS: Array<{
 }> = [
   {
     domain: 'fileCreateAndOpen',
-    label: 'Create & Open Files / Folders',
-    description: 'Create new chapters, notes, folders, duplicate files, and open tabs in the editor.',
+    label: 'Create, Convert & Open Files / Folders',
+    description:
+      'Create new chapters, notes, folders, duplicate files/folders, convert formats, pin context, and open or close tabs.',
   },
   {
     domain: 'fileRenameAndMove',
-    label: 'Rename & Move Files',
-    description: 'Rename manuscripts and reorganize files across workspace directories.',
+    label: 'Rename & Move Files / Folders',
+    description: 'Rename manuscripts or folders and reorganize them across workspace directories.',
   },
   {
     domain: 'editOtherFiles',
@@ -322,13 +323,13 @@ export const AIPermissionsSettings: React.FC = () => {
               Max Autonomous Steps per Prompt
             </div>
             <div className="text-xs text-[var(--text-muted)]">
-              Maximum read-then-act iterations the AI can take in a single prompt (1–12).
+              Maximum read-then-act iterations the AI can take in a single prompt (1–25).
             </div>
           </div>
           <input
             type="number"
             min={1}
-            max={12}
+            max={25}
             aria-label="Max Autonomous Steps per Prompt"
             data-testid="ai-max-steps-input"
             value={maxAgentSteps}

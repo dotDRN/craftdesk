@@ -1,8 +1,9 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { useLexicalComposerContext } from '@lexical/react/LexicalComposerContext';
 import { useUIStore } from '../../../stores/useUIStore';
+import { useSettingsStore } from '../../../stores/useSettingsStore';
 import {
-  PAGE_CONFIGS,
+  getEffectivePageConfig,
   getUsablePageHeight,
   getDeadZoneHeight,
 } from '../../../core/layout/pageConfig';
@@ -28,6 +29,7 @@ export const PaginationPlugin = (): null => {
   const layoutMode = useUIStore((s) => s.layoutMode);
   const pageSize = useUIStore((s) => s.pageSize);
   const zoomLevel = useUIStore((s) => s.zoomLevel);
+  const layoutSettings = useSettingsStore((s) => s.layout);
   const rafIdRef = useRef<number | null>(null);
 
   const cleanLayoutShifts = useCallback((rootElement: HTMLElement) => {
@@ -55,7 +57,7 @@ export const PaginationPlugin = (): null => {
       return;
     }
 
-    const config = PAGE_CONFIGS[pageSize] || PAGE_CONFIGS.A4;
+    const config = getEffectivePageConfig(pageSize, layoutSettings);
     const usableHeight = getUsablePageHeight(config);
     const deadZone = getDeadZoneHeight(config);
 
@@ -70,7 +72,7 @@ export const PaginationPlugin = (): null => {
     let prevMarginBottom = 0;
 
     // Minimum space required for a heading plus at least two lines of following content
-    const HEADING_ORPHAN_THRESHOLD = 110;
+    const HEADING_ORPHAN_THRESHOLD = layoutSettings.headingOrphanThresholdPx || 110;
 
     const advanceTallBlock = (blockTotalHeight: number) => {
       if (blockTotalHeight > usableHeight) {
@@ -157,7 +159,7 @@ export const PaginationPlugin = (): null => {
 
     const totalPages = Math.max(1, currentPage);
     useUIStore.getState().setPageCount(totalPages);
-  }, [editor, layoutMode, pageSize, cleanLayoutShifts]);
+  }, [editor, layoutMode, pageSize, layoutSettings, cleanLayoutShifts]);
 
   // Schedule recalculation using requestAnimationFrame to ensure layout measurements are stable
   const scheduleRecalculate = useCallback(() => {
@@ -205,7 +207,7 @@ export const PaginationPlugin = (): null => {
         resizeObserver.disconnect();
       }
     };
-  }, [editor, scheduleRecalculate, layoutMode, pageSize, zoomLevel]);
+  }, [editor, scheduleRecalculate, layoutMode, pageSize, zoomLevel, layoutSettings]);
 
   return null;
 };

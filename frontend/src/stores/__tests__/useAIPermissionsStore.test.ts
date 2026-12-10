@@ -65,10 +65,10 @@ describe('useAIPermissionsStore', () => {
     expect(denied).toBe('deny');
   });
 
-  it('clamps maxAgentSteps between 1 and 12 and persists to localStorage', () => {
+  it('clamps maxAgentSteps between 1 and 25 and persists to localStorage', () => {
     const store = useAIPermissionsStore.getState();
     store.setMaxAgentSteps(99);
-    expect(useAIPermissionsStore.getState().maxAgentSteps).toBe(12);
+    expect(useAIPermissionsStore.getState().maxAgentSteps).toBe(25);
     store.setMaxAgentSteps(0);
     expect(useAIPermissionsStore.getState().maxAgentSteps).toBe(1);
 

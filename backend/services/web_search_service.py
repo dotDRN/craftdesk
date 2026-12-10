@@ -5,6 +5,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import quote_plus
 import httpx
 
+from services.runtime_settings_service import get_cached_runtime_settings
+
 
 @dataclass
 class WebSearchResultItem:
@@ -59,9 +61,14 @@ class WebSearchService:
     async def search(
         self,
         query: str,
-        max_results: int = 4,
+        max_results: Optional[int] = None,
         search_fn: Optional[WebSearchCallback] = None,
     ) -> List[WebSearchResultItem]:
+        effective_max = (
+            max_results
+            if max_results is not None
+            else get_cached_runtime_settings().web_search_max_results
+        )
         distilled = self.distill_query(query)
         if not distilled:
             return []
@@ -69,32 +76,32 @@ class WebSearchService:
         effective_fn = search_fn or self._mock_search_fn
         if effective_fn is not None:
             try:
-                return await effective_fn(distilled, max_results)
+                return await effective_fn(distilled, effective_max)
             except Exception:
                 return []
 
         # 1. Optional SearXNG instance
         searxng_url = os.environ.get("SEARXNG_URL", "").strip()
         if searxng_url:
-            res = await self._search_searxng(searxng_url, distilled, max_results)
+            res = await self._search_searxng(searxng_url, distilled, effective_max)
             if res:
                 return res
 
         # 2. Optional Tavily API
         tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
         if tavily_key:
-            res = await self._search_tavily(tavily_key, distilled, max_results)
+            res = await self._search_tavily(tavily_key, distilled, effective_max)
             if res:
                 return res
 
         # 3. Zero-config DuckDuckGo Instant Answer + Wikipedia REST search
         results: List[WebSearchResultItem] = []
-        ddg_items = await self._search_ddg_instant(distilled, max_results)
+        ddg_items = await self._search_ddg_instant(distilled, effective_max)
         results.extend(ddg_items)
 
-        if len(results) < max_results:
+        if len(results) < effective_max:
             wiki_items = await self._search_wikipedia(
-                distilled, max_results - len(results)
+                distilled, effective_max - len(results)
             )
             seen_urls = {r.url for r in results}
             for w in wiki_items:
@@ -102,7 +109,7 @@ class WebSearchService:
                     results.append(w)
                     seen_urls.add(w.url)
 
-        return results[:max_results]
+        return results[:effective_max]
 
     async def _search_searxng(
         self, base_url: str, query: str, max_results: int

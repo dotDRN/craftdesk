@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
 import { isDesktopRuntime } from '../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../core/filesystem/NativeFileSystemAdapter';
+import { useSettingsStore } from './useSettingsStore';
 import {
   extractTextFromFileObject,
   extractTextFromNativePath,
@@ -56,8 +57,6 @@ export function compileContextFiles(
   return blocks.join('\n\n');
 }
 
-const MAX_EXTERNAL_FILE_BYTES = 10 * 1024 * 1024; // 10MB
-
 function derivePinName(pinPath: string): string {
   const withoutScheme = pinPath.replace(/^external:\/\//, '');
   const parts = withoutScheme.split('/');
@@ -105,7 +104,7 @@ export interface ContextState {
 
 export const useContextStore = create<ContextState>((set, get) => ({
   attachedFiles: [],
-  maxTokenLimit: 8192,
+  maxTokenLimit: useSettingsStore.getState().ai.maxContextTokens,
   error: null,
   loading: false,
 
@@ -118,11 +117,12 @@ export const useContextStore = create<ContextState>((set, get) => ({
       return;
     }
 
-    // Safety check for large files (> 50,000 words)
+    // Safety check for large files (configurable max words)
+    const maxWords = useSettingsStore.getState().ai.maxContextFileWords;
     const wordCount = trimmed.split(/\s+/).length;
-    if (wordCount > 50000) {
+    if (wordCount > maxWords) {
       set({
-        error: `File "${name}" exceeds the 50,000 word safety limit (${wordCount.toLocaleString()} words).`,
+        error: `File "${name}" exceeds the ${maxWords.toLocaleString()} word safety limit (${wordCount.toLocaleString()} words).`,
       });
       return;
     }
@@ -342,8 +342,10 @@ export const useContextStore = create<ContextState>((set, get) => ({
         set({ error: `Unsupported file format: "${file.name}".` });
         return;
       }
-      if (file.size > MAX_EXTERNAL_FILE_BYTES) {
-        set({ error: `File "${file.name}" exceeds the 10MB limit.` });
+      const maxUploadMb = useSettingsStore.getState().ai.maxUploadFileSizeMb;
+      const maxUploadBytes = maxUploadMb * 1024 * 1024;
+      if (file.size > maxUploadBytes) {
+        set({ error: `File "${file.name}" exceeds the ${maxUploadMb}MB limit.` });
         return;
       }
       const text = await extractTextFromFileObject(file);

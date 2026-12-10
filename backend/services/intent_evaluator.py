@@ -52,7 +52,8 @@ FILE_MANAGE_REGEX = re.compile(
     r"\b(?:create|make|new)\s+(?:a\s+|an\s+|new\s+|empty\s+|blank\s+)?(?:file|folder|directory|chapter|note)\b|"
     r"\b(?:delete|remove|trash)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+|a\s+|an\s+|all\s+)?(?:files?|folders?|director(?:y|ies))\b|"
     r"\b(?:delete|remove|trash)\s+[\"'`]?[\w .()/-]{1,100}\.(?:md|txt|docx|html|rtf)[\"'`]?|"
-    r"\b(?:rename|move|duplicate|copy|open|list)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+)?(?:files?|folders?|director(?:y|ies)|document|workspace|[\"'`]?[\w .()/-]{1,100})|"
+    r"\b(?:rename|move|duplicate|copy|open|close|pin|unpin|list)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+)?(?:files?|folders?|director(?:y|ies)|document|workspace|[\"'`]?[\w .()/-]{1,100})|"
+    r"\bconvert\b.{1,80}\b(?:to|into)\s+(?:\.?(?:md|markdown|docx|rtf|html|txt)|word|markdown|plain\s+text|rich\s+text)\b|"
     r"\brename\b.{1,80}\bto\b|"
     r"\b(?:delete|remove|trash)\s+(?:the\s+)?[\"'`]?[\w .()-]{1,100}[\"'`]?\s+file\b|"
     r"[\"'`]?[\w./-]+\.(?:md|txt|docx|html|rtf)[\"'`]?\b"
@@ -61,7 +62,7 @@ FILE_MANAGE_REGEX = re.compile(
 )
 
 FILE_ACTION_VERB_REGEX = re.compile(
-    r"\b(?:create|make|new|delete|remove|trash|erase|rename|move|duplicate|copy|open|list)\b",
+    r"\b(?:create|make|new|delete|remove|trash|erase|rename|move|duplicate|copy|open|close|pin|unpin|list)\b",
     re.IGNORECASE,
 )
 
@@ -274,12 +275,19 @@ def _tools_for_action(
             [
                 "list_workspace_files",
                 "read_file",
+                "read_file_blocks",
                 "create_file",
                 "create_folder",
                 "rename_file",
+                "rename_folder",
                 "move_file",
+                "move_folder",
                 "duplicate_file",
+                "duplicate_folder",
+                "convert_file_format",
+                "pin_file_to_context",
                 "open_file",
+                "close_file",
                 "edit_other_file",
                 "delete_file",
                 "delete_folder",
@@ -324,9 +332,11 @@ def _build_formatting_plan(
 
     if action_kind == "file_manage":
         return (
-            "Use ONLY workspace file tools (`create_file`, `create_folder`, `rename_file`, `move_file`, `duplicate_file`, "
-            "`open_file`, `delete_file`, `delete_folder`, `list_workspace_files`). NEVER modify text inside the open document. "
+            "Use workspace file tools (`create_file`, `create_folder`, `rename_file`, `rename_folder`, `move_file`, `move_folder`, "
+            "`duplicate_file`, `duplicate_folder`, `convert_file_format`, `pin_file_to_context`, `open_file`, `close_file`, "
+            "`delete_file`, `delete_folder`, `list_workspace_files`, `read_file_blocks`, `edit_other_file`). "
             "When calling `create_file`, keep `content_markdown=''` (empty string) unless explicitly asked to write content into it. "
+            "When formatting or editing a non-active file, call `read_file_blocks` first to inspect block IDs, then `edit_other_file`. "
             "If user says 'this file' or 'current file', resolve to ACTIVE FILE PATH; match exact relative paths from WORKSPACE FILES & FOLDERS."
         )
 
@@ -545,7 +555,8 @@ class IntentEvaluator:
                     r"\b(?:create|make|new)\s+(?:a\s+|an\s+|new\s+|empty\s+|blank\s+)?(?:file|folder|directory|chapter|note)\b|"
                     r"\b(?:delete|remove|trash|erase)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+|a\s+|an\s+|all\s+)?(?:[\w.-]+\s+)*(?:files?|folders?|director(?:y|ies))\b|"
                     r"\b(?:delete|remove|trash|erase)\s+[\"'`]?[\w .()/-]{1,100}\.(?:md|txt|docx|html|rtf)[\"'`]?|"
-                    r"\b(?:rename|move|duplicate|copy|open|list)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+)?(?:files?|folders?|director(?:y|ies)|document|workspace|[\"'`]?[\w .()/-]{1,100})|"
+                    r"\b(?:rename|move|duplicate|copy|open|close|pin|unpin|list)\s+(?:the\s+|this\s+|that\s+|my\s+|current\s+|active\s+)?(?:files?|folders?|director(?:y|ies)|document|workspace|[\"'`]?[\w .()/-]{1,100})|"
+                    r"\bconvert\b.{1,80}\b(?:to|into)\s+(?:\.?(?:md|markdown|docx|rtf|html|txt)|word|markdown|plain\s+text|rich\s+text)\b|"
                     r"\brename\b.{1,80}\bto\b|"
                     r"\b(?:delete|remove|trash)\s+(?:the\s+)?[\"'`]?[\w .()-]{1,100}[\"'`]?\s+file\b"
                     r")",

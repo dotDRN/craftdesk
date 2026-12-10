@@ -19,6 +19,7 @@ from services.structured_context import (
     WebEvidenceItem,
 )
 from services.web_search_service import WebSearchResultItem
+from services.runtime_settings_service import get_cached_runtime_settings
 
 DEFAULT_MODEL_CONTEXT_WINDOW = 12288
 
@@ -414,12 +415,17 @@ class ContextAssembler:
         include_project_manifest: bool = True,
         skip_active_doc_excerpt: bool = False,
         web_results: Optional[List[WebSearchResultItem]] = None,
-        top_k: int = 6,
+        top_k: Optional[int] = None,
         max_token_budget: Optional[int] = None,
         embed_fn: Optional[EmbedCallback] = None,
         existing_message_contents: Optional[List[str]] = None,
-        context_window: int = DEFAULT_MODEL_CONTEXT_WINDOW,
+        context_window: Optional[int] = None,
     ) -> AssembledContext:
+        runtime_cfg = get_cached_runtime_settings()
+        if top_k is None:
+            top_k = runtime_cfg.retrieval_default_top_k
+        if context_window is None:
+            context_window = runtime_cfg.default_model_context_window
         budget = max_token_budget or self.default_token_budget
         used_tokens = 0
         sections: List[str] = []

@@ -2,6 +2,7 @@ import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { formatResetCountdown, useProviderStore } from '../store/useProviderStore';
 import { useUIStore } from '../stores/useUIStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { extractNodeText, type CanonicalNode } from '../features/formats/CanonicalDocument';
 import { DocumentStatsModal } from './dialogs/DocumentStatsModal';
 import {
@@ -17,10 +18,21 @@ const extractText = (nodes: CanonicalNode[]): string => {
   return nodes.map(extractNodeText).filter(Boolean).join(' ');
 };
 
-const ZOOM_OPTIONS = [90, 100, 110, 125];
+const BASE_ZOOM_OPTIONS = [70, 80, 90, 100, 110, 125, 150, 175, 200];
 
 export const StatusBar: React.FC = () => {
   const { openTabs, activeTabPath } = useWorkspaceStore();
+  const readingSpeedWpm = useSettingsStore((s) => s.editor.readingSpeedWpm);
+  const minZoom = useSettingsStore((s) => s.editor.minZoom);
+  const maxZoom = useSettingsStore((s) => s.editor.maxZoom);
+  const defaultZoom = useSettingsStore((s) => s.editor.defaultZoom);
+  const zoomOptions = useMemo(() => {
+    const set = new Set<number>(
+      BASE_ZOOM_OPTIONS.filter((z) => z >= minZoom && z <= maxZoom),
+    );
+    set.add(defaultZoom);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [minZoom, maxZoom, defaultZoom]);
   const {
     providers,
     hasAnyAvailableModel,
@@ -97,12 +109,13 @@ export const StatusBar: React.FC = () => {
   const wordCount = liveStats.wordCount > 0 ? liveStats.wordCount : canonicalStats.wordCount;
   const charCount = liveStats.charCount > 0 ? liveStats.charCount : canonicalStats.charCount;
 
-  // Reading time based on industry average of 200 words per minute
+  // Reading time based on configurable reading speed (default 200 WPM)
   const readingTime = useMemo(() => {
     if (wordCount === 0) return '< 1 min read';
-    const mins = Math.max(1, Math.round(wordCount / 200));
+    const wpm = Math.max(1, readingSpeedWpm || 200);
+    const mins = Math.max(1, Math.round(wordCount / wpm));
     return `~${mins} min read`;
-  }, [wordCount]);
+  }, [wordCount, readingSpeedWpm]);
 
   const isSaving = activeFile?.isSaving ?? false;
   const saveError = activeFile?.saveError;
@@ -274,7 +287,7 @@ export const StatusBar: React.FC = () => {
               <div className="px-2.5 py-1 text-[10px] uppercase font-semibold text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
                 Zoom
               </div>
-              {ZOOM_OPTIONS.map((zoom) => (
+              {zoomOptions.map((zoom) => (
                 <button
                   key={zoom}
                   type="button"

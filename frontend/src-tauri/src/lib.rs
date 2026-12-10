@@ -18,6 +18,46 @@ fn get_backend_url(state: tauri::State<'_, BackendState>) -> String {
   state.url.clone()
 }
 
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+  if path.trim().is_empty() {
+    return Err("Path cannot be empty".to_string());
+  }
+
+  #[cfg(target_os = "windows")]
+  {
+    let win_path = path.replace('/', "\\");
+    Command::new("explorer")
+      .arg(format!("/select,{}", win_path))
+      .spawn()
+      .map_err(|e| format!("Failed to reveal in Explorer: {}", e))?;
+  }
+
+  #[cfg(target_os = "macos")]
+  {
+    Command::new("open")
+      .args(["-R", &path])
+      .spawn()
+      .map_err(|e| format!("Failed to reveal in Finder: {}", e))?;
+  }
+
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    let p = std::path::Path::new(&path);
+    let target = if p.is_dir() {
+      p.to_path_buf()
+    } else {
+      p.parent().map(|parent| parent.to_path_buf()).unwrap_or_else(|| p.to_path_buf())
+    };
+    Command::new("xdg-open")
+      .arg(target)
+      .spawn()
+      .map_err(|e| format!("Failed to reveal in file manager: {}", e))?;
+  }
+
+  Ok(())
+}
+
 fn find_available_port(start: u16, end: u16) -> u16 {
   for port in start..=end {
     if TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -111,7 +151,7 @@ pub fn run() {
       port,
       child: Mutex::new(None),
     })
-    .invoke_handler(tauri::generate_handler![get_backend_url])
+    .invoke_handler(tauri::generate_handler![get_backend_url, reveal_in_explorer])
     .setup(move |app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

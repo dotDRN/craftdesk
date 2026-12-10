@@ -108,6 +108,16 @@ async def test_intent_file_management_and_compound():
         has_workspace_tree=True,
     )
     assert file_pkt.action_kind == "file_manage"
+    assert "rename_folder" in file_pkt.preferred_tools
+    assert "move_folder" in file_pkt.preferred_tools
+    assert "convert_file_format" in file_pkt.preferred_tools
+    assert "read_file_blocks" in file_pkt.preferred_tools
+
+    convert_pkt = await evaluator.evaluate(
+        prompt="Convert Chapter1.md to docx",
+        has_workspace_tree=True,
+    )
+    assert convert_pkt.action_kind == "file_manage"
 
     comp_pkt = await evaluator.evaluate(
         prompt="Fix the intro paragraph and add a conclusion at the end",

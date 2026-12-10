@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
+from services.runtime_settings_service import get_cached_runtime_settings
+
 
 SAFETY_MARGIN = 1.15
 PROSE_CHARS_PER_TOKEN = 3.2
@@ -40,12 +42,17 @@ class ActiveStreamTracker:
             if self._active_count == 0:
                 ev.set()
 
-    async def wait_until_idle(self, timeout: float = 30.0) -> bool:
+    async def wait_until_idle(self, timeout: Optional[float] = None) -> bool:
         if self._active_count == 0:
             return True
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else get_cached_runtime_settings().stream_idle_timeout_sec
+        )
         ev = self._get_event()
         try:
-            await asyncio.wait_for(ev.wait(), timeout=timeout)
+            await asyncio.wait_for(ev.wait(), timeout=effective_timeout)
             return True
         except asyncio.TimeoutError:
             return self._active_count == 0
@@ -99,18 +106,19 @@ def estimate_prose_tokens(
     text: str,
     provider_key: Optional[Tuple[str, str]] = None,
 ) -> int:
-    """Conservative cross-provider prose estimator: (chars / 3.2) * 1.15 * calibration."""
+    """Conservative cross-provider prose estimator: (chars / 3.2) * safety_margin * calibration."""
     if not text:
         return 0
     mult = token_calibrator.get_multiplier(provider_key)
-    return max(1, math.ceil((len(text) / PROSE_CHARS_PER_TOKEN) * SAFETY_MARGIN * mult))
+    safety = get_cached_runtime_settings().token_safety_margin
+    return max(1, math.ceil((len(text) / PROSE_CHARS_PER_TOKEN) * safety * mult))
 
 
 def estimate_json_tokens(
     obj: Any,
     provider_key: Optional[Tuple[str, str]] = None,
 ) -> int:
-    """Conservative cross-provider JSON/tool-schema estimator: (chars / 2.8) * 1.15 * calibration."""
+    """Conservative cross-provider JSON/tool-schema estimator: (chars / 2.8) * safety_margin * calibration."""
     if obj is None:
         return 0
     if isinstance(obj, str):
@@ -123,7 +131,8 @@ def estimate_json_tokens(
     if not raw:
         return 0
     mult = token_calibrator.get_multiplier(provider_key)
-    return max(1, math.ceil((len(raw) / JSON_CHARS_PER_TOKEN) * SAFETY_MARGIN * mult))
+    safety = get_cached_runtime_settings().token_safety_margin
+    return max(1, math.ceil((len(raw) / JSON_CHARS_PER_TOKEN) * safety * mult))
 
 
 def estimate_messages_tokens(

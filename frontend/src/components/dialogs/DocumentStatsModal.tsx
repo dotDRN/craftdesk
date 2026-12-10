@@ -1,5 +1,6 @@
 import React, { useMemo, useEffect } from 'react';
 import { BarChart2, X } from 'lucide-react';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 import {
   extractCanonicalProseText,
   type CanonicalDocument,
@@ -28,7 +29,11 @@ export interface DocumentStats {
   speakingTimeMin: number;
 }
 
-export function computeDocumentStats(doc?: CanonicalDocument | null): DocumentStats {
+export function computeDocumentStats(
+  doc?: CanonicalDocument | null,
+  readingSpeedWpm = 200,
+  speakingSpeedWpm = 130,
+): DocumentStats {
   if (!doc || !Array.isArray(doc.children)) {
     return {
       words: 0,
@@ -87,8 +92,10 @@ export function computeDocumentStats(doc?: CanonicalDocument | null): DocumentSt
     checklists,
     bookmarks,
     footnotes,
-    readingTimeMin: words === 0 ? 0 : Math.max(1, Math.round(words / 200)),
-    speakingTimeMin: words === 0 ? 0 : Math.max(1, Math.round(words / 130)),
+    readingTimeMin:
+      words === 0 ? 0 : Math.max(1, Math.round(words / Math.max(1, readingSpeedWpm))),
+    speakingTimeMin:
+      words === 0 ? 0 : Math.max(1, Math.round(words / Math.max(1, speakingSpeedWpm))),
   };
 }
 
@@ -98,7 +105,12 @@ export const DocumentStatsModal: React.FC<DocumentStatsModalProps> = ({
   canonicalContent,
   onClose,
 }) => {
-  const stats = useMemo(() => computeDocumentStats(canonicalContent), [canonicalContent]);
+  const readingSpeedWpm = useSettingsStore((s) => s.editor.readingSpeedWpm);
+  const speakingSpeedWpm = useSettingsStore((s) => s.editor.speakingSpeedWpm);
+  const stats = useMemo(
+    () => computeDocumentStats(canonicalContent, readingSpeedWpm, speakingSpeedWpm),
+    [canonicalContent, readingSpeedWpm, speakingSpeedWpm],
+  );
 
   useEffect(() => {
     if (!isOpen) return;

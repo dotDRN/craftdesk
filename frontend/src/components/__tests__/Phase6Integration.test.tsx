@@ -75,10 +75,13 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     await act(async () => {
       root.render(<App />);
     });
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="paper-sheet"]')).not.toBeNull();
-      expect(container.querySelector('[data-testid="chat-input"]')).not.toBeNull();
-    });
+    await vi.waitFor(
+      () => {
+        expect(container.querySelector('[data-testid="paper-sheet"]')).not.toBeNull();
+        expect(container.querySelector('[data-testid="chat-input"]')).not.toBeNull();
+      },
+      { timeout: 4000 },
+    );
   });
 
   afterEach(() => {

@@ -42,6 +42,16 @@ def test_tool_registry_schemas_and_path_safety():
     assert "create_file" in names
     assert "delete_file" in names
     assert "delete_folder" in names
+    for new_tool in [
+        "read_file_blocks",
+        "rename_folder",
+        "move_folder",
+        "duplicate_folder",
+        "convert_file_format",
+        "pin_file_to_context",
+        "close_file",
+    ]:
+        assert new_tool in names
 
     openai_tools = tool_registry.to_openai_tools(categories=["editor_write"])
     assert all(t["type"] == "function" for t in openai_tools)
@@ -52,8 +62,8 @@ def test_tool_registry_schemas_and_path_safety():
     # Valid path normalization
     assert validate_relative_workspace_path("Chapters\\Chapter_01.md") == "Chapters/Chapter_01.md"
 
-    # Reject path traversal, absolute paths, and protected dirs
-    for bad in ["../secret.txt", "/etc/passwd", "C:\\Windows\\win.ini", ".git/config", ".studio/db"]:
+    # Reject path traversal, absolute paths, and protected dirs (including .trash)
+    for bad in ["../secret.txt", "/etc/passwd", "C:\\Windows\\win.ini", ".git/config", ".studio/db", ".trash/manifest.json"]:
         with pytest.raises(ValueError):
             validate_relative_workspace_path(bad)
 

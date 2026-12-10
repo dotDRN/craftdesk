@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect } from 'react';
 import { Header } from './components/Header';
+import { ToastContainer } from './components/ToastContainer';
 import { BrowserNotice } from './components/BrowserNotice';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
@@ -7,8 +8,12 @@ import { HomeScreen } from './components/home/HomeScreen';
 import { useUIStore } from './stores/useUIStore';
 import { useAppBootStore } from './stores/useAppBootStore';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { useSettingsStore } from './stores/useSettingsStore';
 import './index.css';
 
+const WorkspaceMenuBar = lazy(() =>
+  import('./components/WorkspaceMenuBar').then((m) => ({ default: m.WorkspaceMenuBar })),
+);
 const EditorWorkspace = lazy(() =>
   import('./components/EditorWorkspace').then((m) => ({ default: m.EditorWorkspace })),
 );
@@ -23,6 +28,9 @@ const ChatContainer = lazy(() =>
 );
 const ChatSidebar = lazy(() =>
   import('./components/chat/ChatSidebar').then((m) => ({ default: m.ChatSidebar })),
+);
+const WorkspaceOverlays = lazy(() =>
+  import('./components/WorkspaceOverlays').then((m) => ({ default: m.WorkspaceOverlays })),
 );
 
 const ViewLoadingFallback = () => (
@@ -41,6 +49,8 @@ function App() {
   } = useUIStore();
   const rootFolder = useWorkspaceStore((s) => s.rootFolder);
   const initializeAppInBackground = useAppBootStore((s) => s.initializeAppInBackground);
+  const showMenuBar = useSettingsStore((s) => s.appearance.showMenuBar);
+  const showStatusBar = useSettingsStore((s) => s.appearance.showStatusBar);
 
   useEffect(() => {
     initializeAppInBackground();
@@ -67,7 +77,10 @@ function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F11' && rootFolder) {
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setActiveDestination('settings');
+      } else if (e.key === 'F11' && rootFolder) {
         e.preventDefault();
         toggleFocusMode();
       } else if (e.key === 'Escape' && isFocusMode) {
@@ -77,7 +90,7 @@ function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFocusMode, rootFolder, toggleFocusMode, setFocusMode]);
+  }, [isFocusMode, rootFolder, setActiveDestination, toggleFocusMode, setFocusMode]);
 
   const effectiveDestination =
     !rootFolder && (activeDestination === 'workspace' || activeDestination === 'chat')
@@ -89,6 +102,11 @@ function App() {
       <BrowserNotice />
       {!isFocusMode && (
         <Header currentView={effectiveDestination} onViewChange={setActiveDestination} />
+      )}
+      {showMenuBar && !isFocusMode && rootFolder && effectiveDestination === 'workspace' && (
+        <Suspense fallback={null}>
+          <WorkspaceMenuBar />
+        </Suspense>
       )}
 
       <main className="flex-1 flex overflow-hidden relative">
@@ -135,7 +153,7 @@ function App() {
         {effectiveDestination === 'settings' && (
           <div
             data-testid="destination-settings"
-            className="flex-1 overflow-y-auto bg-[var(--bg-app)]"
+            className="flex-1 flex flex-col overflow-hidden bg-[var(--bg-app)]"
           >
             <Suspense fallback={<ViewLoadingFallback />}>
               <SettingsView />
@@ -151,7 +169,13 @@ function App() {
         )}
       </main>
 
-      {effectiveDestination !== 'home' && <StatusBar />}
+      {showStatusBar && effectiveDestination !== 'home' && <StatusBar />}
+      {rootFolder && (
+        <Suspense fallback={null}>
+          <WorkspaceOverlays />
+        </Suspense>
+      )}
+      <ToastContainer />
     </div>
   );
 }

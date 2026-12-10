@@ -292,15 +292,35 @@ describe('Autonomous Google-Docs Style AI Editing & File Management', () => {
       async exists(p) {
         return p === 'D:/TestWS' || files.has(p);
       },
-      async readDir() {
-        return Array.from(files.keys()).map((k) => ({
-          name: k.split('/').pop()!,
-          isDirectory: false,
-          isFile: true,
+      async readDir(p) {
+        const prefix = p.endsWith('/') ? p : `${p}/`;
+        const seen = new Map<string, boolean>();
+        for (const k of files.keys()) {
+          if (k.startsWith(prefix)) {
+            const rest = k.slice(prefix.length);
+            if (!rest) continue;
+            const firstSeg = rest.split('/')[0];
+            if (rest.includes('/')) {
+              seen.set(firstSeg, true);
+            } else if (!seen.has(firstSeg)) {
+              seen.set(firstSeg, false);
+            }
+          }
+        }
+        return Array.from(seen.entries()).map(([name, isDirectory]) => ({
+          name,
+          isDirectory,
+          isFile: !isDirectory,
         }));
       },
       async mkdir() {},
-      async rename() {},
+      async rename(oldPath, newPath) {
+        const val = files.get(oldPath);
+        if (val !== undefined) {
+          files.delete(oldPath);
+          files.set(newPath, val);
+        }
+      },
       async remove(p) {
         files.delete(p);
       },

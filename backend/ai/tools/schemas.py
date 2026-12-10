@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
-PROTECTED_DIR_NAMES = {".git", ".studio", "node_modules"}
+PROTECTED_DIR_NAMES = {".git", ".studio", "node_modules", ".trash"}
 DRIVE_LETTER_REGEX = re.compile(r"^[A-Za-z]:")
 
 
@@ -438,6 +438,90 @@ class DeleteFileArgs(BaseModel):
 
 class DeleteFolderArgs(BaseModel):
     path: str = Field(..., min_length=1, description="Relative path of folder to delete recursively.")
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class ReadFileBlocksArgs(BaseModel):
+    path: str = Field(..., min_length=1, description="Relative path of workspace file to inspect as indexed blocks.")
+    start_block_id: str = Field("b0", description="Start block ID (e.g. 'b0').")
+    end_block_id: Optional[str] = Field(None, description="Optional inclusive end block ID.")
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class RenameFolderArgs(BaseModel):
+    path: str = Field(..., min_length=1, description="Existing relative folder path.")
+    new_name: str = Field(..., min_length=1, description="New folder name (single segment, no slashes).")
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+    @field_validator("new_name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean or "/" in clean or "\\" in clean or clean in (".", "..") or clean in PROTECTED_DIR_NAMES:
+            raise ValueError(f"Invalid folder name '{v}'.")
+        return clean
+
+
+class MoveFolderArgs(BaseModel):
+    source_path: str = Field(..., min_length=1, description="Current relative folder path.")
+    destination_folder: str = Field("", description="Target parent folder relative path ('' for workspace root).")
+
+    @field_validator("source_path")
+    @classmethod
+    def _validate_src(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+    @field_validator("destination_folder")
+    @classmethod
+    def _validate_dest(cls, v: str) -> str:
+        return validate_optional_folder_path(v)
+
+
+class DuplicateFolderArgs(BaseModel):
+    source_path: str = Field(..., min_length=1, description="Source relative folder path.")
+    destination_path: str = Field(..., min_length=1, description="Destination relative folder path.")
+
+    @field_validator("source_path", "destination_path")
+    @classmethod
+    def _validate_paths(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class ConvertFileFormatArgs(BaseModel):
+    source_path: str = Field(..., min_length=1, description="Source relative file path.")
+    target_format: Literal["md", "docx", "rtf", "html", "txt"] = Field(..., description="Target document format.")
+    open_in_editor: bool = Field(False, description="Open converted file in editor tab.")
+
+    @field_validator("source_path")
+    @classmethod
+    def _validate_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class PinFileToContextArgs(BaseModel):
+    path: str = Field(..., min_length=1, description="Relative path of workspace file to pin or unpin.")
+    pinned: bool = Field(True, description="True to pin to AI Context, False to unpin.")
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, v: str) -> str:
+        return validate_relative_workspace_path(v)
+
+
+class CloseFileArgs(BaseModel):
+    path: str = Field(..., min_length=1, description="Relative path of open workspace file tab to close.")
 
     @field_validator("path")
     @classmethod

@@ -59,8 +59,9 @@ import { PaginationPlugin } from './editor/plugins/PaginationPlugin';
 import { GoogleDocsToolbar } from './editor/GoogleDocsToolbar';
 import { slugifyHeading } from './editor/LinkPopover';
 import { useUIStore } from '../stores/useUIStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { PAGE_CONFIGS, getUsablePageHeight } from '../core/layout/pageConfig';
+import { getEffectivePageConfig, getUsablePageHeight } from '../core/layout/pageConfig';
 
 const HR_TRANSFORMER: ElementTransformer = {
   dependencies: [HorizontalRuleNode],
@@ -281,17 +282,26 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
     };
     const onCustomOpenFind = () => {
       setShowReplaceRow(false);
-      setIsFindOpen((prev) => !prev);
+      setIsFindOpen(true);
+    };
+    const onCustomOpenReplace = () => {
+      setShowReplaceRow(true);
+      setIsFindOpen(true);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('writing-studio:open-find', onCustomOpenFind);
+    window.addEventListener('writing-studio:open-replace', onCustomOpenReplace);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('writing-studio:open-find', onCustomOpenFind);
+      window.removeEventListener('writing-studio:open-replace', onCustomOpenReplace);
     };
   }, []);
 
-  const pageConfig = PAGE_CONFIGS[pageSize] || PAGE_CONFIGS.A4;
+  const layoutSettings = useSettingsStore((s) => s.layout);
+  const editorSettings = useSettingsStore((s) => s.editor);
+  const showPageHeadersFooters = useSettingsStore((s) => s.appearance.showPageHeadersFooters);
+  const pageConfig = getEffectivePageConfig(pageSize, layoutSettings);
   const usableHeight = getUsablePageHeight(pageConfig);
 
   // Reset shared status-bar state when this editor goes away (tab switch / close)
@@ -355,14 +365,25 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
               /* Mode A: Continuous writing mode — vertically expanding single page */
               <div
                 data-testid="paper-sheet"
-                style={{ zoom: `${zoomLevel}%` }}
-                className="w-full max-w-3xl bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out h-fit overflow-x-hidden"
+                style={{
+                  zoom: `${zoomLevel}%`,
+                  maxWidth: `${editorSettings.continuousMaxWidthPx}px`,
+                }}
+                className={`w-full ${
+                  editorSettings.continuousMaxWidthPx === 768 ? 'max-w-3xl ' : ''
+                }bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs px-10 py-12 sm:px-14 sm:py-14 min-h-[850px] relative transition-[max-width,background-color] duration-200 ease-in-out h-fit overflow-x-hidden`}
               >
                 <RichTextPlugin
                   contentEditable={
                     <ContentEditable
                       data-testid="lexical-content-editable"
-                      className="min-h-[750px] outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] text-base leading-relaxed break-words [overflow-wrap:anywhere] lexical-prose-content"
+                      spellCheck={editorSettings.spellCheck}
+                      style={{
+                        fontFamily: editorSettings.defaultFontFamily,
+                        fontSize: `${editorSettings.defaultFontSizePt}pt`,
+                        lineHeight: editorSettings.defaultLineSpacing,
+                      }}
+                      className="min-h-[750px] outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] break-words [overflow-wrap:anywhere] lexical-prose-content"
                     />
                   }
                   placeholder={
@@ -404,34 +425,38 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                         }}
                         className="bg-[var(--bg-page)] text-[var(--text-primary)] shadow-[var(--shadow-page)] border border-[var(--border-subtle)] rounded-xs relative shrink-0 overflow-hidden transition-colors duration-150"
                       >
-                        {/* Page Header */}
-                        <div
-                          data-testid={`page-header-${pageNum}`}
-                          className="absolute top-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-b border-[var(--border-subtle)]/30 pb-1"
-                        >
-                          <span className="truncate max-w-[240px] font-medium text-[var(--text-secondary)]">
-                            {documentName}
-                          </span>
-                          <span className="uppercase tracking-wider font-mono text-[10px]">
-                            {pageConfig.name}
-                          </span>
-                        </div>
+                        {showPageHeadersFooters && (
+                          <>
+                            {/* Page Header */}
+                            <div
+                              data-testid={`page-header-${pageNum}`}
+                              className="absolute top-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-b border-[var(--border-subtle)]/30 pb-1"
+                            >
+                              <span className="truncate max-w-[240px] font-medium text-[var(--text-secondary)]">
+                                {documentName}
+                              </span>
+                              <span className="uppercase tracking-wider font-mono text-[10px]">
+                                {pageConfig.name}
+                              </span>
+                            </div>
 
-                        {/* Page Footer */}
-                        <div
-                          data-testid={`page-footer-${pageNum}`}
-                          className="absolute bottom-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-t border-[var(--border-subtle)]/30 pt-1"
-                        >
-                          <span className="text-[10px] text-[var(--text-muted)]">
-                            Writing Studio
-                          </span>
-                          <span
-                            data-testid={`page-number-${pageNum}`}
-                            className="font-medium font-mono text-[11px]"
-                          >
-                            Page {pageNum} of {pageCount}
-                          </span>
-                        </div>
+                            {/* Page Footer */}
+                            <div
+                              data-testid={`page-footer-${pageNum}`}
+                              className="absolute bottom-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-t border-[var(--border-subtle)]/30 pt-1"
+                            >
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                Writing Studio
+                              </span>
+                              <span
+                                data-testid={`page-number-${pageNum}`}
+                                className="font-medium font-mono text-[11px]"
+                              >
+                                Page {pageNum} of {pageCount}
+                              </span>
+                            </div>
+                          </>
+                        )}
                       </div>
                     );
                   })}
@@ -453,10 +478,14 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                     contentEditable={
                       <ContentEditable
                         data-testid="lexical-content-editable"
+                        spellCheck={editorSettings.spellCheck}
                         style={{
                           minHeight: `${usableHeight}px`,
+                          fontFamily: editorSettings.defaultFontFamily,
+                          fontSize: `${editorSettings.defaultFontSizePt}pt`,
+                          lineHeight: editorSettings.defaultLineSpacing,
                         }}
-                        className="outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] text-base leading-relaxed break-words [overflow-wrap:anywhere] lexical-prose-content"
+                        className="outline-none min-w-0 max-w-full flow-root text-[var(--text-primary)] break-words [overflow-wrap:anywhere] lexical-prose-content"
                       />
                     }
                     placeholder={

@@ -19,6 +19,7 @@ from ai.prompt_builder import PromptBuilder
 from ai.operations import get_operation
 from ai.options import AIRequestOptions
 from services.quota_service import parse_enabled_models, quota_service
+from services.runtime_settings_service import get_cached_runtime_settings
 
 
 @dataclass
@@ -391,7 +392,11 @@ class AIService:
         provider = await self._get_active_provider_instance()
         if options is None:
             op_def = get_operation(operation)
-            temp = op_def.default_temperature if op_def else 0.7
+            temp = (
+                op_def.default_temperature
+                if op_def
+                else get_cached_runtime_settings().default_temperature
+            )
             options = AIRequestOptions(temperature=temp, think=False)
         return await provider.generate(prompt, options=options)
 
@@ -405,7 +410,11 @@ class AIService:
         provider = await self._get_active_provider_instance()
         if options is None:
             op_def = get_operation(operation)
-            temp = op_def.default_temperature if op_def else 0.7
+            temp = (
+                op_def.default_temperature
+                if op_def
+                else get_cached_runtime_settings().default_temperature
+            )
             options = AIRequestOptions(temperature=temp, think=False)
         async for chunk in provider.stream(prompt, options=options):
             yield chunk

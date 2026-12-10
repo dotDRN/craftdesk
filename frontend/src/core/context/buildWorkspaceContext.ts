@@ -6,6 +6,7 @@ import {
 } from '../../features/formats/CanonicalDocument';
 import { useContextStore } from '../../stores/useContextStore';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 
 export interface WorkspaceContextSnapshot {
   pinnedContext: string;
@@ -40,6 +41,10 @@ export function buildWorkspaceContext(options?: {
       ? extractCanonicalPlainText(doc)
       : extractCanonicalProseText(doc);
 
+  const aiSettings = useSettingsStore.getState().ai;
+  const activeMaxChars = aiSettings.activeDocExcerptChars;
+  const otherMaxChars = aiSettings.otherTabsExcerptChars;
+
   let activeDocumentExcerpt = '';
   if (activeEditor) {
     let editorText = '';
@@ -52,7 +57,7 @@ export function buildWorkspaceContext(options?: {
       // Fallback to store tab content
     }
     if (editorText.trim()) {
-      activeDocumentExcerpt = editorText.slice(0, 32000);
+      activeDocumentExcerpt = editorText.slice(0, activeMaxChars);
     }
   }
 
@@ -60,12 +65,12 @@ export function buildWorkspaceContext(options?: {
     if (activeTab.canonicalContent) {
       const text = extractDoc(activeTab.canonicalContent);
       if (text.trim()) {
-        activeDocumentExcerpt = text.slice(0, 32000);
+        activeDocumentExcerpt = text.slice(0, activeMaxChars);
       }
     } else if (activeTab.cleanSnapshot) {
       const text = sanitizeSnapshotToPlainText(activeTab.cleanSnapshot);
       if (text.trim()) {
-        activeDocumentExcerpt = text.slice(0, 32000);
+        activeDocumentExcerpt = text.slice(0, activeMaxChars);
       }
     }
   }
@@ -83,7 +88,7 @@ export function buildWorkspaceContext(options?: {
     }
     if (tabText.trim()) {
       otherOpenTabBlocks.push(
-        `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, 4000)}`,
+        `=== OPEN WORKSPACE TAB: ${tab.path} ===\n${tabText.trim().slice(0, otherMaxChars)}`,
       );
     }
   }

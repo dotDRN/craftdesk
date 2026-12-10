@@ -4,6 +4,8 @@ import '../WorkspaceFileCommandExecutor';
 import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
 import { useAIPermissionsStore } from '../../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../../stores/useAIAgentStore';
+import { useContextStore } from '../../../stores/useContextStore';
+import { applyOperationsToCanonical } from '../../editor/canonicalPatchApplier';
 import { nativeFileSystemAdapter, type NativeFsDriver } from '../../filesystem/NativeFileSystemAdapter';
 
 function createMemoryFsDriver(initialFiles: Record<string, string | Uint8Array>) {
@@ -79,13 +81,36 @@ function createMemoryFsDriver(initialFiles: Record<string, string | Uint8Array>)
       }));
     },
     async mkdir(path: string) {
-      dirs.add(path);
+      const parts = path.split('/');
+      for (let i = 2; i <= parts.length; i++) {
+        dirs.add(parts.slice(0, i).join('/'));
+      }
     },
     async rename(oldPath: string, newPath: string) {
       if (files.has(oldPath)) {
         const data = files.get(oldPath)!;
         files.delete(oldPath);
         files.set(newPath, data);
+        return;
+      }
+      if (dirs.has(oldPath)) {
+        const oldPrefix = `${oldPath}/`;
+        const newPrefix = `${newPath}/`;
+        dirs.delete(oldPath);
+        dirs.add(newPath);
+        for (const d of Array.from(dirs)) {
+          if (d.startsWith(oldPrefix)) {
+            dirs.delete(d);
+            dirs.add(newPrefix + d.slice(oldPrefix.length));
+          }
+        }
+        for (const f of Array.from(files.keys())) {
+          if (f.startsWith(oldPrefix)) {
+            const val = files.get(f)!;
+            files.delete(f);
+            files.set(newPrefix + f.slice(oldPrefix.length), val);
+          }
+        }
       }
     },
     async remove(path: string, recursive = false) {
@@ -264,6 +289,7 @@ describe('WorkspaceFileCommandExecutor', () => {
       [
         { call_id: 'p1', tool_name: 'read_file', arguments: { path: '../secret.txt' } },
         { call_id: 'p2', tool_name: 'delete_file', arguments: { path: '.git/config' } },
+        { call_id: 'p3', tool_name: 'read_file', arguments: { path: '.trash/manifest.json' } },
       ],
       ctx,
     );
@@ -271,6 +297,8 @@ describe('WorkspaceFileCommandExecutor', () => {
     expect(res[0].error).toContain('traversal');
     expect(res[1].ok).toBe(false);
     expect(res[1].error).toContain('protected');
+    expect(res[2].ok).toBe(false);
+    expect(res[2].error).toContain('protected');
   });
 
   it('resolves files flexibly by case/stem and preserves extension on rename', async () => {
@@ -305,5 +333,123 @@ describe('WorkspaceFileCommandExecutor', () => {
     );
     expect(delActiveFallback[0].ok).toBe(true);
     expect(memFs.files.has('D:/TestWS/Chapter1.md')).toBe(false);
+  });
+
+  it('supports read_file_blocks, folder rename/move/duplicate, format conversion, pin, close, and font formatting parity', async () => {
+    const ctx = { activeEditor: null, activeTabPath: null, bufferVersion: 1 };
+    useContextStore.getState().resetLocalContext();
+
+    // 1. read_file_blocks returns indexed blocks
+    const blocksRes = await toolExecutorRegistry.executeBatch(
+      [{ call_id: 'b1', tool_name: 'read_file_blocks', arguments: { path: 'Chapter1.md' } }],
+      ctx,
+    );
+    expect(blocksRes[0].ok).toBe(true);
+    expect((blocksRes[0].result as any).blocks[0].id).toBe('b0');
+    expect((blocksRes[0].result as any).blocks[0].type).toBe('h1');
+
+    // 2. canonicalPatchApplier preserves font_family & font_size in format_blocks
+    const patched = await applyOperationsToCanonical(
+      {
+        type: 'document',
+        children: [{ type: 'paragraph', children: [{ type: 'text', text: 'Styled text' }] }],
+      },
+      [
+        {
+          type: 'format_blocks',
+          block_ids: ['b0'],
+          block_type: 'h2',
+          font_family: 'Georgia',
+          font_size: '18pt',
+          alignment: 'center',
+        },
+      ],
+    );
+    expect(patched.document.children[0].type).toBe('heading');
+    expect(patched.document.children[0].align).toBe('center');
+    const txtNode = patched.document.children[0].children[0] as any;
+    expect(txtNode.style?.fontFamily).toContain('Georgia');
+    expect(txtNode.style?.fontSize).toBe('18pt');
+
+    // 3. rename_folder, duplicate_folder, move_folder
+    const renFolder = await toolExecutorRegistry.executeBatch(
+      [{ call_id: 'rf1', tool_name: 'rename_folder', arguments: { path: 'Notes', new_name: 'LoreBook' } }],
+      ctx,
+    );
+    expect(renFolder[0].ok).toBe(true);
+    expect(memFs.files.has('D:/TestWS/LoreBook/Lore.md')).toBe(true);
+
+    const dupFolder = await toolExecutorRegistry.executeBatch(
+      [
+        {
+          call_id: 'df1',
+          tool_name: 'duplicate_folder',
+          arguments: { source_path: 'LoreBook', destination_path: 'LoreBackup' },
+        },
+      ],
+      ctx,
+    );
+    expect(dupFolder[0].ok).toBe(true);
+    expect(memFs.files.has('D:/TestWS/LoreBackup/Lore.md')).toBe(true);
+
+    const mvFolder = await toolExecutorRegistry.executeBatch(
+      [
+        {
+          call_id: 'mf1',
+          tool_name: 'move_folder',
+          arguments: { source_path: 'LoreBackup', destination_folder: 'Trash' },
+        },
+      ],
+      ctx,
+    );
+    expect(mvFolder[0].ok).toBe(true);
+    expect(memFs.files.has('D:/TestWS/Trash/LoreBackup/Lore.md')).toBe(true);
+
+    // 4. convert_file_format, pin_file_to_context, open_file, close_file
+    const convRes = await toolExecutorRegistry.executeBatch(
+      [
+        {
+          call_id: 'cv1',
+          tool_name: 'convert_file_format',
+          arguments: { source_path: 'Chapter1.md', target_format: 'html', open_in_editor: false },
+        },
+      ],
+      ctx,
+    );
+    expect(convRes[0].ok).toBe(true);
+    expect((convRes[0].result as any).output_path).toBe('Chapter1.html');
+
+    const pinRes = await toolExecutorRegistry.executeBatch(
+      [
+        { call_id: 'pin1', tool_name: 'pin_file_to_context', arguments: { path: 'Chapter1.md', pinned: true } },
+        { call_id: 'open1', tool_name: 'open_file', arguments: { path: 'Chapter1.md' } },
+      ],
+      ctx,
+    );
+    expect(pinRes[0].ok).toBe(true);
+    expect(useContextStore.getState().isAttached('Chapter1.md')).toBe(true);
+    expect(useWorkspaceStore.getState().openTabs.some((t) => t.path === 'Chapter1.md')).toBe(true);
+
+    const closeRes = await toolExecutorRegistry.executeBatch(
+      [{ call_id: 'cls1', tool_name: 'close_file', arguments: { path: 'Chapter1.md' } }],
+      ctx,
+    );
+    expect(closeRes[0].ok).toBe(true);
+    expect(useWorkspaceStore.getState().openTabs.some((t) => t.path === 'Chapter1.md')).toBe(false);
+
+    // 5. Respects AI Permissions settings (deny blocks move_folder)
+    useAIPermissionsStore.getState().setDomainPermission('fileRenameAndMove', 'deny');
+    const deniedMove = await toolExecutorRegistry.executeBatch(
+      [
+        {
+          call_id: 'mf-deny',
+          tool_name: 'move_folder',
+          arguments: { source_path: 'LoreBook', destination_folder: 'Trash' },
+        },
+      ],
+      ctx,
+    );
+    expect(deniedMove[0].ok).toBe(false);
+    expect(deniedMove[0].error).toContain('disabled');
   });
 });

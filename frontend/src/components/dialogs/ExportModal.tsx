@@ -1,16 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Download, FileText, Printer, X } from 'lucide-react';
 import { formatRegistry } from '../../features/formats/FormatRegistry';
-import type { CanonicalDocument } from '../../features/formats/CanonicalDocument';
+import { createEmptyDocument, type CanonicalDocument } from '../../features/formats/CanonicalDocument';
 import { analyzeExportFidelity } from '../../features/formats/ExportFidelityAnalyzer';
 import { browserFileSystemAdapter } from '../../core/filesystem/BrowserFileSystemAdapter';
 import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
+import { getFileSystemAdapter, hasReadableFileTarget, resolveFileTarget } from '../../core/filesystem/fileSystemProvider';
+import { useSettingsStore } from '../../stores/useSettingsStore';
+import type { WorkspaceFile } from '../../store/useWorkspaceStore';
 
 export interface ExportModalProps {
     isOpen: boolean;
     fileName: string;
     canonicalContent?: CanonicalDocument;
+    targetFile?: WorkspaceFile | null;
     onClose: () => void;
 }
 
@@ -94,11 +98,58 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     isOpen,
     fileName,
     canonicalContent,
+    targetFile,
     onClose,
 }) => {
-    const [selectedId, setSelectedId] = useState<ExportTargetId>('docx');
+    const defaultExportFormat = useSettingsStore((s) => s.files.defaultExportFormat);
+    const [selectedId, setSelectedId] = useState<ExportTargetId>(defaultExportFormat);
     const [isExporting, setIsExporting] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [loadedCanonical, setLoadedCanonical] = useState<CanonicalDocument | undefined>(undefined);
+
+    useEffect(() => {
+        if (!isOpen) {
+            setLoadedCanonical(undefined);
+            return;
+        }
+        setSelectedId(defaultExportFormat);
+        if (canonicalContent || !targetFile || !hasReadableFileTarget(targetFile)) {
+            return;
+        }
+        let cancelled = false;
+        void (async () => {
+            try {
+                const srcAdapter = formatRegistry.getAdapterForExtension(targetFile.name);
+                const isBin = Boolean(srcAdapter?.isBinary);
+                const fsAdapter = getFileSystemAdapter(targetFile);
+                const res = await fsAdapter.readFile(resolveFileTarget(targetFile), { binary: isBin });
+                let doc: CanonicalDocument;
+                if (srcAdapter) {
+                    doc = isBin
+                        ? (res.binaryContent && res.binaryContent.byteLength > 0
+                              ? await srcAdapter.import(res.binaryContent)
+                              : createEmptyDocument())
+                        : await srcAdapter.import(res.content.replace(/\r\n/g, '\n'));
+                } else {
+                    doc = {
+                        type: 'document',
+                        children: res.content.split(/\n\n+/).map((p) => ({
+                            type: 'paragraph',
+                            children: [{ type: 'text', text: p }],
+                        })),
+                    };
+                }
+                if (!cancelled) setLoadedCanonical(doc);
+            } catch (err: any) {
+                if (!cancelled) setError(err?.message || 'Failed to read file for export.');
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen, canonicalContent, targetFile]);
+
+    const effectiveCanonical = canonicalContent ?? loadedCanonical;
 
     const handleClose = () => {
         if (isExporting) return;
@@ -126,10 +177,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         : fileName || 'Untitled';
 
     const selectedOption = EXPORT_OPTIONS.find((o) => o.id === selectedId) ?? EXPORT_OPTIONS[0];
-    const fidelityReport = analyzeExportFidelity(canonicalContent, selectedId);
+    const fidelityReport = analyzeExportFidelity(effectiveCanonical, selectedId);
 
     const handleConfirmExport = async () => {
-        if (!canonicalContent) {
+        if (!effectiveCanonical) {
             setError('No document content available to export.');
             return;
         }
@@ -169,7 +220,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     setIsExporting(false);
                     return;
                 }
-                const exportedData = await adapter.export(canonicalContent);
+                const exportedData = await adapter.export(effectiveCanonical);
                 await nativeFileSystemAdapter.writeFile(
                     savePath,
                     exportedData,
@@ -191,7 +242,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     ],
                 });
 
-                const exportedData = await adapter.export(canonicalContent);
+                const exportedData = await adapter.export(effectiveCanonical);
                 await browserFileSystemAdapter.writeFile(
                     handle,
                     exportedData,
@@ -199,7 +250,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     handle.name || suggestedName
                 );
             } else {
-                const exportedData = await adapter.export(canonicalContent);
+                const exportedData = await adapter.export(effectiveCanonical);
                 const blobPart =
                     exportedData instanceof Uint8Array
                         ? new Uint8Array(exportedData)

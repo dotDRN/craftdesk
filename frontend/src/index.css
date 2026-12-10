@@ -1,5 +1,33 @@
 @import "tailwindcss";
 
+/* Global UI Density & Reduced Motion Modes (driven by useSettingsStore) */
+:root {
+  --ui-row-py: 0.375rem;
+  --ui-panel-pad: 1rem;
+  --ui-control-h: 2rem;
+}
+
+[data-density="compact"] {
+  --ui-row-py: 0.25rem;
+  --ui-panel-pad: 0.75rem;
+  --ui-control-h: 1.75rem;
+}
+
+[data-density="spacious"] {
+  --ui-row-py: 0.5rem;
+  --ui-panel-pad: 1.25rem;
+  --ui-control-h: 2.25rem;
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 /* Constrain pasted blocks, code, URLs, and tables strictly within editor page margins */
 .lexical-prose-content,
 .lexical-prose-content > * {

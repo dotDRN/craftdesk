@@ -77,7 +77,7 @@ export const DEFAULT_AI_PERMISSIONS: AIPermissionsConfig = {
 
 function clampSteps(n: number): number {
   if (!Number.isFinite(n)) return 6;
-  return Math.max(1, Math.min(12, Math.round(n)));
+  return Math.max(1, Math.min(25, Math.round(n)));
 }
 
 function loadStoredPermissions(projectId: string | null = null): AIPermissionsConfig {

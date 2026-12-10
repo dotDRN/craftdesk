@@ -1,4 +1,4 @@
-const PROTECTED_DIRS = new Set(['.git', '.studio', 'node_modules']);
+const PROTECTED_DIRS = new Set(['.git', '.studio', 'node_modules', '.trash']);
 const DRIVE_LETTER_RE = /^[A-Za-z]:/;
 
 /**

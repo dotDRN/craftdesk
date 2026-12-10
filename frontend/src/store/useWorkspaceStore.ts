@@ -17,19 +17,23 @@ import {
     resolveFileTarget,
 } from '../core/filesystem/fileSystemProvider';
 import {
+    getBaseName,
     getParentPath,
     isDesktopRuntime,
     joinPath,
     normalizeSlashes,
     type FileEntryNode,
 } from '../core/filesystem/IFileSystemAdapter';
+import { trashManager, getExpiredTrashItems, type TrashItem } from '../core/filesystem/TrashManager';
 import { workspaceIndexSync, type ProjectInfo } from '../core/filesystem/WorkspaceIndexSync';
 import { useContextStore } from '../stores/useContextStore';
 import { useChatStore } from '../stores/useChatStore';
 import { useAIPermissionsStore } from '../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../stores/useAIAgentStore';
 import { useProposalStore } from '../stores/useProposalStore';
+import { useFileClipboardStore } from '../stores/useFileClipboardStore';
 import { useUIStore } from '../stores/useUIStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { create } from 'zustand';
 
 export interface RecentProjectEntry {
@@ -98,6 +102,9 @@ interface WorkspaceStore {
     error: string | null;
     pendingDraftRecovery: DraftRecoveryState | null;
     pendingConflict: FileConflictState | null;
+    trashItems: TrashItem[];
+    selectedNodePath: string;
+    expandedFolders: string[];
 
     initWorkspace: () => Promise<void>;
     refreshRecentProjects: () => Promise<void>;
@@ -122,17 +129,30 @@ interface WorkspaceStore {
     resolveConflictReloadDisk: () => Promise<void>;
     resolveConflictOverwrite: () => Promise<void>;
     closeTab: (path: string) => void;
+    closeOtherTabs: (keepPath: string) => void;
+    closeTabsToRight: (path: string) => void;
+    closeSavedTabs: () => void;
+    closeAllTabs: () => void;
     setActiveTab: (path: string) => void;
     markDirty: (path: string, isDirty: boolean) => void;
     setTabSaving: (path: string, isSaving: boolean, error?: string | null) => void;
     updateCleanSnapshot: (path: string, cleanSnapshot: string, diskBaselineTimestamp?: number) => void;
     updateTabContent: (path: string, canonical: CanonicalDocument) => void;
+    saveTabNow: (path: string) => Promise<boolean>;
+    saveAllTabs: () => Promise<number>;
+    saveTabAs: (path: string, newRelativePath: string) => Promise<string>;
     createFile: (parentFolder: WorkspaceFolder, name: string) => Promise<void>;
     createFolder: (parentFolder: WorkspaceFolder, name: string) => Promise<void>;
     renameFile: (file: WorkspaceFile, newName: string) => Promise<void>;
     renameFolder: (folder: WorkspaceFolder, newName: string) => Promise<void>;
-    deleteFile: (file: WorkspaceFile) => Promise<void>;
-    deleteFolder: (folder: WorkspaceFolder) => Promise<void>;
+    deleteFile: (file: WorkspaceFile, options?: { permanent?: boolean }) => Promise<void>;
+    deleteFolder: (folder: WorkspaceFolder, options?: { permanent?: boolean }) => Promise<void>;
+    refreshTrash: () => Promise<void>;
+    restoreFromTrash: (itemId: string) => Promise<{ restoredPath: string; renamed: boolean }>;
+    permanentlyDeleteTrashItem: (itemId: string) => Promise<void>;
+    emptyTrash: () => Promise<void>;
+    purgeExpiredTrashNow: () => Promise<number>;
+    restoreExpiredTrashItems: () => Promise<{ restored: number; failed: number }>;
     findNodeByRelativePath: (relativePath: string) => WorkspaceFile | WorkspaceFolder | null;
     getCompactWorkspaceTree: () => Array<{ path: string; type: 'file' | 'folder' }>;
     ensureFolderPath: (relativeFolderPath: string) => Promise<WorkspaceFolder>;
@@ -142,6 +162,28 @@ interface WorkspaceStore {
         options?: { openTab?: boolean; overwrite?: boolean }
     ) => Promise<string>;
     moveFile: (file: WorkspaceFile, destinationFolderPath: string) => Promise<string>;
+    moveFolder: (folder: WorkspaceFolder, destinationFolderPath: string) => Promise<string>;
+    copyFile: (file: WorkspaceFile, destinationFolderPath: string, customName?: string) => Promise<string>;
+    duplicateFile: (file: WorkspaceFile) => Promise<string>;
+    copyFolder: (folder: WorkspaceFolder, destinationFolderPath: string, customName?: string) => Promise<string>;
+    duplicateFolder: (folder: WorkspaceFolder) => Promise<string>;
+    pasteFromClipboard: (targetFolder: WorkspaceFolder) => Promise<string[]>;
+    importFilesToFolder: (
+        targetFolder: WorkspaceFolder,
+        options?: { files?: File[]; nativePaths?: string[]; convertToMarkdown?: boolean; openFirst?: boolean }
+    ) => Promise<string[]>;
+    convertFileFormat: (
+        file: WorkspaceFile,
+        targetFormatId: 'md' | 'docx' | 'rtf' | 'html' | 'txt',
+        options?: { openTab?: boolean }
+    ) => Promise<string>;
+    downloadFile: (file: WorkspaceFile) => Promise<void>;
+    setSelectedNodePath: (path: string) => void;
+    toggleFolderExpanded: (path: string) => void;
+    setFolderExpanded: (path: string, expanded: boolean) => void;
+    expandAllFolders: () => void;
+    collapseAllFolders: () => void;
+    revealPathInExplorer: (path: string) => void;
 }
 
 const findNodeByPath = (node: WorkspaceFolder, targetPath: string): WorkspaceFile | WorkspaceFolder | null => {
@@ -156,11 +198,19 @@ const findNodeByPath = (node: WorkspaceFolder, targetPath: string): WorkspaceFil
     return null;
 };
 
+const IGNORED_BROWSER_ENTRY_NAMES = new Set(['.git', '.studio', 'node_modules', '.DS_Store', '.trash']);
+
+function isIgnoredBrowserEntry(name: string): boolean {
+    if (IGNORED_BROWSER_ENTRY_NAMES.has(name)) return true;
+    return useSettingsStore.getState().files.ignoredFolders.includes(name);
+}
+
 const buildTree = async (dirHandle: any, parentPath = '', parentHandle: any | null = null): Promise<WorkspaceFolder> => {
     const children: (WorkspaceFile | WorkspaceFolder)[] = [];
     
     // @ts-ignore
     for await (const [name, handle] of dirHandle.entries()) {
+        if (isIgnoredBrowserEntry(name)) continue;
         const path = parentPath ? `${parentPath}/${name}` : name;
         if (handle.kind === 'file') {
             children.push({ path, name, handle, parentHandle: dirHandle, isDirty: false });
@@ -311,9 +361,199 @@ function upsertRecentProjectList(
         }
         return true;
     });
-    const next = [entry, ...filtered].slice(0, 40);
+    const maxRecents = useSettingsStore.getState().general.maxRecentProjects;
+    const next = [entry, ...filtered].slice(0, maxRecents);
     saveStoredRecentProjects(next);
     return next;
+}
+
+const EXPANDED_FOLDERS_STORAGE_PREFIX = 'writing-studio-expanded-folders';
+
+function getExpandedFoldersStorageKey(projectId: string | null): string {
+    return projectId ? `${EXPANDED_FOLDERS_STORAGE_PREFIX}:${projectId}` : EXPANDED_FOLDERS_STORAGE_PREFIX;
+}
+
+function loadExpandedFolders(projectId: string | null): string[] {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            const raw = window.localStorage.getItem(getExpandedFoldersStorageKey(projectId));
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+            }
+        }
+    } catch {
+        // Ignore
+    }
+    return [];
+}
+
+function saveExpandedFolders(projectId: string | null, expanded: string[]): void {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(getExpandedFoldersStorageKey(projectId), JSON.stringify(expanded));
+        }
+    } catch {
+        // Ignore
+    }
+}
+
+const tabSaveFlushers = new Map<string, () => Promise<boolean>>();
+
+export function registerTabSaveFlusher(path: string, flusher: () => Promise<boolean>): () => void {
+    tabSaveFlushers.set(path, flusher);
+    return () => {
+        if (tabSaveFlushers.get(path) === flusher) {
+            tabSaveFlushers.delete(path);
+        }
+    };
+}
+
+async function migrateFileMetadata(oldPath: string, newPath: string, newName: string): Promise<void> {
+    const oldDraft = await draftManager.getDraft(oldPath);
+    if (oldDraft) {
+        await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+            canonicalContent: oldDraft.canonicalContent,
+            isBinary: oldDraft.isBinary,
+        });
+        await draftManager.clearDraft(oldPath);
+    }
+
+    const ctxStore = useContextStore.getState();
+    const existingPin = ctxStore.attachedFiles.find((f) => f.path === oldPath);
+    if (existingPin) {
+        const { content, scope } = existingPin;
+        ctxStore.detachFile(oldPath);
+        ctxStore.attachFile(newPath, newName, content, scope);
+    }
+
+    if (import.meta.env.MODE !== 'test') {
+        const activeProjId = workspaceIndexSync.getCurrentProjectId();
+        if (activeProjId) {
+            workspaceIndexSync.deleteDocument(activeProjId, oldPath).catch(() => {});
+        }
+    }
+}
+
+async function migrateFolderMetadata(
+    oldFolderPath: string,
+    newFolderPath: string,
+    tabsInFolder: WorkspaceFile[],
+): Promise<void> {
+    const oldPrefix = oldFolderPath + '/';
+    for (const tab of tabsInFolder) {
+        if (tab.path.startsWith(oldPrefix)) {
+            const rest = tab.path.slice(oldPrefix.length);
+            const nextPath = `${newFolderPath}/${rest}`;
+            const oldDraft = await draftManager.getDraft(tab.path);
+            if (oldDraft) {
+                await draftManager.saveDraft(nextPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
+                    canonicalContent: oldDraft.canonicalContent,
+                    isBinary: oldDraft.isBinary,
+                });
+                await draftManager.clearDraft(tab.path);
+            }
+            if (import.meta.env.MODE !== 'test') {
+                const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                if (activeProjId) {
+                    workspaceIndexSync.deleteDocument(activeProjId, tab.path).catch(() => {});
+                }
+            }
+        }
+    }
+
+    const ctxStore = useContextStore.getState();
+    const matchingPins = ctxStore.attachedFiles.filter((f) => f.path.startsWith(oldPrefix));
+    for (const pin of matchingPins) {
+        const rest = pin.path.slice(oldPrefix.length);
+        const nextPath = `${newFolderPath}/${rest}`;
+        ctxStore.detachFile(pin.path);
+        ctxStore.attachFile(nextPath, pin.name, pin.content, pin.scope);
+    }
+}
+
+async function cleanupDeletedFileMetadata(filePath: string): Promise<void> {
+    await draftManager.clearDraft(filePath);
+    const ctxStore = useContextStore.getState();
+    if (ctxStore.isAttached(filePath)) {
+        ctxStore.detachFile(filePath);
+    }
+    if (import.meta.env.MODE !== 'test') {
+        const activeProjId = workspaceIndexSync.getCurrentProjectId();
+        if (activeProjId) {
+            workspaceIndexSync.deleteDocument(activeProjId, filePath).catch(() => {});
+        }
+    }
+}
+
+function collectFolderFilePaths(folder: WorkspaceFolder): string[] {
+    const out: string[] = [];
+    for (const child of folder.children) {
+        if ('children' in child) {
+            out.push(...collectFolderFilePaths(child as WorkspaceFolder));
+        } else {
+            out.push(child.path);
+        }
+    }
+    return out;
+}
+
+async function cleanupDeletedFolderMetadata(folder: WorkspaceFolder): Promise<void> {
+    const oldPrefix = folder.path + '/';
+    const filePaths = collectFolderFilePaths(folder);
+    const ctxStore = useContextStore.getState();
+    const attachedUnder = ctxStore.attachedFiles
+        .filter((f) => f.path.startsWith(oldPrefix))
+        .map((f) => f.path);
+
+    const allPaths = Array.from(new Set([...filePaths, ...attachedUnder]));
+    for (const p of allPaths) {
+        await draftManager.clearDraft(p);
+        if (ctxStore.isAttached(p)) {
+            ctxStore.detachFile(p);
+        }
+        if (import.meta.env.MODE !== 'test') {
+            const activeProjId = workspaceIndexSync.getCurrentProjectId();
+            if (activeProjId) {
+                workspaceIndexSync.deleteDocument(activeProjId, p).catch(() => {});
+            }
+        }
+    }
+}
+
+function generateUniqueChildName(
+    existingChildren: Array<{ name: string }>,
+    desiredName: string,
+    suffixWord = 'copy',
+): string {
+    const existingNames = new Set(existingChildren.map((c) => c.name.toLowerCase()));
+    if (!existingNames.has(desiredName.toLowerCase())) {
+        return desiredName;
+    }
+    const dotIdx = desiredName.lastIndexOf('.');
+    const hasExt = dotIdx > 0;
+    const stem = hasExt ? desiredName.slice(0, dotIdx) : desiredName;
+    const ext = hasExt ? desiredName.slice(dotIdx) : '';
+
+    let candidate = `${stem} ${suffixWord}${ext}`;
+    let counter = 2;
+    while (existingNames.has(candidate.toLowerCase())) {
+        candidate = `${stem} ${suffixWord} ${counter}${ext}`;
+        counter += 1;
+    }
+    return candidate;
+}
+
+function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
+    if (typeof URL.createObjectURL !== 'function') return;
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const teardownActiveProjectState = () => {
@@ -322,6 +562,7 @@ const teardownActiveProjectState = () => {
     useAIAgentStore.getState().keepChanges();
     useProposalStore.getState().reset();
     useContextStore.getState().resetLocalContext();
+    useFileClipboardStore.getState().clearClipboard();
     useUIStore.getState().setContextPopoverOpen(false);
     useChatStore.getState().switchProject(null);
     useAIPermissionsStore.getState().switchProject(null);
@@ -398,10 +639,22 @@ async function activateProjectSession(
               lastOpenedAt: Date.now(),
           };
 
+    const savedExpanded = loadExpandedFolders(projectId);
     useWorkspaceStore.setState((state) => ({
         activeProjectId: projectId,
+        expandedFolders: savedExpanded,
+        selectedNodePath: '',
         recentProjects: upsertRecentProjectList(state.recentProjects, recentEntry),
     }));
+
+    trashManager
+        .listTrashItems({ rootPath: cleanPath, rootHandle: dirHandle })
+        .then((items) => {
+            if (useWorkspaceStore.getState().activeProjectId === projectId) {
+                useWorkspaceStore.setState({ trashItems: items });
+            }
+        })
+        .catch(() => {});
 
     return projectId;
 }
@@ -418,6 +671,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     error: null,
     pendingDraftRecovery: null,
     pendingConflict: null,
+    trashItems: [],
+    selectedNodePath: '',
+    expandedFolders: [],
 
     initWorkspace: async () => {
         // App always starts on the Home Screen instead of auto-opening the previous folder.
@@ -566,10 +822,11 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     throw new Error('Please choose a destination folder.');
                 }
                 const newDirPath = await nativeFileSystemAdapter.createDirectory(parentPath, trimmedName);
+                const starterName = useSettingsStore.getState().files.starterFileName || 'Chapter 1.md';
                 if (createStarterFile) {
                     await nativeFileSystemAdapter.createFile(
                         newDirPath,
-                        'Chapter 1.md',
+                        starterName,
                         `# ${trimmedName}\n\n`
                     );
                 }
@@ -581,13 +838,14 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 throw new Error('Please choose a destination folder.');
             }
             const newHandle = await parentHandle.getDirectoryHandle(trimmedName, { create: true });
+            const starterName = useSettingsStore.getState().files.starterFileName || 'Chapter 1.md';
             if (createStarterFile) {
-                const fileHandle = await newHandle.getFileHandle('Chapter 1.md', { create: true });
+                const fileHandle = await newHandle.getFileHandle(starterName, { create: true });
                 await browserFileSystemAdapter.writeFile(
                     fileHandle,
                     `# ${trimmedName}\n\n`,
                     { force: true },
-                    'Chapter 1.md'
+                    starterName
                 );
             }
             await get().openWorkspaceHandle(newHandle);
@@ -622,6 +880,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             error: null,
             pendingDraftRecovery: null,
             pendingConflict: null,
+            trashItems: [],
+            selectedNodePath: '',
+            expandedFolders: [],
         });
         useUIStore.getState().setActiveDestination('home');
     },
@@ -1157,6 +1418,53 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         });
     },
 
+    closeOtherTabs: (keepPath: string) => {
+        set(state => {
+            const kept = state.openTabs.filter(t => t.path === keepPath);
+            return {
+                openTabs: kept,
+                activeTabPath: kept.length > 0 ? keepPath : null,
+            };
+        });
+    },
+
+    closeTabsToRight: (path: string) => {
+        set(state => {
+            const idx = state.openTabs.findIndex(t => t.path === path);
+            if (idx === -1) return state;
+            const newTabs = state.openTabs.slice(0, idx + 1);
+            const activeStillOpen = newTabs.some(t => t.path === state.activeTabPath);
+            return {
+                openTabs: newTabs,
+                activeTabPath: activeStillOpen ? state.activeTabPath : path,
+            };
+        });
+    },
+
+    closeSavedTabs: () => {
+        set(state => {
+            const newTabs = state.openTabs.filter(t => t.isDirty);
+            const activeStillOpen = newTabs.some(t => t.path === state.activeTabPath);
+            return {
+                openTabs: newTabs,
+                activeTabPath: activeStillOpen
+                    ? state.activeTabPath
+                    : newTabs.length > 0
+                      ? newTabs[newTabs.length - 1].path
+                      : null,
+            };
+        });
+    },
+
+    closeAllTabs: () => {
+        set({
+            openTabs: [],
+            activeTabPath: null,
+            pendingDraftRecovery: null,
+            pendingConflict: null,
+        });
+    },
+
     setActiveTab: (path: string) => {
         set({ activeTabPath: path });
     },
@@ -1208,6 +1516,66 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         set(state => ({
             openTabs: state.openTabs.map(t => t.path === path ? { ...t, canonicalContent: canonical } : t)
         }));
+    },
+
+    saveTabNow: async (path: string) => {
+        const flusher = tabSaveFlushers.get(path);
+        if (flusher) {
+            return flusher();
+        }
+        const currentTab = get().openTabs.find(t => t.path === path);
+        if (!currentTab) return false;
+        if (!currentTab.isDirty) return true;
+        if (!hasReadableFileTarget(currentTab)) return false;
+
+        const adapter = formatRegistry.getAdapterForExtension(currentTab.name);
+        if (!adapter || !currentTab.canonicalContent) return false;
+
+        const fsAdapter = getFileSystemAdapter(currentTab);
+        const target = resolveFileTarget(currentTab);
+        try {
+            get().setTabSaving(path, true, null);
+            const exported = await adapter.export(currentTab.canonicalContent);
+            const snapshot = adapter.isBinary
+                ? JSON.stringify(currentTab.canonicalContent)
+                : (typeof exported === 'string' ? exported : await (exported as Blob).text()).replace(/\r\n/g, '\n');
+
+            const expected = currentTab.loadedLastModified || currentTab.diskBaselineTimestamp;
+            const writeRes = await fsAdapter.writeFile(
+                target,
+                exported,
+                { expectedLastModified: expected },
+                currentTab.path
+            );
+            get().updateCleanSnapshot(path, snapshot, writeRes.newLastModified);
+            await draftManager.clearDraft(path);
+            return true;
+        } catch (err: any) {
+            get().setTabSaving(path, false, err?.message || 'Save failed');
+            return false;
+        }
+    },
+
+    saveAllTabs: async () => {
+        const dirtyTabs = get().openTabs.filter(t => t.isDirty);
+        let saved = 0;
+        for (const tab of dirtyTabs) {
+            const ok = await get().saveTabNow(tab.path);
+            if (ok) saved += 1;
+        }
+        return saved;
+    },
+
+    saveTabAs: async (path: string, newRelativePath: string) => {
+        const tab = get().openTabs.find(t => t.path === path);
+        if (!tab) {
+            throw new Error(`Open tab "${path}" not found.`);
+        }
+        const contentToSave = tab.canonicalContent ?? createEmptyDocument();
+        return get().createFileWithContent(newRelativePath, contentToSave, {
+            openTab: true,
+            overwrite: true,
+        });
     },
 
     createFile: async (parentFolder, name) => {
@@ -1317,14 +1685,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 const newAbsPath = joinPath(nativeParentDir, newName);
                 await nativeFileSystemAdapter.renameEntry(oldAbsPath, newAbsPath, false);
 
-                const oldDraft = await draftManager.getDraft(file.path);
-                if (oldDraft) {
-                    await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
-                        canonicalContent: oldDraft.canonicalContent,
-                        isBinary: oldDraft.isBinary,
-                    });
-                    await draftManager.clearDraft(file.path);
-                }
+                await migrateFileMetadata(file.path, newPath, newName);
 
                 set(state => ({
                     openTabs: state.openTabs.map(t =>
@@ -1339,14 +1700,9 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                             : t
                     ),
                     activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath,
+                    selectedNodePath: state.selectedNodePath === file.path ? newPath : state.selectedNodePath,
                 }));
 
-                if (import.meta.env.MODE !== 'test') {
-                    const activeProjId = workspaceIndexSync.getCurrentProjectId();
-                    if (activeProjId) {
-                        workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
-                    }
-                }
                 await get().refreshWorkspace();
                 return;
             }
@@ -1368,14 +1724,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             
             await file.parentHandle.removeEntry(file.name);
             
-            const oldDraft = await draftManager.getDraft(file.path);
-            if (oldDraft) {
-                await draftManager.saveDraft(newPath, oldDraft.content, oldDraft.diskBaselineTimestamp, {
-                    canonicalContent: oldDraft.canonicalContent,
-                    isBinary: oldDraft.isBinary,
-                });
-                await draftManager.clearDraft(file.path);
-            }
+            await migrateFileMetadata(file.path, newPath, newName);
 
             set(state => ({
                 openTabs: state.openTabs.map(t => 
@@ -1383,16 +1732,11 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                         ? { ...t, name: newName, path: newPath, handle: newFileHandle } 
                         : t
                 ),
-                activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath
+                activeTabPath: state.activeTabPath === file.path ? newPath : state.activeTabPath,
+                selectedNodePath: state.selectedNodePath === file.path ? newPath : state.selectedNodePath,
             }));
             
-            if (import.meta.env.MODE !== 'test') {
-                const activeProjId = workspaceIndexSync.getCurrentProjectId();
-                if (activeProjId) {
-                    workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
-                }
-            }
-            get().refreshWorkspace();
+            await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to rename file: " + e.message);
         }
@@ -1422,6 +1766,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 parts.push(newName);
                 const newFolderPath = parts.join('/');
 
+                await migrateFolderMetadata(folder.path, newFolderPath, get().openTabs);
+
                 set(state => {
                     let newActivePath = state.activeTabPath;
                     const newTabs = state.openTabs.map(t => {
@@ -1442,9 +1788,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                         }
                         return t;
                     });
+                    const newExpanded = state.expandedFolders.map(p =>
+                        p === folder.path ? newFolderPath : p.startsWith(oldPrefix) ? `${newFolderPath}/${p.slice(oldPrefix.length)}` : p
+                    );
+                    saveExpandedFolders(state.activeProjectId, newExpanded);
                     return {
                         openTabs: newTabs,
                         activeTabPath: newActivePath,
+                        expandedFolders: newExpanded,
+                        selectedNodePath: state.selectedNodePath === folder.path ? newFolderPath : state.selectedNodePath,
                     };
                 });
 
@@ -1479,15 +1831,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             await folder.parentHandle.removeEntry(folder.name, { recursive: true });
             
             const oldPrefix = folder.path + '/';
+            const parts = folder.path.split('/');
+            parts.pop();
+            parts.push(newName);
+            const newFolderPath = parts.join('/');
+            await migrateFolderMetadata(folder.path, newFolderPath, get().openTabs);
+
             set(state => {
                 let newActivePath = state.activeTabPath;
                 const newTabs = state.openTabs.map(t => {
                     if (t.path.startsWith(oldPrefix)) {
                         const restOfPath = t.path.substring(oldPrefix.length);
-                        const parts = folder.path.split('/');
-                        parts.pop();
-                        parts.push(newName);
-                        const newFolderPath = parts.join('/');
                         const newPath = newFolderPath + '/' + restOfPath;
                         
                         if (state.activeTabPath === t.path) {
@@ -1497,10 +1851,16 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                     }
                     return t;
                 });
+                const newExpanded = state.expandedFolders.map(p =>
+                    p === folder.path ? newFolderPath : p.startsWith(oldPrefix) ? `${newFolderPath}/${p.slice(oldPrefix.length)}` : p
+                );
+                saveExpandedFolders(state.activeProjectId, newExpanded);
                 
                 return { 
                     openTabs: newTabs,
-                    activeTabPath: newActivePath
+                    activeTabPath: newActivePath,
+                    expandedFolders: newExpanded,
+                    selectedNodePath: state.selectedNodePath === folder.path ? newFolderPath : state.selectedNodePath,
                 };
             });
             
@@ -1524,7 +1884,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
     },
 
-    deleteFile: async (file) => {
+    deleteFile: async (file, options) => {
         const nativeAbsPath =
             file.absolutePath || (typeof file.handle === 'string' ? file.handle : null);
 
@@ -1533,16 +1893,32 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
 
         try {
-            if (nativeAbsPath && (!file.parentHandle || typeof file.parentHandle.removeEntry !== 'function')) {
-                await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, false);
-                await draftManager.clearDraft(file.path);
-                get().closeTab(file.path);
-                if (import.meta.env.MODE !== 'test') {
-                    const activeProjId = workspaceIndexSync.getCurrentProjectId();
-                    if (activeProjId) {
-                        workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+            const { rootPath, rootHandle } = get();
+            const permanent = Boolean(options?.permanent);
+
+            if (!permanent && (rootPath || rootHandle)) {
+                if (file.parentHandle && typeof file.parentHandle.queryPermission === 'function') {
+                    const perm = await file.parentHandle.queryPermission({ mode: 'readwrite' });
+                    if (perm !== 'granted' && typeof file.parentHandle.requestPermission === 'function') {
+                        const granted = await file.parentHandle.requestPermission({ mode: 'readwrite' });
+                        if (granted !== 'granted') {
+                            throw new Error('Write permission is required to move files to Trash.');
+                        }
                     }
                 }
+                const retentionDays = useSettingsStore.getState().files.trashRetentionDays;
+                await trashManager.moveToTrash({ rootPath, rootHandle }, file, Date.now(), retentionDays);
+                await cleanupDeletedFileMetadata(file.path);
+                get().closeTab(file.path);
+                await get().refreshTrash();
+                await get().refreshWorkspace();
+                return;
+            }
+
+            if (nativeAbsPath && (!file.parentHandle || typeof file.parentHandle.removeEntry !== 'function')) {
+                await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, false);
+                await cleanupDeletedFileMetadata(file.path);
+                get().closeTab(file.path);
                 await get().refreshWorkspace();
                 return;
             }
@@ -1557,21 +1933,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 }
             }
             await file.parentHandle.removeEntry(file.name);
-            await draftManager.clearDraft(file.path);
+            await cleanupDeletedFileMetadata(file.path);
             get().closeTab(file.path);
-            if (import.meta.env.MODE !== 'test') {
-                const activeProjId = workspaceIndexSync.getCurrentProjectId();
-                if (activeProjId) {
-                    workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
-                }
-            }
             await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to delete file: " + e.message);
         }
     },
 
-    deleteFolder: async (folder) => {
+    deleteFolder: async (folder, options) => {
         const nativeAbsPath =
             folder.absolutePath || (typeof folder.handle === 'string' ? folder.handle : null);
 
@@ -1580,12 +1950,20 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
 
         try {
-            if (nativeAbsPath && (!folder.parentHandle || typeof folder.parentHandle.removeEntry !== 'function')) {
+            const { rootPath, rootHandle } = get();
+            const permanent = Boolean(options?.permanent);
+
+            if (!permanent && (rootPath || rootHandle)) {
+                const retentionDays = useSettingsStore.getState().files.trashRetentionDays;
+                await trashManager.moveToTrash({ rootPath, rootHandle }, folder, Date.now(), retentionDays);
+            } else if (nativeAbsPath && (!folder.parentHandle || typeof folder.parentHandle.removeEntry !== 'function')) {
                 await nativeFileSystemAdapter.deleteEntry(nativeAbsPath, true);
             } else {
                 await folder.parentHandle.removeEntry(folder.name, { recursive: true });
             }
-            
+
+            await cleanupDeletedFolderMetadata(folder);
+
             const oldPrefix = folder.path + '/';
             set(state => {
                 const newTabs = state.openTabs.filter(t => !t.path.startsWith(oldPrefix));
@@ -1593,13 +1971,90 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
                 if (newActivePath && newActivePath.startsWith(oldPrefix)) {
                     newActivePath = newTabs.length > 0 ? newTabs[newTabs.length-1].path : null;
                 }
-                return { openTabs: newTabs, activeTabPath: newActivePath };
+                const newExpanded = state.expandedFolders.filter(p => p !== folder.path && !p.startsWith(oldPrefix));
+                saveExpandedFolders(state.activeProjectId, newExpanded);
+                return {
+                    openTabs: newTabs,
+                    activeTabPath: newActivePath,
+                    expandedFolders: newExpanded,
+                    selectedNodePath: state.selectedNodePath === folder.path || state.selectedNodePath.startsWith(oldPrefix) ? '' : state.selectedNodePath,
+                };
             });
-            
+
+            if (!permanent) {
+                await get().refreshTrash();
+            }
             await get().refreshWorkspace();
         } catch (e: any) {
             throw new Error("Failed to delete folder: " + e.message);
         }
+    },
+
+    refreshTrash: async () => {
+        const { rootPath, rootHandle } = get();
+        if (!rootPath && !rootHandle) {
+            set({ trashItems: [] });
+            return;
+        }
+        try {
+            const items = await trashManager.listTrashItems({ rootPath, rootHandle });
+            set({ trashItems: items });
+        } catch {
+            // Ignore trash read failure
+        }
+    },
+
+    restoreFromTrash: async (itemId: string) => {
+        const { rootPath, rootHandle } = get();
+        const res = await trashManager.restoreTrashItem({ rootPath, rootHandle }, itemId);
+        await get().refreshTrash();
+        await get().refreshWorkspace();
+        return { restoredPath: res.restoredPath, renamed: res.renamed };
+    },
+
+    permanentlyDeleteTrashItem: async (itemId: string) => {
+        const { rootPath, rootHandle } = get();
+        await trashManager.permanentlyDeleteTrashItem({ rootPath, rootHandle }, itemId);
+        await get().refreshTrash();
+    },
+
+    emptyTrash: async () => {
+        const { rootPath, rootHandle } = get();
+        await trashManager.emptyTrash({ rootPath, rootHandle });
+        set({ trashItems: [] });
+    },
+
+    purgeExpiredTrashNow: async () => {
+        const { rootPath, rootHandle } = get();
+        if (!rootPath && !rootHandle) return 0;
+        const retentionDays = useSettingsStore.getState().files.trashRetentionDays;
+        const { purgedCount, remaining } = await trashManager.purgeExpiredTrash(
+            { rootPath, rootHandle },
+            Date.now(),
+            retentionDays,
+        );
+        set({ trashItems: remaining });
+        return purgedCount;
+    },
+
+    restoreExpiredTrashItems: async () => {
+        const { rootPath, rootHandle, trashItems } = get();
+        if (!rootPath && !rootHandle) return { restored: 0, failed: 0 };
+        const retentionDays = useSettingsStore.getState().files.trashRetentionDays;
+        const expired = getExpiredTrashItems(trashItems, retentionDays);
+        let restored = 0;
+        let failed = 0;
+        for (const item of expired) {
+            try {
+                await trashManager.restoreTrashItem({ rootPath, rootHandle }, item.id);
+                restored += 1;
+            } catch {
+                failed += 1;
+            }
+        }
+        await get().refreshTrash();
+        await get().refreshWorkspace();
+        return { restored, failed };
     },
 
     findNodeByRelativePath: (relativePath: string) => {
@@ -1857,15 +2312,573 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             }));
         }
 
-        if (import.meta.env.MODE !== 'test') {
-            const activeProjId = workspaceIndexSync.getCurrentProjectId();
-            if (activeProjId) {
-                workspaceIndexSync.deleteDocument(activeProjId, file.path).catch(() => {});
+        await migrateFileMetadata(file.path, newRelPath, file.name);
+        await get().refreshWorkspace();
+        return newRelPath;
+    },
+
+    moveFolder: async (folder, destinationFolderPath) => {
+        if (!folder.path) {
+            throw new Error('Cannot move workspace root.');
+        }
+        const cleanDestFolder = destinationFolderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (cleanDestFolder === folder.path || cleanDestFolder.startsWith(folder.path + '/')) {
+            throw new Error('Cannot move a folder into itself or one of its subfolders.');
+        }
+
+        const newFolderPath = cleanDestFolder ? `${cleanDestFolder}/${folder.name}` : folder.name;
+        if (newFolderPath === folder.path) return newFolderPath;
+
+        const destFolder = await get().ensureFolderPath(cleanDestFolder);
+        const conflict = destFolder.children.find((c) => c.name === folder.name);
+        if (conflict) {
+            throw new Error(`Destination already contains "${newFolderPath}".`);
+        }
+
+        const nativeParentDir =
+            typeof folder.parentHandle === 'string'
+                ? folder.parentHandle
+                : folder.absolutePath
+                  ? getParentPath(folder.absolutePath)
+                  : null;
+
+        const destNativeDir =
+            destFolder.absolutePath ||
+            (typeof destFolder.handle === 'string' ? destFolder.handle : null);
+
+        const oldPrefix = folder.path + '/';
+        await migrateFolderMetadata(folder.path, newFolderPath, get().openTabs);
+
+        if (
+            nativeParentDir &&
+            destNativeDir &&
+            (!folder.parentHandle || typeof folder.parentHandle.getDirectoryHandle !== 'function')
+        ) {
+            const oldAbsPath = folder.absolutePath || joinPath(nativeParentDir, folder.name);
+            const newAbsPath = joinPath(destNativeDir, folder.name);
+            await nativeFileSystemAdapter.renameEntry(oldAbsPath, newAbsPath, true);
+
+            set((state) => {
+                let newActivePath = state.activeTabPath;
+                const newTabs = state.openTabs.map((t) => {
+                    if (t.path.startsWith(oldPrefix)) {
+                        const rest = t.path.slice(oldPrefix.length);
+                        const nextTabPath = `${newFolderPath}/${rest}`;
+                        const nextAbsPath = joinPath(newAbsPath, rest);
+                        if (state.activeTabPath === t.path) newActivePath = nextTabPath;
+                        return {
+                            ...t,
+                            path: nextTabPath,
+                            absolutePath: nextAbsPath,
+                            handle: nextAbsPath,
+                            parentHandle: getParentPath(nextAbsPath),
+                        };
+                    }
+                    return t;
+                });
+                const newExpanded = state.expandedFolders.map((p) =>
+                    p === folder.path
+                        ? newFolderPath
+                        : p.startsWith(oldPrefix)
+                          ? `${newFolderPath}/${p.slice(oldPrefix.length)}`
+                          : p
+                );
+                saveExpandedFolders(state.activeProjectId, newExpanded);
+                return {
+                    openTabs: newTabs,
+                    activeTabPath: newActivePath,
+                    expandedFolders: newExpanded,
+                    selectedNodePath: state.selectedNodePath === folder.path ? newFolderPath : state.selectedNodePath,
+                };
+            });
+        } else {
+            const copyDir = async (srcHandle: any, destHandle: any) => {
+                for await (const [itemName, itemHandle] of srcHandle.entries()) {
+                    if (itemHandle.kind === 'file') {
+                        const newFileHandle = await destHandle.getFileHandle(itemName, { create: true });
+                        const fileData = await itemHandle.getFile();
+                        const writable = await newFileHandle.createWritable();
+                        await writable.write(await fileData.arrayBuffer());
+                        await writable.close();
+                    } else if (itemHandle.kind === 'directory') {
+                        const newDirHandle = await destHandle.getDirectoryHandle(itemName, { create: true });
+                        await copyDir(itemHandle, newDirHandle);
+                    }
+                }
+            };
+
+            const newDirHandle = await destFolder.handle.getDirectoryHandle(folder.name, { create: true });
+            await copyDir(folder.handle, newDirHandle);
+            await folder.parentHandle.removeEntry(folder.name, { recursive: true });
+
+            set((state) => {
+                let newActivePath = state.activeTabPath;
+                const newTabs = state.openTabs.map((t) => {
+                    if (t.path.startsWith(oldPrefix)) {
+                        const rest = t.path.slice(oldPrefix.length);
+                        const nextTabPath = `${newFolderPath}/${rest}`;
+                        if (state.activeTabPath === t.path) newActivePath = nextTabPath;
+                        return { ...t, path: nextTabPath };
+                    }
+                    return t;
+                });
+                const newExpanded = state.expandedFolders.map((p) =>
+                    p === folder.path
+                        ? newFolderPath
+                        : p.startsWith(oldPrefix)
+                          ? `${newFolderPath}/${p.slice(oldPrefix.length)}`
+                          : p
+                );
+                saveExpandedFolders(state.activeProjectId, newExpanded);
+                return {
+                    openTabs: newTabs,
+                    activeTabPath: newActivePath,
+                    expandedFolders: newExpanded,
+                    selectedNodePath: state.selectedNodePath === folder.path ? newFolderPath : state.selectedNodePath,
+                };
+            });
+
+            await get().refreshWorkspace();
+            const freshRoot = get().rootFolder;
+            if (freshRoot) {
+                set((state) => ({
+                    openTabs: state.openTabs.map((t) => {
+                        const freshNode = findNodeByPath(freshRoot, t.path);
+                        if (freshNode && !('children' in freshNode)) {
+                            return {
+                                ...t,
+                                handle: (freshNode as WorkspaceFile).handle,
+                                parentHandle: (freshNode as WorkspaceFile).parentHandle,
+                            };
+                        }
+                        return t;
+                    }),
+                }));
             }
+            return newFolderPath;
+        }
+
+        await get().refreshWorkspace();
+        return newFolderPath;
+    },
+
+    copyFile: async (file, destinationFolderPath, customName) => {
+        const cleanDestFolder = destinationFolderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const destFolder = await get().ensureFolderPath(cleanDestFolder);
+        const targetName = customName
+            ? customName
+            : generateUniqueChildName(destFolder.children, file.name, 'copy');
+        const newRelPath = cleanDestFolder ? `${cleanDestFolder}/${targetName}` : targetName;
+
+        const destNativeDir =
+            destFolder.absolutePath ||
+            (typeof destFolder.handle === 'string' ? destFolder.handle : null);
+        const srcNativePath =
+            file.absolutePath || (typeof file.handle === 'string' ? file.handle : null);
+
+        if (destNativeDir && srcNativePath && (!destFolder.handle || typeof destFolder.handle.getFileHandle !== 'function')) {
+            const destAbs = joinPath(destNativeDir, targetName);
+            await nativeFileSystemAdapter.copyFileEntry(srcNativePath, destAbs);
+        } else if (file.handle && typeof file.handle.getFile === 'function' && destFolder.handle) {
+            const fileObj = await file.handle.getFile();
+            const newHandle = await destFolder.handle.getFileHandle(targetName, { create: true });
+            const writable = await newHandle.createWritable();
+            await writable.write(await fileObj.arrayBuffer());
+            await writable.close();
+        } else {
+            throw new Error(`Cannot copy file "${file.path}".`);
         }
 
         await get().refreshWorkspace();
         return newRelPath;
+    },
+
+    duplicateFile: async (file) => {
+        const parentRel = getParentPath(file.path);
+        return get().copyFile(file, parentRel);
+    },
+
+    copyFolder: async (folder, destinationFolderPath, customName) => {
+        if (!folder.path) {
+            throw new Error('Cannot copy workspace root.');
+        }
+        const cleanDestFolder = destinationFolderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (cleanDestFolder === folder.path || cleanDestFolder.startsWith(folder.path + '/')) {
+            throw new Error('Cannot copy a folder into itself or one of its subfolders.');
+        }
+        const destFolder = await get().ensureFolderPath(cleanDestFolder);
+        const targetName = customName
+            ? customName
+            : generateUniqueChildName(destFolder.children, folder.name, 'copy');
+        const newRelPath = cleanDestFolder ? `${cleanDestFolder}/${targetName}` : targetName;
+
+        const destNativeDir =
+            destFolder.absolutePath ||
+            (typeof destFolder.handle === 'string' ? destFolder.handle : null);
+        const srcNativePath =
+            folder.absolutePath || (typeof folder.handle === 'string' ? folder.handle : null);
+
+        if (destNativeDir && srcNativePath && (!destFolder.handle || typeof destFolder.handle.getDirectoryHandle !== 'function')) {
+            const destAbs = joinPath(destNativeDir, targetName);
+            await nativeFileSystemAdapter.copyDirectoryEntry(srcNativePath, destAbs);
+        } else if (folder.handle && destFolder.handle && typeof destFolder.handle.getDirectoryHandle === 'function') {
+            const copyDir = async (srcHandle: any, destParentHandle: any, dirName: string) => {
+                const createdDir = await destParentHandle.getDirectoryHandle(dirName, { create: true });
+                for await (const [entryName, entryHandle] of srcHandle.entries()) {
+                    if (entryHandle.kind === 'file') {
+                        const fileData = await entryHandle.getFile();
+                        const targetFile = await createdDir.getFileHandle(entryName, { create: true });
+                        const writable = await targetFile.createWritable();
+                        await writable.write(await fileData.arrayBuffer());
+                        await writable.close();
+                    } else if (entryHandle.kind === 'directory') {
+                        await copyDir(entryHandle, createdDir, entryName);
+                    }
+                }
+            };
+            await copyDir(folder.handle, destFolder.handle, targetName);
+        } else {
+            throw new Error(`Cannot copy folder "${folder.path}".`);
+        }
+
+        await get().refreshWorkspace();
+        return newRelPath;
+    },
+
+    duplicateFolder: async (folder) => {
+        const parentRel = getParentPath(folder.path);
+        return get().copyFolder(folder, parentRel);
+    },
+
+    pasteFromClipboard: async (targetFolder) => {
+        const clipboard = useFileClipboardStore.getState();
+        if (!clipboard.mode || clipboard.items.length === 0) return [];
+
+        const destPath = targetFolder.path || '';
+        const resultingPaths: string[] = [];
+
+        for (const entry of clipboard.items) {
+            const node = get().findNodeByRelativePath(entry.path);
+            if (!node) continue;
+
+            if (clipboard.mode === 'cut') {
+                if ('children' in node) {
+                    resultingPaths.push(await get().moveFolder(node as WorkspaceFolder, destPath));
+                } else {
+                    resultingPaths.push(await get().moveFile(node as WorkspaceFile, destPath));
+                }
+            } else {
+                if ('children' in node) {
+                    resultingPaths.push(await get().copyFolder(node as WorkspaceFolder, destPath));
+                } else {
+                    resultingPaths.push(await get().copyFile(node as WorkspaceFile, destPath));
+                }
+            }
+        }
+
+        if (clipboard.mode === 'cut') {
+            clipboard.clearClipboard();
+        }
+        return resultingPaths;
+    },
+
+    importFilesToFolder: async (targetFolder, options) => {
+        const destRel = targetFolder.path || '';
+        const destFolder = await get().ensureFolderPath(destRel);
+        const importedPaths: string[] = [];
+
+        const writeImportedBytes = async (
+            rawName: string,
+            bytes: Uint8Array,
+            textContent?: string,
+        ) => {
+            let finalName = rawName;
+            let payload: string | Uint8Array = bytes;
+
+            if (options?.convertToMarkdown) {
+                const sourceAdapter = formatRegistry.getAdapterForExtension(rawName);
+                if (sourceAdapter && sourceAdapter.id !== 'md') {
+                    const input = sourceAdapter.isBinary
+                        ? new Uint8Array(bytes).buffer
+                        : (textContent ?? new TextDecoder().decode(bytes));
+                    const canonical = await sourceAdapter.import(input);
+                    const mdAdapter = formatRegistry.getAdapter('md');
+                    if (mdAdapter) {
+                        const exportedMd = await mdAdapter.export(canonical);
+                        payload = typeof exportedMd === 'string' ? exportedMd : new TextDecoder().decode(exportedMd as any);
+                        const dotIdx = rawName.lastIndexOf('.');
+                        finalName = `${dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName}.md`;
+                    }
+                }
+            } else if (!formatRegistry.getAdapterForExtension(rawName)?.isBinary && textContent !== undefined) {
+                payload = textContent;
+            }
+
+            const existingChildren = (get().findNodeByRelativePath(destRel) as WorkspaceFolder | null)?.children ?? destFolder.children;
+            const uniqueName = generateUniqueChildName(existingChildren, finalName, 'imported');
+            const relPath = destRel ? `${destRel}/${uniqueName}` : uniqueName;
+
+            const destNativeDir =
+                destFolder.absolutePath ||
+                (typeof destFolder.handle === 'string' ? destFolder.handle : null);
+
+            if (destNativeDir && (!destFolder.handle || typeof destFolder.handle.getFileHandle !== 'function')) {
+                const absPath = joinPath(destNativeDir, uniqueName);
+                await nativeFileSystemAdapter.writeFile(absPath, payload, { force: true }, relPath);
+            } else if (destFolder.handle && typeof destFolder.handle.getFileHandle === 'function') {
+                const newHandle = await destFolder.handle.getFileHandle(uniqueName, { create: true });
+                await browserFileSystemAdapter.writeFile(newHandle, payload, { force: true }, relPath);
+            }
+            importedPaths.push(relPath);
+        };
+
+        if (options?.nativePaths && options.nativePaths.length > 0) {
+            for (const srcPath of options.nativePaths) {
+                const name = getBaseName(srcPath);
+                if (!name) continue;
+                const readRes = await nativeFileSystemAdapter.readFile(srcPath, { binary: true });
+                const bytes = readRes.binaryContent ? new Uint8Array(readRes.binaryContent) : new Uint8Array(0);
+                const isBin = Boolean(formatRegistry.getAdapterForExtension(name)?.isBinary);
+                const text = isBin ? undefined : new TextDecoder().decode(bytes);
+                await writeImportedBytes(name, bytes, text);
+            }
+        } else if (options?.files && options.files.length > 0) {
+            for (const fileObj of options.files) {
+                const buf = await fileObj.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+                const isBin = Boolean(formatRegistry.getAdapterForExtension(fileObj.name)?.isBinary);
+                const text = isBin ? undefined : await fileObj.text();
+                await writeImportedBytes(fileObj.name, bytes, text);
+            }
+        } else if (isDesktopRuntime()) {
+            const picked = await nativeFileSystemAdapter.pickFiles('Import Files into Workspace', [
+                { name: 'Documents', extensions: ['md', 'markdown', 'txt', 'docx', 'rtf', 'html', 'htm', 'fountain'] },
+                { name: 'All Files', extensions: ['*'] },
+            ]);
+            for (const srcPath of picked) {
+                const name = getBaseName(srcPath);
+                if (!name) continue;
+                const readRes = await nativeFileSystemAdapter.readFile(srcPath, { binary: true });
+                const bytes = readRes.binaryContent ? new Uint8Array(readRes.binaryContent) : new Uint8Array(0);
+                const isBin = Boolean(formatRegistry.getAdapterForExtension(name)?.isBinary);
+                const text = isBin ? undefined : new TextDecoder().decode(bytes);
+                await writeImportedBytes(name, bytes, text);
+            }
+        } else if (typeof window !== 'undefined') {
+            let pickedFiles: File[] = [];
+            if ('showOpenFilePicker' in window) {
+                try {
+                    // @ts-expect-error File System Access API
+                    const handles = await window.showOpenFilePicker({
+                        multiple: true,
+                        types: [
+                            {
+                                description: 'Supported Documents',
+                                accept: {
+                                    'text/markdown': ['.md', '.markdown'],
+                                    'text/plain': ['.txt', '.fountain'],
+                                    'text/html': ['.html', '.htm'],
+                                    'application/rtf': ['.rtf'],
+                                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+                                },
+                            },
+                        ],
+                    });
+                    pickedFiles = await Promise.all(handles.map((h: any) => h.getFile()));
+                } catch (err: any) {
+                    if (err?.name === 'AbortError') return [];
+                }
+            } else {
+                pickedFiles = await new Promise<File[]>((resolve) => {
+                    const input = document.createElement('input');
+                    input.type = 'file';
+                    input.multiple = true;
+                    input.accept = '.md,.markdown,.txt,.docx,.rtf,.html,.htm,.fountain';
+                    input.onchange = () => resolve(Array.from(input.files || []));
+                    input.oncancel = () => resolve([]);
+                    input.click();
+                });
+            }
+            for (const fileObj of pickedFiles) {
+                const buf = await fileObj.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+                const isBin = Boolean(formatRegistry.getAdapterForExtension(fileObj.name)?.isBinary);
+                const text = isBin ? undefined : await fileObj.text();
+                await writeImportedBytes(fileObj.name, bytes, text);
+            }
+        }
+
+        if (importedPaths.length > 0) {
+            await get().refreshWorkspace();
+            if (options?.openFirst !== false) {
+                const firstNode = get().findNodeByRelativePath(importedPaths[0]);
+                if (firstNode && !('children' in firstNode)) {
+                    const adapter = formatRegistry.getAdapterForExtension(firstNode.name);
+                    if (adapter) {
+                        await get().openTab(firstNode as WorkspaceFile);
+                    }
+                }
+            }
+        }
+
+        return importedPaths;
+    },
+
+    convertFileFormat: async (file, targetFormatId, options) => {
+        const targetAdapter = formatRegistry.getAdapter(targetFormatId);
+        if (!targetAdapter) {
+            throw new Error(`Unsupported target format: "${targetFormatId}".`);
+        }
+        const sourceAdapter = formatRegistry.getAdapterForExtension(file.name);
+        const openTab = get().openTabs.find((t) => t.path === file.path);
+
+        let canonical: CanonicalDocument;
+        if (openTab?.canonicalContent) {
+            canonical = openTab.canonicalContent;
+        } else {
+            const isBinary = Boolean(sourceAdapter?.isBinary);
+            const fsAdapter = getFileSystemAdapter(file);
+            const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: isBinary });
+            if (sourceAdapter) {
+                if (isBinary) {
+                    canonical = res.binaryContent && res.binaryContent.byteLength > 0
+                        ? await sourceAdapter.import(res.binaryContent)
+                        : createEmptyDocument();
+                } else {
+                    canonical = await sourceAdapter.import(res.content.replace(/\r\n/g, '\n'));
+                }
+            } else {
+                const lines = res.content.replace(/\r\n/g, '\n').split(/\n\n+/);
+                canonical = {
+                    type: 'document',
+                    children: lines.map((l) => ({
+                        type: 'paragraph',
+                        children: [{ type: 'text', text: l }],
+                    })),
+                };
+            }
+        }
+
+        const parentRel = getParentPath(file.path);
+        const parentFolder = await get().ensureFolderPath(parentRel);
+        const dotIdx = file.name.lastIndexOf('.');
+        const stem = dotIdx > 0 ? file.name.slice(0, dotIdx) : file.name;
+        const desiredExt = targetAdapter.extensions[0] || `.${targetFormatId}`;
+        const desiredName = `${stem}${desiredExt.startsWith('.') ? desiredExt : `.${desiredExt}`}`;
+        const finalName = generateUniqueChildName(parentFolder.children, desiredName, 'converted');
+        const newRelPath = parentRel ? `${parentRel}/${finalName}` : finalName;
+
+        return get().createFileWithContent(newRelPath, canonical, {
+            openTab: options?.openTab ?? false,
+            overwrite: false,
+        });
+    },
+
+    downloadFile: async (file) => {
+        const adapter = formatRegistry.getAdapterForExtension(file.name);
+        const isBinary = Boolean(adapter?.isBinary);
+        const openTab = get().openTabs.find((t) => t.path === file.path);
+
+        let payload: string | ArrayBuffer | Uint8Array | Blob;
+        if (openTab?.canonicalContent && adapter) {
+            payload = await adapter.export(openTab.canonicalContent);
+        } else if (hasReadableFileTarget(file)) {
+            const fsAdapter = getFileSystemAdapter(file);
+            const res = await fsAdapter.readFile(resolveFileTarget(file), { binary: isBinary });
+            payload = isBinary ? (res.binaryContent ?? new ArrayBuffer(0)) : res.content;
+        } else {
+            throw new Error(`File "${file.name}" cannot be read for download.`);
+        }
+
+        if (isDesktopRuntime()) {
+            const ext = file.name.includes('.') ? file.name.split('.').pop() || 'txt' : 'txt';
+            const savePath = await nativeFileSystemAdapter.pickSaveFile(file.name, [
+                { name: adapter?.name || 'Document', extensions: [ext] },
+            ]);
+            if (!savePath) return;
+            await nativeFileSystemAdapter.writeFile(savePath, payload, { force: true }, file.name);
+            return;
+        }
+
+        if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+            try {
+                // @ts-expect-error File System Access API
+                const handle = await window.showSaveFilePicker({ suggestedName: file.name });
+                await browserFileSystemAdapter.writeFile(handle, payload, { force: true }, file.name);
+                return;
+            } catch (err: any) {
+                if (err?.name === 'AbortError') return;
+            }
+        }
+
+        const blobPart = payload instanceof Uint8Array ? new Uint8Array(payload) : payload;
+        const blob = blobPart instanceof Blob ? blobPart : new Blob([blobPart]);
+        triggerBrowserBlobDownload(blob, file.name);
+    },
+
+    setSelectedNodePath: (path: string) => {
+        set({ selectedNodePath: path });
+    },
+
+    toggleFolderExpanded: (path: string) => {
+        set((state) => {
+            const exists = state.expandedFolders.includes(path);
+            const next = exists
+                ? state.expandedFolders.filter((p) => p !== path)
+                : [...state.expandedFolders, path];
+            saveExpandedFolders(state.activeProjectId, next);
+            return { expandedFolders: next };
+        });
+    },
+
+    setFolderExpanded: (path: string, expanded: boolean) => {
+        if (!path) return;
+        set((state) => {
+            const exists = state.expandedFolders.includes(path);
+            if (expanded && exists) return state;
+            if (!expanded && !exists) return state;
+            const next = expanded
+                ? [...state.expandedFolders, path]
+                : state.expandedFolders.filter((p) => p !== path);
+            saveExpandedFolders(state.activeProjectId, next);
+            return { expandedFolders: next };
+        });
+    },
+
+    expandAllFolders: () => {
+        const root = get().rootFolder;
+        if (!root) return;
+        const allFolders: string[] = [];
+        const walk = (folder: WorkspaceFolder) => {
+            for (const child of folder.children) {
+                if ('children' in child) {
+                    allFolders.push(child.path);
+                    walk(child as WorkspaceFolder);
+                }
+            }
+        };
+        walk(root);
+        saveExpandedFolders(get().activeProjectId, allFolders);
+        set({ expandedFolders: allFolders });
+    },
+
+    collapseAllFolders: () => {
+        saveExpandedFolders(get().activeProjectId, []);
+        set({ expandedFolders: [] });
+    },
+
+    revealPathInExplorer: (path: string) => {
+        const clean = normalizeSlashes(path);
+        const parts = clean.split('/').filter(Boolean);
+        const ancestors: string[] = [];
+        for (let i = 1; i < parts.length; i++) {
+            ancestors.push(parts.slice(0, i).join('/'));
+        }
+        set((state) => {
+            const next = Array.from(new Set([...state.expandedFolders, ...ancestors]));
+            saveExpandedFolders(state.activeProjectId, next);
+            return { expandedFolders: next, selectedNodePath: clean };
+        });
     },
 }));
 

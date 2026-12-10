@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { FolderPlus, FolderOpen, X, AlertCircle, Sparkles } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
 import { getFileSystemCapabilities } from '../../features/workspace/FileSystemCapabilities';
@@ -15,18 +16,21 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   onClose,
 }) => {
   const createNewProject = useWorkspaceStore((s) => s.createNewProject);
+  const createStarterDefault = useSettingsStore((s) => s.files.createStarterFileByDefault);
+  const starterFileName = useSettingsStore((s) => s.files.starterFileName);
 
   const [projectName, setProjectName] = useState('');
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [parentHandle, setParentHandle] = useState<any>(null);
   const [parentLabel, setParentLabel] = useState('');
-  const [createStarterFile, setCreateStarterFile] = useState(true);
+  const [createStarterFile, setCreateStarterFile] = useState(createStarterDefault);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
+    setCreateStarterFile(createStarterDefault);
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submitting) {
         onClose();
@@ -215,7 +219,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
             />
             <span className="flex items-center gap-1.5">
               <Sparkles size={12} className="text-[var(--accent-primary)]" />
-              Create starter <code className="font-mono text-[11px]">Chapter 1.md</code>
+              Create starter <code className="font-mono text-[11px]">{starterFileName || 'Chapter 1.md'}</code>
             </span>
           </label>
 

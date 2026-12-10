@@ -56,6 +56,7 @@ from services.web_search_service import (
     WebSearchResultItem,
     web_search_service,
 )
+from services.runtime_settings_service import get_cached_runtime_settings
 
 PROPOSAL_TAG_REGEX = re.compile(
     r"<proposal(?:\s+[^>]*)?>(.*?)</proposal>", re.IGNORECASE | re.DOTALL
@@ -270,7 +271,9 @@ class OrchestratorService:
             )
             distilled_q = self.web_search.distill_query(search_q, selection_hint)
             web_results = await self.web_search.search(
-                distilled_q, max_results=4, search_fn=search_fn
+                distilled_q,
+                max_results=get_cached_runtime_settings().web_search_max_results,
+                search_fn=search_fn,
             )
 
         if is_disconnected is not None and await is_disconnected():

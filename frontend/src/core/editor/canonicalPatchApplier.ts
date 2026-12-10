@@ -29,6 +29,44 @@ function cloneDoc(doc: CanonicalDocument): CanonicalDocument {
   return JSON.parse(JSON.stringify(doc)) as CanonicalDocument;
 }
 
+const FONT_STACK_MAP: Record<string, string> = {
+  inter: 'Inter, system-ui, sans-serif',
+  georgia: 'Georgia, serif',
+  garamond: 'Garamond, serif',
+  'jetbrains mono': '"JetBrains Mono", monospace',
+};
+
+function resolveFontStack(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return FONT_STACK_MAP[trimmed.toLowerCase()] || trimmed;
+}
+
+function applyTextStyleToChildren(
+  nodes: CanonicalNode[],
+  fontFamily?: string,
+  fontSize?: string,
+): CanonicalNode[] {
+  return nodes.map((n) => {
+    if (n.type === 'text') {
+      const nextStyle = {
+        ...(n.style || {}),
+        ...(fontFamily ? { fontFamily } : {}),
+        ...(fontSize ? { fontSize } : {}),
+      };
+      return Object.keys(nextStyle).length > 0 ? { ...n, style: nextStyle } : n;
+    }
+    if ('children' in n && Array.isArray(n.children)) {
+      return {
+        ...n,
+        children: applyTextStyleToChildren(n.children, fontFamily, fontSize) as any,
+      };
+    }
+    return n;
+  });
+}
+
 function applyBlockFormatting(
   el: ElementNode,
   blockType?: AIBlockType | null,
@@ -37,6 +75,8 @@ function applyBlockFormatting(
   indent?: number | null,
   lineHeight?: number | null,
   clearFormatting?: boolean | null,
+  fontFamily?: string | null,
+  fontSize?: string | null,
 ): ElementNode {
   const updated: ElementNode = cloneDoc({ type: 'document', children: [el] }).children[0];
   if (alignment) {
@@ -60,6 +100,11 @@ function applyBlockFormatting(
         return n;
       });
     updated.children = stripMarks(updated.children || []);
+  }
+  const resolvedFont = resolveFontStack(fontFamily);
+  const resolvedSize = fontSize?.trim() || undefined;
+  if (resolvedFont || resolvedSize) {
+    updated.children = applyTextStyleToChildren(updated.children || [], resolvedFont, resolvedSize);
   }
   if (calloutType && !blockType && updated.type === 'callout') {
     updated.calloutType = calloutType;
@@ -396,6 +441,8 @@ export async function applyOperationsToCanonical(
               op.indent,
               op.line_height,
               op.clear_formatting,
+              op.font_family,
+              op.font_size,
             )
           : blk,
       );

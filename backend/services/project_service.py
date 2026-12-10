@@ -13,6 +13,7 @@ from retrieval.chunker import StructuralChunker, compute_sha256, estimate_token_
 from retrieval.fts5_service import fts5_search_service, SearchResult
 from retrieval.hybrid_retriever import HybridSearchResult, hybrid_retrieval_service
 from retrieval.vector_service import EmbedCallback, vector_search_service
+from services.runtime_settings_service import get_cached_runtime_settings
 
 
 _WINDOWS_DRIVE_PREFIX = re.compile(r"^([A-Za-z]):(/|$)")
@@ -368,7 +369,12 @@ class ProjectService:
             }
 
         # 2. Run StructuralChunker only when content changed
-        chunk_res = self.chunker.chunk_document(
+        cfg = get_cached_runtime_settings()
+        active_chunker = StructuralChunker(
+            target_tokens=cfg.chunk_target_tokens,
+            max_tokens=cfg.chunk_max_tokens,
+        )
+        chunk_res = active_chunker.chunk_document(
             text=clean_content, filename=filename, relative_path=relative_path
         )
         outline_json = json.dumps([vars(o) for o in chunk_res.outline])
@@ -674,16 +680,19 @@ class ProjectService:
         session: AsyncSession,
         project_id: str,
         query: str,
-        top_k: int = 8,
+        top_k: Optional[int] = None,
         active_doc_path: Optional[str] = None,
         active_range: Optional[tuple[int, int]] = None,
         embed_fn: Optional[EmbedCallback] = None,
     ) -> HybridSearchResult:
+        effective_top_k = (
+            top_k if top_k is not None else get_cached_runtime_settings().retrieval_default_top_k
+        )
         return await hybrid_retrieval_service.retrieve(
             session=session,
             project_id=project_id,
             query=query,
-            top_k=top_k,
+            top_k=effective_top_k,
             active_doc_path=active_doc_path,
             active_range=active_range,
             embed_fn=embed_fn,

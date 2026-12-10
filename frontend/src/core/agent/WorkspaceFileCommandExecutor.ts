@@ -10,6 +10,7 @@ import {
   type WorkspaceFolder,
 } from '../../store/useWorkspaceStore';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
+import { useContextStore, isContextSupportedFile } from '../../stores/useContextStore';
 import { captureDocumentBlocks } from '../editor/DocumentBlockIndexer';
 import { applyOperationsToCanonical } from '../editor/canonicalPatchApplier';
 import type { AIEditorOperation } from '../editor/aiEditorOperationTypes';
@@ -17,8 +18,10 @@ import { formatRegistry } from '../../features/formats/FormatRegistry';
 import {
   createEmptyDocument,
   extractCanonicalPlainText,
+  extractNodeText,
   type CanonicalDocument,
 } from '../../features/formats/CanonicalDocument';
+import { getParentPath } from '../filesystem/IFileSystemAdapter';
 import { extractDocxPlainText } from '../../features/formats/extractContextFileText';
 import {
   getFileSystemAdapter,
@@ -323,10 +326,47 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
     execute: async (args) => {
       const file = getFileOrThrow(String(args.path || ''));
       const content = await readWorkspaceFileText(file);
+      const { useSettingsStore } = await import('../../stores/useSettingsStore');
+      const maxChars = useSettingsStore.getState().ai.readFileMaxChars;
       return {
         path: file.path,
-        content: content.slice(0, 16000),
-        truncated: content.length > 16000,
+        content: content.slice(0, maxChars),
+        truncated: content.length > maxChars,
+      };
+    },
+  },
+  {
+    name: 'read_file_blocks',
+    category: 'file_read',
+    permissionDomain: null,
+    isReadOnly: true,
+    describe: (args) => ({
+      label: `Inspect blocks of ${String(args.path || '')}`,
+      title: 'Read File Blocks',
+      summary: `Read indexed blocks of ${String(args.path || '')}`,
+      targetPath: String(args.path || ''),
+    }),
+    execute: async (args) => {
+      const file = getFileOrThrow(String(args.path || ''));
+      const { canonical } = await readWorkspaceFileCanonical(file);
+      const children = canonical.children || [];
+      if (children.length === 0) {
+        return { path: file.path, total_blocks: 0, blocks: [] };
+      }
+      const start = Math.max(0, parseBlockNum(args.start_block_id as string, 0));
+      const end = Math.min(
+        children.length - 1,
+        parseBlockNum(args.end_block_id as string | undefined, start + 30),
+      );
+      return {
+        path: file.path,
+        total_blocks: children.length,
+        blocks: children.slice(start, end + 1).map((blk, offset) => ({
+          id: `b${start + offset}`,
+          type: blk.type === 'heading' ? `h${blk.level || 1}` : blk.type,
+          text: extractNodeText(blk),
+          ...(blk.align ? { align: blk.align } : {}),
+        })),
       };
     },
   },
@@ -386,6 +426,33 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
     },
   },
   {
+    name: 'close_file',
+    category: 'file_write',
+    permissionDomain: 'fileCreateAndOpen',
+    describe: (args) => ({
+      label: `Close ${String(args.path || '')}`,
+      title: 'Confirm Close File',
+      summary: `Close tab "${String(args.path || '')}"`,
+      targetPath: String(args.path || ''),
+    }),
+    execute: async (args) => {
+      const file = getFileOrThrow(String(args.path || ''));
+      const ws = useWorkspaceStore.getState();
+      const tab = ws.openTabs.find((t) => t.path === file.path);
+      if (!tab) {
+        return { path: file.path, closed: false, reason: 'File is not open.' };
+      }
+      if (tab.isDirty) {
+        const saved = await ws.saveTabNow(file.path);
+        if (!saved) {
+          throw new Error(`Cannot close "${file.path}": failed to save unsaved changes.`);
+        }
+      }
+      ws.closeTab(file.path);
+      return { path: file.path, closed: true };
+    },
+  },
+  {
     name: 'rename_file',
     category: 'file_write',
     permissionDomain: 'fileRenameAndMove',
@@ -417,6 +484,31 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
     },
   },
   {
+    name: 'rename_folder',
+    category: 'file_write',
+    permissionDomain: 'fileRenameAndMove',
+    describe: (args) => ({
+      label: `Rename folder ${String(args.path || '')} → ${String(args.new_name || '')}`,
+      title: 'Confirm Rename Folder',
+      summary: `Rename folder "${String(args.path || '')}" to "${String(args.new_name || '')}"`,
+      targetPath: String(args.path || ''),
+    }),
+    execute: async (args) => {
+      const folder = getFolderOrThrow(String(args.path || ''));
+      const newName = stripWrappingQuotes(String(args.new_name || ''));
+      if (!newName || newName.includes('/') || newName.includes('\\') || newName === '.' || newName === '..') {
+        throw new Error(`Invalid folder name "${newName}".`);
+      }
+      useAIAgentStore.getState().setBusyFileOp(true);
+      try {
+        await useWorkspaceStore.getState().renameFolder(folder, newName);
+      } finally {
+        useAIAgentStore.getState().setBusyFileOp(false);
+      }
+      return { old_path: folder.path, new_name: newName };
+    },
+  },
+  {
     name: 'move_file',
     category: 'file_write',
     permissionDomain: 'fileRenameAndMove',
@@ -436,6 +528,31 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
       try {
         const newPath = await useWorkspaceStore.getState().moveFile(file, destFolder);
         return { old_path: file.path, new_path: newPath };
+      } finally {
+        useAIAgentStore.getState().setBusyFileOp(false);
+      }
+    },
+  },
+  {
+    name: 'move_folder',
+    category: 'file_write',
+    permissionDomain: 'fileRenameAndMove',
+    describe: (args) => ({
+      label: `Move folder ${String(args.source_path || '')} → ${String(args.destination_folder || '/')}`,
+      title: 'Confirm Move Folder',
+      summary: `Move folder "${String(args.source_path || '')}" to "${String(args.destination_folder || '/')}"`,
+      targetPath: String(args.source_path || ''),
+    }),
+    execute: async (args) => {
+      const folder = getFolderOrThrow(String(args.source_path || ''));
+      const destFolder = assertSafeRelativePath(
+        String(args.destination_folder || ''),
+        { allowRoot: true },
+      );
+      useAIAgentStore.getState().setBusyFileOp(true);
+      try {
+        const newPath = await useWorkspaceStore.getState().moveFolder(folder, destFolder);
+        return { old_path: folder.path, new_path: newPath };
       } finally {
         useAIAgentStore.getState().setBusyFileOp(false);
       }
@@ -462,6 +579,72 @@ const BUILTIN_HANDLERS: ToolHandler[] = [
           overwrite: false,
         });
       return { source_path: src.path, destination_path: created };
+    },
+  },
+  {
+    name: 'duplicate_folder',
+    category: 'file_write',
+    permissionDomain: 'fileCreateAndOpen',
+    describe: (args) => ({
+      label: `Duplicate folder ${String(args.source_path || '')} → ${String(args.destination_path || '')}`,
+      title: 'Confirm Duplicate Folder',
+      summary: `Copy folder "${String(args.source_path || '')}" to "${String(args.destination_path || '')}"`,
+      targetPath: String(args.destination_path || ''),
+    }),
+    execute: async (args) => {
+      const srcFolder = getFolderOrThrow(String(args.source_path || ''));
+      const destRel = assertSafeRelativePath(String(args.destination_path || ''));
+      const destParent = getParentPath(destRel);
+      const destName = destRel.split('/').pop() || destRel;
+      const createdPath = await useWorkspaceStore
+        .getState()
+        .copyFolder(srcFolder, destParent, destName);
+      return { source_path: srcFolder.path, destination_path: createdPath };
+    },
+  },
+  {
+    name: 'convert_file_format',
+    category: 'file_write',
+    permissionDomain: 'fileCreateAndOpen',
+    describe: (args) => ({
+      label: `Convert ${String(args.source_path || '')} → .${String(args.target_format || '')}`,
+      title: 'Confirm Format Conversion',
+      summary: `Convert "${String(args.source_path || '')}" to .${String(args.target_format || '')}`,
+      targetPath: String(args.source_path || ''),
+    }),
+    execute: async (args) => {
+      const src = getFileOrThrow(String(args.source_path || ''));
+      const fmt = String(args.target_format || 'md') as 'md' | 'docx' | 'rtf' | 'html' | 'txt';
+      const outPath = await useWorkspaceStore
+        .getState()
+        .convertFileFormat(src, fmt, { openTab: Boolean(args.open_in_editor) });
+      return { source_path: src.path, output_path: outPath, target_format: fmt };
+    },
+  },
+  {
+    name: 'pin_file_to_context',
+    category: 'file_write',
+    permissionDomain: 'fileCreateAndOpen',
+    describe: (args) => ({
+      label: `${args.pinned === false ? 'Unpin' : 'Pin'} ${String(args.path || '')}`,
+      title: 'Confirm Context Pin',
+      summary: `${args.pinned === false ? 'Unpin' : 'Pin'} "${String(args.path || '')}" in AI Context`,
+      targetPath: String(args.path || ''),
+    }),
+    execute: async (args) => {
+      const file = getFileOrThrow(String(args.path || ''));
+      const shouldPin = args.pinned !== false;
+      const ctxStore = useContextStore.getState();
+      if (!shouldPin) {
+        ctxStore.detachFile(file.path);
+        return { path: file.path, pinned: false };
+      }
+      if (!isContextSupportedFile(file.name)) {
+        throw new Error(`Unsupported file format for AI context: "${file.name}".`);
+      }
+      const text = await readWorkspaceFileText(file);
+      ctxStore.attachFile(file.path, file.name, text);
+      return { path: file.path, pinned: true };
     },
   },
   {

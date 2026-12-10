@@ -1,16 +1,20 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from database.database import init_db
+from database.database import async_session, init_db
 from api.routes import providers, projects, conversations, context
+from api.routes import settings as settings_routes
 from api.routes.ai import ai_router
 from config.settings import settings
+from services.runtime_settings_service import load_runtime_settings
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Initialize the database tables
     await init_db()
+    async with async_session() as db:
+        await load_runtime_settings(db)
     yield
     # Shutdown
 
@@ -35,6 +39,7 @@ app.include_router(providers.router, prefix="/api")
 app.include_router(projects.router, prefix="/api")
 app.include_router(conversations.router, prefix="/api")
 app.include_router(context.router, prefix="/api")
+app.include_router(settings_routes.router, prefix="/api")
 app.include_router(ai_router)
 
 
