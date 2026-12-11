@@ -25,3 +25,11 @@ def test_settings_empty_database_url_fallback(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "   ")
     s = Settings()
     assert s.database_url == "sqlite+aiosqlite:///./writing_studio.db"
+
+
+def test_settings_desktop_data_dir_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("WRITING_STUDIO_DATA_DIR", str(tmp_path))
+    s = Settings()
+    expected_db = (tmp_path / "writing_studio.db").as_posix()
+    assert s.database_url == f"sqlite+aiosqlite:///{expected_db}"

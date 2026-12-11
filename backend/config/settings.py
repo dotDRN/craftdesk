@@ -1,7 +1,10 @@
 from pathlib import Path
 import os
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+_REPO_ROOT = _BACKEND_DIR.parent
 
 DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///./writing_studio.db"
 
@@ -15,7 +18,7 @@ def resolve_desktop_database_url(data_dir: str | Path) -> str:
 
 
 class Settings(BaseSettings):
-    app_name: str = "Local AI Writing Studio"
+    app_name: str = "CraftDesk"
     host: str = "127.0.0.1"
     port: int = 8000
     data_dir: str | None = None
@@ -44,8 +47,18 @@ class Settings(BaseSettings):
             return DEFAULT_DATABASE_URL
         return v
 
+    @model_validator(mode="after")
+    def apply_desktop_data_dir(self) -> "Settings":
+        explicit_db = os.environ.get("DATABASE_URL", "").strip()
+        env_data_dir = os.environ.get("WRITING_STUDIO_DATA_DIR", "").strip() or (
+            self.data_dir.strip() if self.data_dir else ""
+        )
+        if not explicit_db and env_data_dir and self.database_url == DEFAULT_DATABASE_URL:
+            self.database_url = resolve_desktop_database_url(env_data_dir)
+        return self
+
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(_REPO_ROOT / ".env", _BACKEND_DIR / ".env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )

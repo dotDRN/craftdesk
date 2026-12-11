@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -29,6 +29,8 @@ class RewriteRequest(BaseModel):
     allow_web_search: bool = Field(
         False, description="Whether to allow online web search during rewrite"
     )
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
 
 
 class ChatMessage(BaseModel):
@@ -39,7 +41,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., min_length=1)
     context: Optional[str] = None
-    temperature: Optional[float] = Field(0.7, ge=0.0, le=1.0)
+    temperature: Optional[float] = Field(None, ge=0.0, le=1.0)
     project_id: Optional[str] = Field(
         None, description="Optional project ID for automatic RAG retrieval"
     )
@@ -57,6 +59,14 @@ class ChatRequest(BaseModel):
     allow_web_search: bool = Field(
         False, description="Whether to allow online web search"
     )
+    include_context_usage: bool = Field(
+        False, description="Emit context_usage SSE event with exact token & coverage telemetry"
+    )
+    chat_mode: Literal["auto", "brainstorm", "research", "plan", "ask"] = "auto"
+    is_temporary: bool = False
+    temporary_context: Optional[str] = None
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
 
 
 class EditorScopePayload(BaseModel):
@@ -72,6 +82,13 @@ class EditorScopePayload(BaseModel):
     section_heading: Optional[str] = None
     active_document_excerpt: Optional[str] = None
     buffer_version: Optional[int] = None
+    document_blocks: Optional[List[Dict[str, Any]]] = None
+    document_outline: Optional[List[Dict[str, Any]]] = None
+    total_blocks: Optional[int] = None
+    cursor_block_id: Optional[str] = None
+    selected_block_ids: Optional[List[str]] = None
+    is_empty_document: Optional[bool] = None
+    document_style: Optional[Dict[str, Any]] = None
 
 
 class InteractRequest(BaseModel):
@@ -79,11 +96,43 @@ class InteractRequest(BaseModel):
     project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     mode: Literal[
-        "auto", "edit", "create", "ask", "brainstorm", "analyze", "retrieve", "research", "remember"
+        "auto",
+        "agent",
+        "edit",
+        "create",
+        "ask",
+        "brainstorm",
+        "analyze",
+        "retrieve",
+        "research",
+        "remember",
     ] = "auto"
     operation_id: Optional[str] = None
     editor_scope: Optional[EditorScopePayload] = None
     explicit_context: Optional[str] = None
+    temporary_context: Optional[str] = None
     messages: Optional[List[ChatMessage]] = None
     allow_web_search: bool = False
     temperature: Optional[float] = Field(None, ge=0.0, le=1.0)
+    workspace_tree: Optional[List[Dict[str, Any]]] = None
+    permissions: Optional[Dict[str, Any]] = None
+    execution_mode: Literal["autonomous", "review"] = "autonomous"
+    persist_to_chat: bool = True
+    include_recent_chat: bool = False
+    chat_reference_messages: Optional[List[ChatMessage]] = None
+    provider_id: Optional[str] = None
+    model: Optional[str] = None
+
+
+class ToolResultPayload(BaseModel):
+    call_id: str = Field(..., min_length=1)
+    tool_name: str = Field(..., min_length=1)
+    ok: bool = True
+    result: Any = None
+    error: Optional[str] = None
+
+
+class InteractContinueRequest(BaseModel):
+    run_id: str = Field(..., min_length=1)
+    project_id: Optional[str] = None
+    tool_results: List[ToolResultPayload] = Field(default_factory=list)

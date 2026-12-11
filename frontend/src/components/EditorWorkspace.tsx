@@ -1,8 +1,8 @@
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { registerTabSaveFlusher, useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { AlertTriangle } from 'lucide-react';
 import { LexicalEditorComponent } from './LexicalEditorComponent';
 import { DocumentTabBar } from './DocumentTabBar';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { formatRegistry } from '../features/formats/FormatRegistry';
 import debounce from 'lodash.debounce';
 import type { LexicalEditor } from 'lexical';
@@ -18,7 +18,12 @@ import {
 } from '../core/filesystem/fileSystemProvider';
 import { FileConflictError } from '../core/filesystem/FileConflictError';
 import { workspaceIndexSync } from '../core/filesystem/WorkspaceIndexSync';
+import { useContextStore } from '../stores/useContextStore';
+import { useAIAgentStore } from '../stores/useAIAgentStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { BottomAIBar } from './editor/BottomAIBar';
+import { AIEditFloatingBar } from './editor/AIEditFloatingBar';
+import { AIConfirmationModal } from './editor/AIConfirmationModal';
 import { extractCanonicalPlainText } from '../features/formats/CanonicalDocument';
 
 export const EditorWorkspace = () => {
@@ -82,8 +87,17 @@ export const EditorWorkspace = () => {
                 </div>
             )}
 
-            {/* Universal AI Interaction Bar (Google Docs / Gemini style) */}
-            <BottomAIBar />
+            {/* Confirmation Dialog */}
+            <AIConfirmationModal />
+
+            {/* Bottom Dock: Accept | View Diff | Undo directly above Universal AI Interaction Bar */}
+            <div
+                data-testid="editor-bottom-dock"
+                className="no-print pointer-events-none absolute bottom-3 left-0 right-0 z-30 flex flex-col items-center gap-2 px-4"
+            >
+                <AIEditFloatingBar />
+                <BottomAIBar docked />
+            </div>
         </div>
     );
 };
@@ -101,27 +115,31 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
     const [_error, setError] = useState<string | null>(null);
 
     const adapter = tab ? formatRegistry.getAdapterForExtension(tab.name) : undefined;
+    const autoSaveEnabled = useSettingsStore((s) => s.files.autoSaveEnabled);
+    const autoSaveDelayMs = useSettingsStore((s) => s.files.autoSaveDelayMs);
+    const draftSaveDelayMs = useSettingsStore((s) => s.files.draftSaveDelayMs);
 
-    // Debounced emergency draft persistence in IndexedDB (500ms)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    const debouncedDraftSave = useCallback(
-        debounce(async (
-            filePath: string,
-            content: string,
-            baselineTimestamp: number,
-            options?: { canonicalContent?: typeof tab extends undefined ? never : NonNullable<typeof tab>['canonicalContent']; isBinary?: boolean }
-        ) => {
-            await draftManager.saveDraft(filePath, content, baselineTimestamp, options);
-        }, 500),
-        []
+    // Debounced emergency draft persistence in IndexedDB
+    const debouncedDraftSave = useMemo(
+        () =>
+            debounce(async (
+                filePath: string,
+                content: string,
+                baselineTimestamp: number,
+                options?: { canonicalContent?: typeof tab extends undefined ? never : NonNullable<typeof tab>['canonicalContent']; isBinary?: boolean }
+            ) => {
+                await draftManager.saveDraft(filePath, content, baselineTimestamp, options);
+            }, draftSaveDelayMs),
+        [draftSaveDelayMs]
     );
 
-    // Debounced disk autosave (1000ms) with conflict checking
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    const debouncedDiskSave = useCallback(
-        debounce(async (path: string) => {
+    // Debounced disk autosave with conflict checking
+    const debouncedDiskSave = useMemo(
+        () =>
+            debounce(async (path: string) => {
             const storeState = useWorkspaceStore.getState();
             if (storeState.pendingConflict) return;
+            if (useAIAgentStore.getState().isBusyFileOp) return;
 
             const currentTab = storeState.openTabs.find(t => t.path === path);
             if (!currentTab || !currentTab.isDirty) return;
@@ -166,15 +184,19 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
 
                     if (import.meta.env.MODE !== 'test') {
                         const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                        const indexableText = extractCanonicalPlainText(currentTab.canonicalContent);
                         if (activeProjId) {
-                            const indexableText = extractCanonicalPlainText(currentTab.canonicalContent);
                             workspaceIndexSync.syncDocument(
                                 activeProjId,
                                 currentTab.path,
                                 currentTab.name,
                                 indexableText,
-                                writeResult.newLastModified
+                                writeResult.newLastModified,
+                                true
                             ).catch(() => {});
+                        }
+                        if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
+                            useContextStore.getState().attachFile(currentTab.path, currentTab.name, indexableText);
                         }
                     }
                     return;
@@ -206,21 +228,25 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 // Background FTS5 index sync
                 if (import.meta.env.MODE !== 'test') {
                     const activeProjId = workspaceIndexSync.getCurrentProjectId();
+                    const ext = currentTab.name.includes('.')
+                        ? currentTab.name.slice(currentTab.name.lastIndexOf('.')).toLowerCase()
+                        : '.md';
+                    const indexableText =
+                        ext === '.rtf' || ext === '.html' || ext === '.htm'
+                            ? extractCanonicalPlainText(currentTab.canonicalContent)
+                            : normalizedExport;
                     if (activeProjId) {
-                        const ext = currentTab.name.includes('.')
-                            ? currentTab.name.slice(currentTab.name.lastIndexOf('.')).toLowerCase()
-                            : '.md';
-                        const indexableText =
-                            ext === '.rtf' || ext === '.html' || ext === '.htm'
-                                ? extractCanonicalPlainText(currentTab.canonicalContent)
-                                : normalizedExport;
                         workspaceIndexSync.syncDocument(
                             activeProjId,
                             currentTab.path,
                             currentTab.name,
                             indexableText,
-                            writeResult.newLastModified
+                            writeResult.newLastModified,
+                            true
                         ).catch(() => {});
+                    }
+                    if (indexableText.trim() && useContextStore.getState().isAttached(currentTab.path)) {
+                        useContextStore.getState().attachFile(currentTab.path, currentTab.name, indexableText);
                     }
                 }
             } catch (err: any) {
@@ -244,8 +270,8 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 setSaving(false);
                 useWorkspaceStore.getState().setTabSaving(path, false);
             }
-        }, 1000),
-        [updateCleanSnapshot, markDirty, setPendingConflict]
+        }, autoSaveDelayMs),
+        [autoSaveDelayMs, updateCleanSnapshot, markDirty, setPendingConflict]
     );
 
     // Flush on unmount, page hide, or beforeunload to prevent unsaved loss
@@ -276,6 +302,15 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
             debouncedDiskSave.flush();
         };
     }, [debouncedDraftSave, debouncedDiskSave]);
+
+    // Register imperative save flusher for File -> Save / Save All / Dirty-tab close
+    useEffect(() => {
+        return registerTabSaveFlusher(tabPath, async () => {
+            await debouncedDiskSave.flush();
+            const updated = useWorkspaceStore.getState().openTabs.find((t) => t.path === tabPath);
+            return updated ? !updated.isDirty : true;
+        });
+    }, [tabPath, debouncedDiskSave]);
 
     // Ctrl+S / Cmd+S shortcut to immediately save
     useEffect(() => {
@@ -360,7 +395,9 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                     currentTab.diskBaselineTimestamp || Date.now(),
                     { canonicalContent: canonical, isBinary: true }
                 );
-                debouncedDiskSave(currentTab.path);
+                if (autoSaveEnabled) {
+                    debouncedDiskSave(currentTab.path);
+                }
             } else {
                 debouncedDraftSave.cancel();
                 debouncedDiskSave.cancel();
@@ -383,22 +420,24 @@ const EditorContainer = ({ tabPath }: { tabPath: string }) => {
                 normalizedExport,
                 currentTab.diskBaselineTimestamp || Date.now()
             );
-            debouncedDiskSave(currentTab.path);
+            if (autoSaveEnabled) {
+                debouncedDiskSave(currentTab.path);
+            }
         } else {
             debouncedDraftSave.cancel();
             debouncedDiskSave.cancel();
             await draftManager.clearDraft(currentTab.path);
         }
-    }, [tabPath, updateTabContent, markDirty, debouncedDraftSave, debouncedDiskSave]);
+    }, [tabPath, autoSaveEnabled, updateTabContent, markDirty, debouncedDraftSave, debouncedDiskSave]);
 
     if (!tab) return null;
 
     if (!adapter) {
         return (
-            <div className="flex flex-col items-center justify-center h-full text-gray-500">
-                <AlertTriangle size={32} className="mb-2 text-yellow-500" />
+            <div className="flex flex-col items-center justify-center h-full text-[var(--text-secondary)]">
+                <AlertTriangle size={32} className="mb-2 text-[var(--status-warning)]" />
                 <p>Unsupported file format</p>
-                <p className="text-sm">Cannot edit {tab.name}</p>
+                <p className="text-sm text-[var(--text-muted)]">Cannot edit {tab.name}</p>
             </div>
         );
     }

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 
 
 @dataclass
@@ -12,3 +12,6 @@ class AIRequestOptions:
     num_ctx: Optional[int] = None
     stop_sequences: List[str] = field(default_factory=list)
     think: Optional[bool] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    json_schema: Optional[Dict[str, Any]] = None

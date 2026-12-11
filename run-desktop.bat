@@ -1,13 +1,25 @@
 @echo off
-title Local AI Writing Studio Launcher
-echo ======================================================
-echo Starting Local AI Writing Studio Desktop App...
-echo ======================================================
+setlocal
+title CraftDesk
 
-echo [1/2] Starting Python FastAPI backend on http://127.0.0.1:8000 ...
-start "Writing Studio Backend" cmd /k "cd /d "%~dp0" && backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --app-dir backend --reload"
+where node >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    echo [error] Node.js 18+ is required to run CraftDesk.
+    echo         Download it from https://nodejs.org/ and re-run this launcher.
+    set "EXIT_CODE=1"
+    goto :check_pause
+)
 
-echo [2/2] Launching Tauri Desktop Window...
-timeout /t 2 /nobreak > nul
-cd /d "%~dp0frontend"
-npm run tauri dev
+node "%~dp0scripts\launch.mjs" desktop %*
+set "EXIT_CODE=%ERRORLEVEL%"
+
+:check_pause
+if %EXIT_CODE% NEQ 0 (
+    echo %cmdcmdline% | find /i "%~0" >nul
+    if %ERRORLEVEL% EQU 0 (
+        echo.
+        pause
+    )
+)
+
+exit /b %EXIT_CODE%

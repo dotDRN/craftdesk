@@ -4,7 +4,6 @@ import re
 from typing import Any, Dict, Optional, Union
 
 DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
-REPO_PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent / "prompts"
 OPTIONAL_VARS = {"context"}
 
 
@@ -22,10 +21,6 @@ class PromptBuilder:
     def __init__(self, prompts_dir: Optional[Union[Path, str]] = None):
         if prompts_dir is not None:
             self.prompts_dir = Path(prompts_dir)
-        elif DEFAULT_PROMPTS_DIR.exists():
-            self.prompts_dir = DEFAULT_PROMPTS_DIR
-        elif REPO_PROMPTS_DIR.exists():
-            self.prompts_dir = REPO_PROMPTS_DIR
         else:
             self.prompts_dir = DEFAULT_PROMPTS_DIR
 
@@ -41,12 +36,6 @@ class PromptBuilder:
             safe_name += ".md"
 
         filepath = self.prompts_dir / safe_name
-        if not filepath.exists():
-            if self.prompts_dir == DEFAULT_PROMPTS_DIR and REPO_PROMPTS_DIR.exists():
-                fallback = REPO_PROMPTS_DIR / safe_name
-                if fallback.exists():
-                    filepath = fallback
-
         if not filepath.exists():
             raise FileNotFoundError(
                 f"Prompt template {safe_name} not found in {self.prompts_dir}"

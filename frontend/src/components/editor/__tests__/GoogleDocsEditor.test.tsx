@@ -5,7 +5,7 @@ import type { Root } from 'react-dom/client';
 import { LexicalEditorComponent } from '../../LexicalEditorComponent';
 import { DocumentTabBar } from '../../DocumentTabBar';
 import { EditorWorkspace } from '../../EditorWorkspace';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 
 // @ts-expect-error React act environment configuration
@@ -329,13 +329,25 @@ describe('Phase 2: Editor Canvas & Google Docs-Style Toolbar', () => {
       centerAlignBtn.click();
     });
 
-    // Link insertion click execution
-    window.prompt = vi.fn().mockReturnValue('https://example.com');
+    // Link insertion click execution opens inline LinkPopover (not window.prompt)
     const linkBtn = container.querySelector('[data-testid="toolbar-link-btn"]') as HTMLButtonElement;
     await act(async () => {
       linkBtn.click();
     });
-    expect(window.prompt).toHaveBeenCalled();
+    const linkPopover = container.querySelector('[data-testid="link-popover"]');
+    expect(linkPopover).not.toBeNull();
+    const urlInput = container.querySelector('[data-testid="link-url-input"]') as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(urlInput, 'https://example.com');
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const applyLinkBtn = container.querySelector('[data-testid="link-apply-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      applyLinkBtn.click();
+    });
+    expect(container.querySelector('[data-testid="link-popover"]')).toBeNull();
   });
 
   it('keeps Page Size menu mutually exclusive with Styles and Alignment dropdowns', async () => {
@@ -377,5 +389,183 @@ describe('Phase 2: Editor Canvas & Google Docs-Style Toolbar', () => {
     const menusAfterStyleClick = container.querySelectorAll('[role="menu"]');
     expect(menusAfterStyleClick).toHaveLength(1);
     expect(menusAfterStyleClick[0].textContent).toContain('Heading 1');
+  });
+
+  it('supports Phase 1 formatting controls: H4-H6, sub/sup, color pickers, line spacing, checklist, and clear formatting', async () => {
+    const handleChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{
+            type: 'document',
+            children: [{ type: 'paragraph', children: [{ type: 'text', text: 'Formatted paragraph' }] }],
+          }}
+          onChange={handleChange}
+        />,
+      );
+    });
+
+    // H4-H6 in Styles dropdown
+    const styleBtn = container.querySelector('[data-testid="toolbar-style-dropdown"]') as HTMLButtonElement;
+    await act(async () => {
+      styleBtn.click();
+    });
+    expect(container.textContent).toContain('Heading 4');
+    expect(container.textContent).toContain('Heading 5');
+    expect(container.textContent).toContain('Heading 6');
+
+    // Mutual exclusivity across Text Color, Highlight Color, and Line Spacing
+    const textColorBtn = container.querySelector('[data-testid="toolbar-text-color-btn"]') as HTMLButtonElement;
+    const highlightBtn = container.querySelector('[data-testid="toolbar-highlight-color-btn"]') as HTMLButtonElement;
+    const lineSpacingBtn = container.querySelector('[data-testid="toolbar-line-spacing-dropdown"]') as HTMLButtonElement;
+
+    await act(async () => {
+      textColorBtn.click();
+    });
+    expect(container.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="color-picker-text"]')).not.toBeNull();
+
+    await act(async () => {
+      highlightBtn.click();
+    });
+    expect(container.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="color-picker-highlight"]')).not.toBeNull();
+
+    await act(async () => {
+      lineSpacingBtn.click();
+    });
+    expect(container.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    expect(container.textContent).toContain('Double (2.0)');
+
+    // Subscript, Superscript, Checklist, Clear Formatting buttons exist and execute cleanly
+    const subBtn = container.querySelector('[data-testid="toolbar-subscript-btn"]') as HTMLButtonElement;
+    const supBtn = container.querySelector('[data-testid="toolbar-superscript-btn"]') as HTMLButtonElement;
+    const checkBtn = container.querySelector('[data-testid="toolbar-checklist-btn"]') as HTMLButtonElement;
+    const clearBtn = container.querySelector('[data-testid="toolbar-clear-format-btn"]') as HTMLButtonElement;
+
+    expect(subBtn).not.toBeNull();
+    expect(supBtn).not.toBeNull();
+    expect(checkBtn).not.toBeNull();
+    expect(clearBtn).not.toBeNull();
+
+    await act(async () => {
+      subBtn.click();
+      supBtn.click();
+      checkBtn.click();
+      clearBtn.click();
+    });
+  });
+
+  it('opens + Insert menu mutually exclusively and inserts Table, Callout, Divider, and Page Break cleanly', async () => {
+    const handleChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{
+            type: 'document',
+            children: [{ type: 'paragraph', children: [{ type: 'text', text: 'Before insert' }] }],
+          }}
+          onChange={handleChange}
+        />,
+      );
+    });
+
+    const insertBtn = container.querySelector('[data-testid="toolbar-insert-dropdown"]') as HTMLButtonElement;
+    expect(insertBtn).not.toBeNull();
+
+    await act(async () => {
+      insertBtn.click();
+    });
+    expect(container.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="table-grid-picker"]')).not.toBeNull();
+
+    // Insert 2x2 table via TableGridPicker
+    const cell2x2 = container.querySelector('[data-testid="table-grid-cell-2-2"]') as HTMLButtonElement;
+    await act(async () => {
+      cell2x2.click();
+    });
+    expect(container.querySelector('[data-testid="insert-menu-popover"]')).toBeNull();
+    expect(container.querySelector('table')).not.toBeNull();
+
+    // Reopen + Insert and insert a Note Callout and Page Break
+    await act(async () => {
+      insertBtn.click();
+    });
+    const noteCalloutBtn = container.querySelector('[data-testid="insert-callout-note"]') as HTMLButtonElement;
+    await act(async () => {
+      noteCalloutBtn.click();
+    });
+    expect(container.querySelector('aside[data-callout="note"]')).not.toBeNull();
+
+    await act(async () => {
+      insertBtn.click();
+    });
+    const pageBreakBtn = container.querySelector('[data-testid="insert-page-break-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      pageBreakBtn.click();
+    });
+    expect(container.querySelector('[data-lexical-page-break="true"]')).not.toBeNull();
+  });
+
+  it('inserts Bookmark, Footnote, and Table of Contents via + Insert menu', async () => {
+    await act(async () => {
+      root.render(
+        <LexicalEditorComponent
+          canonicalContent={{
+            type: 'document',
+            children: [
+              { type: 'heading', level: 1, children: [{ type: 'text', text: 'Chapter One' }] },
+              { type: 'paragraph', children: [{ type: 'text', text: 'Body paragraph.' }] },
+            ],
+          }}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const insertBtn = container.querySelector('[data-testid="toolbar-insert-dropdown"]') as HTMLButtonElement;
+
+    // Insert Table of Contents
+    await act(async () => {
+      insertBtn.click();
+    });
+    const tocBtn = container.querySelector('[data-testid="insert-toc-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      tocBtn.click();
+    });
+    const tocEl = container.querySelector('[data-testid="doc-toc-node"]');
+    expect(tocEl).not.toBeNull();
+    expect(tocEl?.textContent).toContain('Chapter One');
+
+    // Insert Bookmark
+    await act(async () => {
+      insertBtn.click();
+    });
+    const bmToggle = container.querySelector('[data-testid="insert-bookmark-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      bmToggle.click();
+    });
+    const bmInput = container.querySelector('[data-testid="insert-bookmark-input"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(bmInput, 'Scene Anchor');
+      bmInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const bmConfirm = container.querySelector('[data-testid="insert-bookmark-confirm-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      bmConfirm.click();
+    });
+    expect(container.querySelector('[data-testid="bookmark-node-scene-anchor"]')).not.toBeNull();
+
+    // Insert Footnote
+    await act(async () => {
+      insertBtn.click();
+    });
+    const fnBtn = container.querySelector('[data-testid="insert-footnote-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      fnBtn.click();
+    });
+    expect(container.querySelector('[data-testid="footnote-ref-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="doc-footnotes-footer"]')).not.toBeNull();
   });
 });

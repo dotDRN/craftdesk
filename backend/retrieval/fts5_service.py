@@ -1,4 +1,6 @@
+import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 from sqlalchemy import text
@@ -31,6 +33,7 @@ class RetrievedMemory:
     authority: str
     status: str
     source_type: str
+    priority: str = "retrievable"
 
 
 @dataclass
@@ -76,7 +79,17 @@ def sanitize_fts5_query(raw_query: str) -> str:
     # Extract alphanumeric words
     tokens = re.findall(r"\b[\w'-]+\b", raw_query)
     clean_tokens = []
-    stopwords = {"the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with"}
+    stopwords = {
+        "the", "a", "an", "is", "was", "were", "and", "or", "in", "on", "at", "to", "for", "of", "with",
+        "what", "who", "where", "when", "why", "how", "which", "whose", "whom",
+        "does", "do", "did", "done", "can", "could", "would", "should", "will", "shall", "may", "might",
+        "about", "from", "this", "that", "these", "those", "have", "has", "had", "are", "been", "being",
+        "there", "their", "they", "them", "then", "than", "into", "onto", "over", "under",
+        "your", "yours", "you", "me", "my", "mine", "our", "ours", "we", "us", "it", "its",
+        "file", "files", "document", "documents", "doc", "attached", "context",
+        "please", "tell", "give", "explain", "describe", "summary", "summarize", "read", "check", "find",
+        "according", "based", "say", "says", "said", "mention", "mentions", "mentioned",
+    }
 
     for t in tokens:
         cleaned = re.sub(r"[^\w]", "", t).strip()
@@ -104,6 +117,9 @@ class FTS5SearchService:
         active_doc_path: Optional[str] = None,
         active_range: Optional[tuple[int, int]] = None,
     ) -> List[RetrievedChunk]:
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
@@ -183,44 +199,68 @@ class FTS5SearchService:
             )
 
         # Also check if query explicitly references any workspace document by filename or stem
+        # First query lightweight document metadata instead of scanning all document_chunks.
         query_lower = query.lower()
-        doc_sql = text(
+        meta_sql = text(
             """
-            SELECT
-                c.id,
-                c.project_id,
-                c.document_id,
-                c.chunk_index,
-                c.heading_breadcrumb,
-                c.content,
-                c.start_char_offset,
-                c.end_char_offset,
-                c.token_count,
-                d.relative_path,
-                d.filename
-            FROM document_chunks c
-            JOIN workspace_documents d ON c.document_id = d.id
-            WHERE c.project_id = :project_id
-            ORDER BY d.relative_path ASC, c.chunk_index ASC;
+            SELECT id, relative_path, filename
+            FROM workspace_documents
+            WHERE project_id = :project_id
+            ORDER BY relative_path ASC;
             """
         )
-        doc_rows = (await session.execute(doc_sql, {"project_id": project_id})).fetchall()
-        for r in doc_rows:
-            if r[0] in seen_chunk_ids:
-                continue
-            rel_path = r[9] or ""
-            fname = r[10] or ""
+        doc_meta_rows = (await session.execute(meta_sql, {"project_id": project_id})).fetchall()
+        matched_doc_ids: List[str] = []
+        for doc_id, rel_path, fname in doc_meta_rows:
+            rel_path = rel_path or ""
+            fname = fname or ""
             stem = fname.rsplit(".", 1)[0].lower() if "." in fname else fname.lower()
             if (
                 (fname and fname.lower() in query_lower)
                 or (rel_path and rel_path.lower() in query_lower)
                 or (len(stem) >= 3 and stem in query_lower)
             ):
+                matched_doc_ids.append(doc_id)
+
+        filename_matched: List[RetrievedChunk] = []
+        if matched_doc_ids:
+            placeholders = ", ".join(f":doc_{i}" for i in range(len(matched_doc_ids)))
+            chunk_params = {
+                "project_id": project_id,
+                **{f"doc_{i}": did for i, did in enumerate(matched_doc_ids)},
+            }
+            doc_sql = text(
+                f"""
+                SELECT
+                    c.id,
+                    c.project_id,
+                    c.document_id,
+                    c.chunk_index,
+                    c.heading_breadcrumb,
+                    c.content,
+                    c.start_char_offset,
+                    c.end_char_offset,
+                    c.token_count,
+                    d.relative_path,
+                    d.filename
+                FROM document_chunks c
+                JOIN workspace_documents d ON c.document_id = d.id
+                WHERE c.project_id = :project_id
+                  AND c.document_id IN ({placeholders})
+                  AND c.chunk_index < 6
+                ORDER BY d.relative_path ASC, c.chunk_index ASC;
+                """
+            )
+            doc_rows = (await session.execute(doc_sql, chunk_params)).fetchall()
+            for r in doc_rows:
+                if r[0] in seen_chunk_ids:
+                    continue
+                rel_path = r[9] or ""
+                fname = r[10] or ""
                 breadcrumb = r[4] or "Document"
                 citation = f"[{rel_path} | {breadcrumb}]"
                 seen_chunk_ids.add(r[0])
-                retrieved.insert(
-                    0,
+                filename_matched.append(
                     RetrievedChunk(
                         chunk_id=r[0],
                         project_id=r[1],
@@ -235,43 +275,72 @@ class FTS5SearchService:
                         token_count=r[8],
                         bm25_score=-10.0,
                         context_citation=citation,
-                    ),
+                    )
                 )
+
+        if filename_matched:
+            retrieved = filename_matched + retrieved
 
         # Merge adjacent chunks from the same document section
         merged = self._merge_adjacent_chunks(retrieved)
         return merged[:limit]
 
     async def search_memories(
-        self, session: AsyncSession, project_id: str, query: str, limit: int = 5
+        self, session: AsyncSession, project_id: str, query: str, limit: int = 8
     ) -> List[RetrievedMemory]:
-        tokens = re.findall(r"\b[\w]+\b", query)
-        if not tokens:
+        if not project_id or not project_id.strip():
             return []
+        project_id = project_id.strip()
 
-        # Find memories where subject or content matches query tokens
-        conditions = []
-        params = {"project_id": project_id, "limit": limit}
+        safe_query = sanitize_fts5_query(query)
+        rows = []
+        if safe_query:
+            try:
+                fts_sql = text(
+                    """
+                    SELECT pm.id, pm.category, pm.subject, pm.content, pm.authority, pm.status, pm.source_type, pm.priority
+                    FROM memories_fts f
+                    JOIN project_memories pm ON f.rowid = pm.rowid
+                    WHERE memories_fts MATCH :match_query
+                      AND pm.project_id = :project_id
+                      AND pm.status = 'active'
+                    ORDER BY CASE WHEN pm.authority = 'user_confirmed' THEN 1 ELSE 2 END, bm25(memories_fts, 5.0, 1.0)
+                    LIMIT :limit;
+                    """
+                )
+                res = await session.execute(
+                    fts_sql,
+                    {"match_query": safe_query, "project_id": project_id, "limit": limit},
+                )
+                rows = res.fetchall()
+            except Exception:
+                rows = []
 
-        for i, t in enumerate(tokens[:4]):
-            p_name = f"t_{i}"
-            params[p_name] = f"%{t}%"
-            conditions.append(f"(subject LIKE :{p_name} OR content LIKE :{p_name})")
-
-        sql = text(
-            f"""
-            SELECT id, category, subject, content, authority, status, source_type
-            FROM project_memories
-            WHERE project_id = :project_id
-              AND status = 'active'
-              AND ({' OR '.join(conditions)})
-            ORDER BY CASE WHEN authority = 'user_confirmed' THEN 1 ELSE 2 END, updated_at DESC
-            LIMIT :limit;
-            """
-        )
-
-        res = await session.execute(sql, params)
-        rows = res.fetchall()
+        if not rows:
+            # Stopword-filtered LIKE fallback (e.g. if memories_fts not initialized in an ad-hoc test DB)
+            raw_tokens = re.findall(r"\b[\w]+\b", query or "")
+            meaningful = [t for t in raw_tokens if len(t) >= 3][:6]
+            if not meaningful:
+                return []
+            conditions = []
+            params = {"project_id": project_id, "limit": limit}
+            for i, t in enumerate(meaningful):
+                p_name = f"t_{i}"
+                params[p_name] = f"%{t}%"
+                conditions.append(f"(subject LIKE :{p_name} OR content LIKE :{p_name})")
+            sql = text(
+                f"""
+                SELECT id, category, subject, content, authority, status, source_type, priority
+                FROM project_memories
+                WHERE project_id = :project_id
+                  AND status = 'active'
+                  AND ({' OR '.join(conditions)})
+                ORDER BY CASE WHEN authority = 'user_confirmed' THEN 1 ELSE 2 END, updated_at DESC
+                LIMIT :limit;
+                """
+            )
+            res = await session.execute(sql, params)
+            rows = res.fetchall()
 
         return [
             RetrievedMemory(
@@ -282,6 +351,41 @@ class FTS5SearchService:
                 authority=r[4],
                 status=r[5],
                 source_type=r[6],
+                priority=r[7] or "retrievable",
+            )
+            for r in rows
+        ]
+
+    async def get_always_on_canon(
+        self, session: AsyncSession, project_id: str, limit: int = 25
+    ) -> List[RetrievedMemory]:
+        """Retrieves active always-on project canon rules ordered deterministically for prefix stability."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
+        sql = text(
+            """
+            SELECT id, category, subject, content, authority, status, source_type, priority
+            FROM project_memories
+            WHERE project_id = :project_id
+              AND status = 'active'
+              AND priority = 'always_on'
+            ORDER BY category ASC, subject ASC, id ASC
+            LIMIT :limit;
+            """
+        )
+        res = await session.execute(sql, {"project_id": project_id, "limit": limit})
+        rows = res.fetchall()
+        return [
+            RetrievedMemory(
+                id=r[0],
+                category=r[1],
+                subject=r[2],
+                content=r[3],
+                authority=r[4],
+                status=r[5],
+                source_type=r[6],
+                priority=r[7] or "always_on",
             )
             for r in rows
         ]
@@ -290,9 +394,12 @@ class FTS5SearchService:
         self, session: AsyncSession, project_id: str, limit: int = 12
     ) -> List[RetrievedMemory]:
         """Retrieves active user-confirmed project canon rules regardless of keyword match."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         sql = text(
             """
-            SELECT id, category, subject, content, authority, status, source_type
+            SELECT id, category, subject, content, authority, status, source_type, priority
             FROM project_memories
             WHERE project_id = :project_id
               AND status = 'active'
@@ -312,6 +419,7 @@ class FTS5SearchService:
                 authority=r[4],
                 status=r[5],
                 source_type=r[6],
+                priority=r[7] or "retrievable",
             )
             for r in rows
         ]
@@ -323,8 +431,12 @@ class FTS5SearchService:
         query: str,
         exclude_conversation_id: Optional[str] = None,
         limit: int = 4,
+        max_age_days: Optional[int] = None,
     ) -> List[RetrievedChatMessage]:
-        """Searches past project messages via SQLite FTS5 messages_fts, including paired turn replies."""
+        """Searches past project messages via SQLite FTS5 messages_fts with recency decay & paired turns."""
+        if not project_id or not project_id.strip():
+            return []
+        project_id = project_id.strip()
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
@@ -334,6 +446,18 @@ class FTS5SearchService:
             if exclude_conversation_id
             else ""
         )
+        age_clause = ""
+        now_ms = int(time.time() * 1000)
+        params: dict = {
+            "match_query": safe_query,
+            "project_id": project_id,
+            "limit": max(limit * 3, 12),
+        }
+        if max_age_days is not None and max_age_days > 0:
+            cutoff_ms = now_ms - (int(max_age_days) * 86_400_000)
+            age_clause = "AND m.created_at >= :cutoff_ms"
+            params["cutoff_ms"] = cutoff_ms
+
         sql = text(
             f"""
             SELECT
@@ -350,16 +474,13 @@ class FTS5SearchService:
             JOIN messages m ON f.rowid = m.rowid
             WHERE messages_fts MATCH :match_query
               AND m.project_id = :project_id
+              AND m.task_type != 'remember'
               {exclude_clause}
+              {age_clause}
             ORDER BY rank
             LIMIT :limit;
             """
         )
-        params = {
-            "match_query": safe_query,
-            "project_id": project_id,
-            "limit": limit,
-        }
         if exclude_conversation_id:
             params["exclude_conv_id"] = exclude_conversation_id
 
@@ -369,10 +490,26 @@ class FTS5SearchService:
         except Exception:
             return []
 
+        # Re-rank candidate hits by combining lexical relevance (negative BM25 in SQLite)
+        # with exponential recency decay (half-life ~14 days) so recent turns beat stale brainstorms.
+        ranked_rows = []
+        for r in rows:
+            created_ms = int(r[6] or 0)
+            bm25_raw = float(r[7] or 0.0)
+            age_days = max(0.0, (now_ms - created_ms) / 86_400_000.0) if created_ms > 0 else 0.0
+            recency_boost = math.exp(-age_days / 21.0)
+            # Lower combined score is better (SQLite bm25 is negative for stronger matches)
+            combined_rank = bm25_raw - (1.5 * recency_boost)
+            ranked_rows.append((combined_rank, r))
+
+        ranked_rows.sort(key=lambda item: item[0])
+
         out: List[RetrievedChatMessage] = []
         seen_ids: set[str] = set()
 
-        for r in rows:
+        for _combined, r in ranked_rows:
+            if len(out) >= limit:
+                break
             msg_id = r[0]
             conv_id = r[1]
             role = r[2]
@@ -398,6 +535,9 @@ class FTS5SearchService:
                     )
                 )
 
+            if len(out) >= limit:
+                break
+
             # Fetch the paired turn (assistant reply if user prompt matched, or user prompt if assistant matched)
             partner_seq = seq_num + 1 if role == "user" else seq_num - 1
             if partner_seq >= 1:
@@ -406,12 +546,19 @@ class FTS5SearchService:
                         """
                         SELECT id, conversation_id, role, content, task_type, authority_tier, created_at
                         FROM messages
-                        WHERE conversation_id = :conv_id AND seq_num = :seq_num
+                        WHERE conversation_id = :conv_id
+                          AND project_id = :project_id
+                          AND seq_num = :seq_num
                         LIMIT 1;
                         """
                     )
                     p_res = await session.execute(
-                        partner_sql, {"conv_id": conv_id, "seq_num": partner_seq}
+                        partner_sql,
+                        {
+                            "conv_id": conv_id,
+                            "project_id": project_id,
+                            "seq_num": partner_seq,
+                        },
                     )
                     p_row = p_res.fetchone()
                     if p_row and p_row[0] not in seen_ids:
@@ -431,7 +578,7 @@ class FTS5SearchService:
                 except Exception:
                     pass
 
-        return out
+        return out[:limit]
 
     def _merge_adjacent_chunks(self, chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
         """Merges adjacent chunks from the same document into continuous passages."""

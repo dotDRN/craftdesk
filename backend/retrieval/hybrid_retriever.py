@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from services.runtime_settings_service import get_cached_runtime_settings
+
 from retrieval.fts5_service import (
     FTS5SearchService,
     RetrievedChatMessage,
@@ -125,33 +127,52 @@ class HybridRetrievalService:
             active_range=active_range,
         )
 
-        # 2. Retrieve matching project memories + confirmed canon
-        memories = await self.fts_service.search_memories(
+        # 2. Retrieve always-on canon + FTS5 matching project memories + confirmed canon
+        always_on = await self.fts_service.get_always_on_canon(
+            session=session,
+            project_id=project_id,
+            limit=25,
+        )
+        fts_memories = await self.fts_service.search_memories(
             session=session,
             project_id=project_id,
             query=query,
-            limit=5,
+            limit=8,
         )
+        memories: List[RetrievedMemory] = []
+        seen_mem_ids: set[str] = set()
+        for m in always_on:
+            if m.id not in seen_mem_ids:
+                memories.append(m)
+                seen_mem_ids.add(m.id)
+        for m in fts_memories:
+            if m.id not in seen_mem_ids:
+                memories.append(m)
+                seen_mem_ids.add(m.id)
         if include_confirmed_canon:
             confirmed = await self.fts_service.get_confirmed_canon(
                 session=session,
                 project_id=project_id,
                 limit=10,
             )
-            seen_mem_ids = {m.id for m in memories}
             for c_mem in confirmed:
                 if c_mem.id not in seen_mem_ids:
                     memories.append(c_mem)
                     seen_mem_ids.add(c_mem.id)
 
-        # 2b. Search past conversation messages via messages_fts
-        past_messages = await self.fts_service.search_messages(
-            session=session,
-            project_id=project_id,
-            query=query,
-            exclude_conversation_id=exclude_conversation_id,
-            limit=4,
-        )
+        # 2b. Search past conversation messages via messages_fts (gated by runtime settings)
+        runtime_cfg = get_cached_runtime_settings()
+        if runtime_cfg.cross_thread_memory_enabled:
+            past_messages = await self.fts_service.search_messages(
+                session=session,
+                project_id=project_id,
+                query=query,
+                exclude_conversation_id=exclude_conversation_id,
+                limit=4,
+                max_age_days=runtime_cfg.cross_thread_max_age_days,
+            )
+        else:
+            past_messages = []
 
         # 3. Attempt semantic vector search if query_vector or embed_fn is available
         resolved_vector: Optional[Sequence[float]] = query_vector
@@ -178,6 +199,19 @@ class HybridRetrievalService:
                 )
             except Exception:
                 semantic_chunks = []
+            try:
+                semantic_memories = await self.vec_service.search_similar_memories(
+                    session=session,
+                    project_id=project_id,
+                    query_vector=resolved_vector,
+                    limit=6,
+                )
+                for sm in semantic_memories:
+                    if sm.id not in seen_mem_ids:
+                        memories.append(sm)
+                        seen_mem_ids.add(sm.id)
+            except Exception:
+                pass
 
         # 4. Fuse or fallback
         if semantic_chunks:

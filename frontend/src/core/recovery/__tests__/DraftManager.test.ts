@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { DraftManager, type DraftRecord } from '../DraftManager';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 
 describe('DraftManager IndexedDB Operations', () => {
     let draftManager: DraftManager;

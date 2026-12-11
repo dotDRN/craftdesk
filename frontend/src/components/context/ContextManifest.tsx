@@ -37,14 +37,14 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
   const percentage = Math.min(100, Math.round((totalTokens / maxTokenLimit) * 100));
   const isOverBudget = totalTokens > maxTokenLimit;
 
-  let progressColor = 'bg-emerald-500';
-  let badgeColor = 'text-emerald-700 bg-emerald-50 border-emerald-200';
+  let progressColor = 'bg-[var(--status-success)]';
+  let badgeColor = 'text-[var(--status-success)] bg-[var(--status-success-bg)] border-[var(--status-success-border)]';
   if (percentage >= 90 || isOverBudget) {
-    progressColor = 'bg-red-500';
-    badgeColor = 'text-red-700 bg-red-50 border-red-200';
+    progressColor = 'bg-[var(--status-error)]';
+    badgeColor = 'text-[var(--status-error)] bg-[var(--status-error-bg)] border-[var(--status-error-border)]';
   } else if (percentage >= 60) {
-    progressColor = 'bg-amber-500';
-    badgeColor = 'text-amber-700 bg-amber-50 border-amber-200';
+    progressColor = 'bg-[var(--status-warning)]';
+    badgeColor = 'text-[var(--status-warning)] bg-[var(--status-warning-bg)] border-[var(--status-warning-border)]';
   }
 
   return (
@@ -61,10 +61,10 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={importExternalFiles}
+            onClick={() => importExternalFiles()}
             disabled={loading}
             className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-subtle)] rounded transition-colors cursor-pointer"
-            title="Import external text/markdown file"
+            title="Upload context file (.docx, .md, .txt, .rtf, .html)"
             aria-label="Import external file"
           >
             <Upload className="w-3.5 h-3.5" />
@@ -89,9 +89,9 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
         {error && (
           <div
             role="alert"
-            className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-700 text-xs flex items-start gap-2"
+            className="p-2.5 bg-[var(--status-error-bg)] border border-[var(--status-error-border)] rounded-lg text-[var(--status-error)] text-xs flex items-start gap-2"
           >
-            <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0 mt-0.5" />
+            <AlertCircle className="w-3.5 h-3.5 text-[var(--status-error)] shrink-0 mt-0.5" />
             <div className="flex-1 text-2xs leading-normal">
               <p className="font-semibold">Context Error</p>
               <p className="mt-0.5">{error}</p>
@@ -99,7 +99,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
             <button
               type="button"
               onClick={clearError}
-              className="text-red-400 hover:text-red-700 cursor-pointer"
+              className="text-[var(--status-error)] hover:opacity-80 cursor-pointer"
               title="Dismiss error"
             >
               <X className="w-3 h-3" />
@@ -156,7 +156,7 @@ export const ContextManifest: React.FC<ContextManifestProps> = ({
               <FileText className="w-6 h-6 text-[var(--text-muted)] mx-auto mb-1.5 opacity-60" />
               <p className="text-xs font-medium text-[var(--text-secondary)]">No reference files pinned</p>
               <p className="text-3xs text-[var(--text-muted)] mt-1 leading-normal max-w-48 mx-auto">
-                Hover over notes in the file explorer and click the pin icon to attach them to AI prompts.
+                Pin files from the explorer or upload .docx, .md, .txt, .rtf, or .html files above.
               </p>
             </div>
           ) : (

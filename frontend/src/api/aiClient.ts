@@ -1,3 +1,5 @@
+import { getApiOrigin } from './client';
+
 export interface ContextSourceCitation {
   source_type: 'chunk' | 'memory' | 'explicit' | 'conversation' | 'web' | 'pin';
   label: string;
@@ -8,10 +10,35 @@ export interface ContextSourceCitation {
   preview?: string;
 }
 
+export interface FileCoverageItem {
+  name: string;
+  included_chars: number;
+  total_chars: number;
+  coverage_percent: number;
+  truncated: boolean;
+}
+
+export interface ContextUsagePayload {
+  prompt_tokens: number;
+  context_tokens: number;
+  history_tokens: number;
+  context_window: number;
+  usage_percent: number;
+  coverage_percent: number;
+  truncated: boolean;
+  file_coverage?: FileCoverageItem[];
+}
+
 export interface ContextManifestPayload {
   sources: ContextSourceCitation[];
   retrieval_mode: string;
   total_tokens: number;
+  prompt_tokens?: number;
+  context_window?: number;
+  usage_percent?: number;
+  coverage_percent?: number;
+  truncated?: boolean;
+  file_coverage?: FileCoverageItem[];
 }
 
 export interface WebSourceItem {
@@ -48,15 +75,86 @@ export interface SavedMemoryPayload {
   supersedes_id?: string | null;
 }
 
+export interface ToolCallEventPayload {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  category?: string;
+  permission_domain?: string | null;
+  is_read_only?: boolean;
+  is_destructive?: boolean;
+  requires_confirmation?: boolean;
+}
+
+export interface AwaitingToolResultsPayload {
+  run_id: string;
+  step: number;
+  max_steps: number;
+  pending_call_ids: string[];
+}
+
+export interface AgentStepEventPayload {
+  tool_name?: string;
+  status?: string;
+  message?: string;
+}
+
+export interface StatusEventPayload {
+  phase: string;
+  message: string;
+}
+
+export interface ModelSwitchedEventPayload {
+  from_provider_id?: string | null;
+  from_model?: string | null;
+  to_provider_id?: string | null;
+  to_provider_name?: string | null;
+  to_model: string;
+  reason: string;
+  reset_at?: number | null;
+}
+
+export interface QuotaUpdateEventPayload {
+  provider_id: string;
+  model: string;
+  status: string;
+  remaining_percent?: number | null;
+  reset_at?: number | null;
+  reason?: string | null;
+  usage_today?: {
+    requests: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cost_usd: number;
+  };
+}
+
 export interface StreamCallbacks {
   onStart?: () => void;
+  onStatus?: (status: StatusEventPayload) => void;
+  onModelSwitched?: (switched: ModelSwitchedEventPayload) => void;
+  onQuotaUpdate?: (quota: QuotaUpdateEventPayload) => void;
   onIntent?: (intent: IntentEventPayload) => void;
   onContextManifest?: (manifest: ContextManifestPayload) => void;
+  onContextUsage?: (usage: ContextUsagePayload) => void;
   onWebSources?: (sources: WebSourceItem[]) => void;
   onMemorySaved?: (memory: SavedMemoryPayload) => void;
   onProposal?: (proposal: ProposalEventPayload) => void;
+  onToolCall?: (toolCall: ToolCallEventPayload) => void;
+  onAwaitingToolResults?: (payload: AwaitingToolResultsPayload) => void;
+  onAgentStep?: (step: AgentStepEventPayload) => void;
   onToken?: (token: string) => void;
-  onDone?: (fullText: string, meta?: { conversation_id?: string; message_id?: string }) => void;
+  onDone?: (
+    fullText: string,
+    meta?: {
+      conversation_id?: string;
+      message_id?: string;
+      awaiting_continuation?: boolean;
+      run_id?: string;
+      provider_id?: string | null;
+      model?: string | null;
+    },
+  ) => void;
   onError?: (error: Error) => void;
   onAbort?: () => void;
 }
@@ -73,6 +171,12 @@ export interface RewriteRequestPayload {
   active_selection_start?: number;
   active_selection_end?: number;
   allow_web_search?: boolean;
+  include_context_usage?: boolean;
+  chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
+  is_temporary?: boolean;
+  temporary_context?: string;
+  provider_id?: string | null;
+  model?: string | null;
 }
 
 export interface ChatMessage {
@@ -91,6 +195,12 @@ export interface ChatRequestPayload {
   active_selection_start?: number;
   active_selection_end?: number;
   allow_web_search?: boolean;
+  include_context_usage?: boolean;
+  chat_mode?: 'auto' | 'brainstorm' | 'research' | 'plan' | 'ask';
+  is_temporary?: boolean;
+  temporary_context?: string;
+  provider_id?: string | null;
+  model?: string | null;
 }
 
 export interface EditorScopePayload {
@@ -104,10 +214,40 @@ export interface EditorScopePayload {
   section_heading?: string | null;
   active_document_excerpt?: string | null;
   buffer_version?: number | null;
+  document_blocks?: Array<{
+    id: string;
+    type: string;
+    level?: number;
+    list_type?: string;
+    markdown: string;
+  }> | null;
+  document_outline?: Array<{
+    block_id: string;
+    type: string;
+    level?: number;
+    preview: string;
+  }> | null;
+  total_blocks?: number | null;
+  cursor_block_id?: string | null;
+  selected_block_ids?: string[] | null;
+  is_empty_document?: boolean | null;
+  document_style?: {
+    word_count: number;
+    paragraph_count: number;
+    has_headings: boolean;
+    heading_levels: number[];
+    has_lists: boolean;
+    has_tables?: boolean;
+    has_checklists?: boolean;
+    bookmark_ids?: string[];
+    dominant_font_family?: string;
+    dominant_font_size?: string;
+  } | null;
 }
 
 export type InteractMode =
   | 'auto'
+  | 'agent'
   | 'edit'
   | 'create'
   | 'ask'
@@ -125,26 +265,68 @@ export interface InteractRequestPayload {
   operation_id?: string | null;
   editor_scope?: EditorScopePayload | null;
   explicit_context?: string | null;
+  temporary_context?: string | null;
   messages?: ChatMessage[] | null;
   allow_web_search?: boolean;
   temperature?: number | null;
+  workspace_tree?: Array<{ path: string; type: 'file' | 'folder' }> | null;
+  permissions?: Record<string, unknown> | null;
+  execution_mode?: 'autonomous' | 'review';
+  persist_to_chat?: boolean;
+  include_recent_chat?: boolean;
+  chat_reference_messages?: ChatMessage[] | null;
+  provider_id?: string | null;
+  model?: string | null;
+}
+
+export interface InteractContinuePayload {
+  run_id: string;
+  project_id?: string | null;
+  tool_results: Array<{
+    call_id: string;
+    tool_name: string;
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }>;
 }
 
 export type SSEEvent =
   | { type: 'start'; task_type?: string; tools_used?: string[] }
+  | ({ type: 'status' } & StatusEventPayload)
+  | ({ type: 'model_switched' } & ModelSwitchedEventPayload)
+  | ({ type: 'quota_update' } & QuotaUpdateEventPayload)
   | ({ type: 'intent' } & IntentEventPayload)
   | {
       type: 'context_manifest';
       sources: ContextSourceCitation[];
       retrieval_mode: string;
       total_tokens: number;
+      prompt_tokens?: number;
+      context_window?: number;
+      usage_percent?: number;
+      coverage_percent?: number;
+      truncated?: boolean;
+      file_coverage?: FileCoverageItem[];
     }
+  | ({ type: 'context_usage' } & ContextUsagePayload)
   | { type: 'web_sources'; results: WebSourceItem[] }
   | { type: 'memory_saved'; memory: SavedMemoryPayload }
   | ({ type: 'proposal' } & ProposalEventPayload)
+  | ({ type: 'tool_call' } & ToolCallEventPayload)
+  | ({ type: 'awaiting_tool_results' } & AwaitingToolResultsPayload)
+  | ({ type: 'agent_step' } & AgentStepEventPayload)
   | { type: 'token'; content: string }
-  | { type: 'done'; conversation_id?: string; message_id?: string }
-  | { type: 'error'; message: string };
+  | {
+      type: 'done';
+      conversation_id?: string;
+      message_id?: string;
+      awaiting_continuation?: boolean;
+      run_id?: string;
+      provider_id?: string | null;
+      model?: string | null;
+    }
+  | { type: 'error'; message: string; code?: string; next_reset_at?: number | null };
 
 /**
  * Reads a Server-Sent Events (SSE) stream from a fetch Response, invoking lifecycle callbacks.
@@ -163,19 +345,33 @@ export async function readEventStream(
 
   if (!response.ok) {
     let errorMsg = `HTTP ${response.status}: ${response.statusText}`;
+    let errorCode: string | undefined;
+    let nextResetAt: number | null | undefined;
     try {
       const errorBody = await response.text();
       try {
         const errorJson = JSON.parse(errorBody);
-        errorMsg = errorJson.detail || errorJson.message || errorBody;
+        if (errorJson.detail && typeof errorJson.detail === 'object') {
+          errorMsg = errorJson.detail.message || errorMsg;
+          errorCode = errorJson.detail.code;
+          nextResetAt = errorJson.detail.next_reset_at;
+        } else {
+          errorMsg = errorJson.detail || errorJson.message || errorBody;
+        }
       } catch {
         if (errorBody) errorMsg = errorBody;
       }
     } catch {
       // Ignore text decoding failure on error response
     }
-    const err = new Error(errorMsg) as Error & { _emitted?: boolean };
+    const err = new Error(errorMsg) as Error & {
+      _emitted?: boolean;
+      code?: string;
+      next_reset_at?: number | null;
+    };
     err._emitted = true;
+    if (errorCode) err.code = errorCode;
+    if (nextResetAt !== undefined) err.next_reset_at = nextResetAt;
     callbacks.onError?.(err);
     throw err;
   }
@@ -217,6 +413,31 @@ export async function readEventStream(
         const data: SSEEvent = JSON.parse(jsonStr);
         if (data.type === 'start') {
           callbacks.onStart?.();
+        } else if (data.type === 'status') {
+          callbacks.onStatus?.({
+            phase: data.phase || 'working',
+            message: data.message || '',
+          });
+        } else if (data.type === 'model_switched') {
+          callbacks.onModelSwitched?.({
+            from_provider_id: data.from_provider_id,
+            from_model: data.from_model,
+            to_provider_id: data.to_provider_id,
+            to_provider_name: data.to_provider_name,
+            to_model: data.to_model,
+            reason: data.reason,
+            reset_at: data.reset_at,
+          });
+        } else if (data.type === 'quota_update') {
+          callbacks.onQuotaUpdate?.({
+            provider_id: data.provider_id,
+            model: data.model,
+            status: data.status,
+            remaining_percent: data.remaining_percent,
+            reset_at: data.reset_at,
+            reason: data.reason,
+            usage_today: data.usage_today,
+          });
         } else if (data.type === 'intent') {
           callbacks.onIntent?.({
             capability: data.capability,
@@ -230,6 +451,23 @@ export async function readEventStream(
             sources: data.sources || [],
             retrieval_mode: data.retrieval_mode || 'fts5',
             total_tokens: data.total_tokens || 0,
+            prompt_tokens: data.prompt_tokens,
+            context_window: data.context_window,
+            usage_percent: data.usage_percent,
+            coverage_percent: data.coverage_percent,
+            truncated: data.truncated,
+            file_coverage: data.file_coverage,
+          });
+        } else if (data.type === 'context_usage') {
+          callbacks.onContextUsage?.({
+            prompt_tokens: data.prompt_tokens || 0,
+            context_tokens: data.context_tokens || 0,
+            history_tokens: data.history_tokens || 0,
+            context_window: data.context_window || 12288,
+            usage_percent: data.usage_percent || 0,
+            coverage_percent: data.coverage_percent ?? 100,
+            truncated: Boolean(data.truncated),
+            file_coverage: data.file_coverage,
           });
         } else if (data.type === 'web_sources') {
           callbacks.onWebSources?.(data.results || []);
@@ -243,22 +481,62 @@ export async function readEventStream(
             rationale: data.rationale,
             document_path: data.document_path,
           });
+        } else if (data.type === 'tool_call') {
+          callbacks.onToolCall?.({
+            call_id: data.call_id,
+            tool_name: data.tool_name,
+            arguments: data.arguments || {},
+            category: data.category,
+            permission_domain: data.permission_domain,
+            is_read_only: data.is_read_only,
+            is_destructive: data.is_destructive,
+            requires_confirmation: data.requires_confirmation,
+          });
+        } else if (data.type === 'awaiting_tool_results') {
+          callbacks.onAwaitingToolResults?.({
+            run_id: data.run_id,
+            step: data.step,
+            max_steps: data.max_steps,
+            pending_call_ids: data.pending_call_ids || [],
+          });
+        } else if (data.type === 'agent_step') {
+          callbacks.onAgentStep?.({
+            tool_name: data.tool_name,
+            status: data.status,
+            message: data.message,
+          });
         } else if (data.type === 'token') {
           accumulatedText += data.content;
           callbacks.onToken?.(data.content);
         } else if (data.type === 'done') {
           doneEmitted = true;
-          if (data.conversation_id || data.message_id) {
+          if (
+            data.conversation_id ||
+            data.message_id ||
+            data.awaiting_continuation ||
+            data.run_id ||
+            data.provider_id ||
+            data.model
+          ) {
             callbacks.onDone?.(accumulatedText, {
               conversation_id: data.conversation_id,
               message_id: data.message_id,
+              awaiting_continuation: data.awaiting_continuation,
+              run_id: data.run_id,
+              provider_id: data.provider_id,
+              model: data.model,
             });
           } else {
             callbacks.onDone?.(accumulatedText);
           }
         } else if (data.type === 'error') {
           errorEmitted = true;
-          const err = new Error(data.message || 'AI streaming error');
+          const err = new Error(data.message || 'AI streaming error') as Error & {
+            code?: string;
+            next_reset_at?: number | null;
+          };
+          if (data.code) err.code = data.code;
+          if (data.next_reset_at !== undefined) err.next_reset_at = data.next_reset_at;
           callbacks.onError?.(err);
           return true; // Stop processing further events
         }
@@ -339,11 +617,6 @@ export async function readEventStream(
   return accumulatedText;
 }
 
-const DEFAULT_BACKEND_ORIGIN =
-  (typeof import.meta !== 'undefined' &&
-    (import.meta as { env?: Record<string, string> }).env?.VITE_API_ORIGIN) ||
-  'http://localhost:8000';
-
 function shouldFallbackToBackendOrigin(
   baseUrl: string | undefined,
   response: Response,
@@ -351,6 +624,13 @@ function shouldFallbackToBackendOrigin(
   if (baseUrl || response.status !== 404) return false;
   const contentType = response.headers?.get('content-type') || '';
   return !contentType.includes('application/json');
+}
+
+function getBackendEndpoint(path: string, baseUrl?: string): string {
+  if (baseUrl) {
+    return `${baseUrl.replace(/\/+$/, '')}${path}`;
+  }
+  return path;
 }
 
 /**
@@ -367,9 +647,7 @@ export async function streamRewrite(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/rewrite`
-    : '/api/ai/rewrite';
+  const endpoint = getBackendEndpoint('/api/ai/rewrite', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -383,7 +661,7 @@ export async function streamRewrite(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/rewrite`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/rewrite`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -413,9 +691,7 @@ export async function streamChat(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/chat`
-    : '/api/ai/chat';
+  const endpoint = getBackendEndpoint('/api/ai/chat', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -429,7 +705,7 @@ export async function streamChat(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/chat`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/chat`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -460,9 +736,7 @@ export async function streamInteract(
     return;
   }
 
-  const endpoint = baseUrl
-    ? `${baseUrl.replace(/\/+$/, '')}/api/ai/interact`
-    : '/api/ai/interact';
+  const endpoint = getBackendEndpoint('/api/ai/interact', baseUrl);
 
   const requestInit: RequestInit = {
     method: 'POST',
@@ -476,7 +750,51 @@ export async function streamInteract(
   try {
     let response = await fetch(endpoint, requestInit);
     if (shouldFallbackToBackendOrigin(baseUrl, response)) {
-      const fallbackEndpoint = `${DEFAULT_BACKEND_ORIGIN.replace(/\/+$/, '')}/api/ai/interact`;
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/interact`;
+      response = await fetch(fallbackEndpoint, requestInit);
+    }
+
+    await readEventStream(response, callbacks, signal);
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      callbacks.onAbort?.();
+      return;
+    }
+    if (!(err as any)?._emitted) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
+/**
+ * Continues an active multi-step agent interaction by sending client-executed tool results.
+ */
+export async function streamInteractContinue(
+  payload: InteractContinuePayload,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    callbacks.onAbort?.();
+    return;
+  }
+
+  const endpoint = getBackendEndpoint('/api/ai/interact/continue', baseUrl);
+
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  };
+
+  try {
+    let response = await fetch(endpoint, requestInit);
+    if (shouldFallbackToBackendOrigin(baseUrl, response)) {
+      const fallbackEndpoint = `${getApiOrigin()}/api/ai/interact/continue`;
       response = await fetch(fallbackEndpoint, requestInit);
     }
 
@@ -496,5 +814,6 @@ export const aiClient = {
   streamRewrite,
   streamChat,
   streamInteract,
+  streamInteractContinue,
   readEventStream,
 };

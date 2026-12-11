@@ -1,26 +1,11 @@
-# scripts/dev.ps1 - Launch Local AI Writing Studio
-Write-Host "Starting Local AI Writing Studio Development Environment..." -ForegroundColor Cyan
-
+# scripts/dev.ps1 - Launch CraftDesk (Web Browser Mode)
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$backendDir = Join-Path $repoRoot "backend"
-$frontendDir = Join-Path $repoRoot "frontend"
 
-# Start Backend in background job
-Write-Host "Starting Backend on http://localhost:8000..." -ForegroundColor Green
-$backendJob = Start-Job -ScriptBlock {
-    param($bDir)
-    Set-Location $bDir
-    uv run uvicorn app.main:app --reload --port 8000
-} -ArgumentList $backendDir
-
-try {
-    # Start Frontend in foreground
-    Write-Host "Starting Frontend on http://localhost:5173..." -ForegroundColor Green
-    Set-Location $frontendDir
-    npm run dev
-} finally {
-    # Clean up backend job on exit
-    Write-Host "Stopping Backend..." -ForegroundColor Yellow
-    Stop-Job $backendJob -ErrorAction SilentlyContinue
-    Remove-Job $backendJob -ErrorAction SilentlyContinue
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host "[error] Node.js 18+ is required to run CraftDesk." -ForegroundColor Red
+    Write-Host "        Download it from https://nodejs.org/ and re-run this launcher." -ForegroundColor Yellow
+    exit 1
 }
+
+& node (Join-Path $repoRoot "scripts\launch.mjs") web @args
+exit $LASTEXITCODE

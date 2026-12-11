@@ -2,8 +2,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from api.dependencies import get_db
+from api.dependencies import get_ai_service, get_db
+from retrieval.abstract_worker import abstract_worker
 from retrieval.embedding_worker import embedding_worker
+from services.ai_service import AIService
 from services.project_service import project_service
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -34,6 +36,7 @@ class SyncDocumentRequest(BaseModel):
     content: str
     last_modified_ms: Optional[int] = None
     auto_embed: bool = True
+    trigger_abstract: bool = False
 
 
 class PinUpsertRequest(BaseModel):
@@ -56,11 +59,25 @@ class MemoryUpsertRequest(BaseModel):
     subject: str = Field(..., min_length=1, description="Entity or topic name")
     content: str = Field(..., min_length=1, description="Fact or canon description")
     authority: str = Field("user_confirmed", description="user_confirmed or ephemeral_brainstorm")
+    priority: Optional[str] = Field(None, description="always_on or retrievable")
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: Optional[str] = Field(None, min_length=1)
+    priority: Optional[str] = Field(None, description="always_on or retrievable")
+    status: Optional[str] = Field(None, description="active, superseded, or rejected")
+    authority: Optional[str] = Field(None, description="user_confirmed, ai_proposed, or ephemeral_brainstorm")
 
 
 class EmbedProjectRequest(BaseModel):
     model: str = Field("nomic-embed-text", description="Local embedding model name")
     base_url: Optional[str] = Field("http://localhost:11434", description="Ollama base URL")
+
+
+@router.get("", status_code=status.HTTP_200_OK)
+async def list_projects(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
+    projects = await project_service.list_projects(db)
+    return {"projects": projects}
 
 
 @router.post("/resolve", status_code=status.HTTP_200_OK)
@@ -104,6 +121,19 @@ async def get_project(
         "created_at": project.created_at,
         "updated_at": project.updated_at,
     }
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_200_OK)
+async def delete_project(
+    project_id: str, db: AsyncSession = Depends(get_db)
+) -> Dict[str, Any]:
+    deleted = await project_service.delete_project(db, project_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found",
+        )
+    return {"success": True, "id": project_id}
 
 
 @router.post("/{project_id}/index/check", status_code=status.HTTP_200_OK)
@@ -151,8 +181,10 @@ async def sync_document(
         content=payload.content,
         last_modified_ms=payload.last_modified_ms,
     )
-    if payload.auto_embed:
+    if payload.auto_embed and res.get("changed", True):
         embedding_worker.enqueue_project(project_id)
+    if payload.trigger_abstract and res.get("changed", True) and res.get("document_id"):
+        abstract_worker.enqueue_document(project_id, res["document_id"])
     return res
 
 
@@ -192,7 +224,9 @@ async def upsert_memory(
         subject=payload.subject,
         content=payload.content,
         authority=payload.authority,
+        priority=payload.priority,
     )
+    embedding_worker.enqueue_project(project_id)
     return {
         "id": mem.id,
         "project_id": mem.project_id,
@@ -200,6 +234,7 @@ async def upsert_memory(
         "subject": mem.subject,
         "content": mem.content,
         "authority": mem.authority,
+        "priority": mem.priority,
         "status": mem.status,
         "source_type": mem.source_type,
         "supersedes_id": mem.supersedes_id,
@@ -210,6 +245,7 @@ async def upsert_memory(
 @router.get("/{project_id}/memories", status_code=status.HTTP_200_OK)
 async def list_memories(
     project_id: str,
+    include_inactive: bool = Query(False, description="Include superseded or rejected memories"),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     project = await project_service.get_project(db, project_id)
@@ -218,7 +254,9 @@ async def list_memories(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project '{project_id}' not found",
         )
-    memories = await project_service.list_memories(session=db, project_id=project_id)
+    memories = await project_service.list_memories(
+        session=db, project_id=project_id, include_inactive=include_inactive
+    )
     return {
         "memories": [
             {
@@ -227,6 +265,7 @@ async def list_memories(
                 "subject": m.subject,
                 "content": m.content,
                 "authority": m.authority,
+                "priority": getattr(m, "priority", "retrievable"),
                 "status": m.status,
                 "source_type": m.source_type,
                 "supersedes_id": m.supersedes_id,
@@ -234,6 +273,44 @@ async def list_memories(
             }
             for m in memories
         ]
+    }
+
+
+@router.patch("/{project_id}/memories/{memory_id}", status_code=status.HTTP_200_OK)
+async def update_memory(
+    project_id: str,
+    memory_id: str,
+    payload: MemoryUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    mem = await project_service.update_memory(
+        session=db,
+        project_id=project_id,
+        memory_id=memory_id,
+        content=payload.content,
+        priority=payload.priority,
+        status=payload.status,
+        authority=payload.authority,
+    )
+    if not mem:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found in project '{project_id}'",
+        )
+    if mem.status == "active" and mem.embedding_blob is None:
+        embedding_worker.enqueue_project(project_id)
+    return {
+        "id": mem.id,
+        "project_id": mem.project_id,
+        "category": mem.category,
+        "subject": mem.subject,
+        "content": mem.content,
+        "authority": mem.authority,
+        "priority": getattr(mem, "priority", "retrievable"),
+        "status": mem.status,
+        "source_type": mem.source_type,
+        "supersedes_id": mem.supersedes_id,
+        "updated_at": mem.updated_at,
     }
 
 
@@ -374,6 +451,7 @@ async def retrieve_context(
     project_id: str,
     payload: RetrieveRequest,
     db: AsyncSession = Depends(get_db),
+    ai_service: AIService = Depends(get_ai_service),
 ) -> Dict[str, Any]:
     project = await project_service.get_project(db, project_id)
     if not project:
@@ -389,6 +467,10 @@ async def retrieve_context(
     ):
         active_range = (payload.active_selection_start, payload.active_selection_end)
 
+    embed_fn = None
+    if payload.use_semantic:
+        embed_fn = await ai_service.get_embedding_fn()
+
     search_res = await project_service.retrieve_context(
         session=db,
         project_id=project_id,
@@ -396,6 +478,7 @@ async def retrieve_context(
         top_k=payload.top_k,
         active_doc_path=payload.active_doc_path,
         active_range=active_range,
+        embed_fn=embed_fn,
     )
 
     return {

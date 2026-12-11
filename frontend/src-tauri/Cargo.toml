@@ -1,8 +1,8 @@
 [package]
 name = "writing_studio"
 version = "0.1.0"
-description = "Local AI Writing Studio Desktop"
-authors = ["Writing Studio Team"]
+description = "CraftDesk — Local-First Agentic Writing IDE (Desktop)"
+authors = ["CraftDesk Team"]
 edition = "2024"
 rust-version = "1.90"
 

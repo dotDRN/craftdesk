@@ -1,8 +1,10 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { useProviderStore } from '../store/useProviderStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
+import { formatResetCountdown, useProviderStore } from '../stores/useProviderStore';
 import { useUIStore } from '../stores/useUIStore';
-import type { ElementNode, TextNode } from '../features/formats/CanonicalDocument';
+import { useSettingsStore } from '../stores/useSettingsStore';
+import { extractNodeText, type CanonicalNode } from '../features/formats/CanonicalDocument';
+import { DocumentStatsModal } from './dialogs/DocumentStatsModal';
 import {
   CheckCircle,
   Save,
@@ -12,24 +14,34 @@ import {
   ChevronUp,
 } from 'lucide-react';
 
-const extractText = (nodes: (TextNode | ElementNode)[]): string => {
-  let text = '';
-  for (const node of nodes) {
-    if (node.type === 'text') {
-      text += node.text;
-    } else if ('children' in node && Array.isArray(node.children)) {
-      text += extractText(node.children) + ' ';
-    }
-  }
-  return text;
+const extractText = (nodes: CanonicalNode[]): string => {
+  return nodes.map(extractNodeText).filter(Boolean).join(' ');
 };
 
-const ZOOM_OPTIONS = [90, 100, 110, 125];
+const BASE_ZOOM_OPTIONS = [70, 80, 90, 100, 110, 125, 150, 175, 200];
 
 export const StatusBar: React.FC = () => {
   const { openTabs, activeTabPath } = useWorkspaceStore();
-  const { providers } = useProviderStore();
+  const readingSpeedWpm = useSettingsStore((s) => s.editor.readingSpeedWpm);
+  const minZoom = useSettingsStore((s) => s.editor.minZoom);
+  const maxZoom = useSettingsStore((s) => s.editor.maxZoom);
+  const defaultZoom = useSettingsStore((s) => s.editor.defaultZoom);
+  const zoomOptions = useMemo(() => {
+    const set = new Set<number>(
+      BASE_ZOOM_OPTIONS.filter((z) => z >= minZoom && z <= maxZoom),
+    );
+    set.add(defaultZoom);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [minZoom, maxZoom, defaultZoom]);
   const {
+    providers,
+    hasAnyAvailableModel,
+    earliestResetAt,
+    resolveSurfaceModel,
+  } = useProviderStore();
+  const {
+    activeDestination,
+    setActiveDestination,
     cursorPosition,
     liveStats,
     zoomLevel,
@@ -41,10 +53,28 @@ export const StatusBar: React.FC = () => {
   } = useUIStore();
 
   const [isZoomMenuOpen, setIsZoomMenuOpen] = useState(false);
+  const [isStatsOpen, setIsStatsOpen] = useState(false);
   const zoomMenuRef = useRef<HTMLDivElement>(null);
 
   const activeFile = openTabs.find((tab) => tab.path === activeTabPath);
-  const activeProvider = providers.find((p) => p.is_active);
+  const surfaceOpt = resolveSurfaceModel(
+    activeDestination === 'chat' ? 'chat' : 'interaction_bar',
+  );
+  const activeProvider = providers.find((p) => p.is_active) || surfaceOpt?.provider;
+  const isAiLocked = providers.length > 0 && !hasAnyAvailableModel;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') {
+        if (activeFile) {
+          e.preventDefault();
+          setIsStatsOpen((prev) => !prev);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeFile]);
 
   // Close zoom menu on outside click or Escape
   useEffect(() => {
@@ -79,12 +109,13 @@ export const StatusBar: React.FC = () => {
   const wordCount = liveStats.wordCount > 0 ? liveStats.wordCount : canonicalStats.wordCount;
   const charCount = liveStats.charCount > 0 ? liveStats.charCount : canonicalStats.charCount;
 
-  // Reading time based on industry average of 200 words per minute
+  // Reading time based on configurable reading speed (default 200 WPM)
   const readingTime = useMemo(() => {
     if (wordCount === 0) return '< 1 min read';
-    const mins = Math.max(1, Math.round(wordCount / 200));
+    const wpm = Math.max(1, readingSpeedWpm || 200);
+    const mins = Math.max(1, Math.round(wordCount / wpm));
     return `~${mins} min read`;
-  }, [wordCount]);
+  }, [wordCount, readingSpeedWpm]);
 
   const isSaving = activeFile?.isSaving ?? false;
   const saveError = activeFile?.saveError;
@@ -125,7 +156,13 @@ export const StatusBar: React.FC = () => {
         className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]"
       >
         {activeFile && (
-          <>
+          <button
+            type="button"
+            data-testid="status-open-stats-btn"
+            onClick={() => setIsStatsOpen(true)}
+            title="Click for detailed document statistics (Ctrl+Shift+C)"
+            className="flex items-center gap-2 hover:text-[var(--text-primary)] px-1.5 py-0.5 rounded hover:bg-[var(--accent-subtle)] transition-colors cursor-pointer"
+          >
             <span data-testid="status-word-count" className="hidden sm:inline">
               {wordCount.toLocaleString()} {wordCount === 1 ? 'word' : 'words'}
             </span>
@@ -145,7 +182,7 @@ export const StatusBar: React.FC = () => {
                 </span>
               </>
             )}
-          </>
+          </button>
         )}
       </div>
 
@@ -182,13 +219,26 @@ export const StatusBar: React.FC = () => {
         )}
 
         {/* Active AI Model Pill */}
-        {activeProvider ? (
+        {isAiLocked ? (
+          <button
+            type="button"
+            data-testid="status-model-badge"
+            onClick={() => setActiveDestination('settings')}
+            className="hidden xl:inline-flex items-center gap-1 bg-amber-500/15 border border-amber-500/40 text-amber-500 px-2 py-0.2 rounded-xs text-[10px] font-medium cursor-pointer"
+            title="All AI models reached their limit. Click to open Settings."
+          >
+            <AlertCircle size={10} />
+            <span>
+              AI Paused{earliestResetAt ? ` · Resets ${formatResetCountdown(earliestResetAt)}` : ''}
+            </span>
+          </button>
+        ) : activeProvider ? (
           <span
             data-testid="status-model-badge"
-            className="hidden xl:inline-block bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] px-1.5 py-0.2 rounded-xs text-[10px] font-mono truncate max-w-[120px]"
-            title={`Active AI Provider: ${activeProvider.name} (${activeProvider.default_model})`}
+            className="hidden xl:inline-block bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] px-1.5 py-0.2 rounded-xs text-[10px] font-mono truncate max-w-[140px]"
+            title={`Active AI Provider: ${activeProvider.name} (${surfaceOpt?.model || activeProvider.default_model})`}
           >
-            {activeProvider.default_model || activeProvider.name}
+            {surfaceOpt?.model || activeProvider.default_model || activeProvider.name}
           </span>
         ) : (
           <span className="hidden xl:inline-flex items-center gap-1 text-[var(--status-error)] text-[10px]">
@@ -237,7 +287,7 @@ export const StatusBar: React.FC = () => {
               <div className="px-2.5 py-1 text-[10px] uppercase font-semibold text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
                 Zoom
               </div>
-              {ZOOM_OPTIONS.map((zoom) => (
+              {zoomOptions.map((zoom) => (
                 <button
                   key={zoom}
                   type="button"
@@ -259,6 +309,15 @@ export const StatusBar: React.FC = () => {
           )}
         </div>
       </div>
+
+      {activeFile && (
+        <DocumentStatsModal
+          isOpen={isStatsOpen}
+          fileName={activeFile.name}
+          canonicalContent={activeFile.canonicalContent}
+          onClose={() => setIsStatsOpen(false)}
+        />
+      )}
     </footer>
   );
 };

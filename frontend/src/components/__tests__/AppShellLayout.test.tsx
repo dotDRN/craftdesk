@@ -5,9 +5,8 @@ import type { Root } from 'react-dom/client';
 import { Header } from '../Header';
 import { DocumentTabBar } from '../DocumentTabBar';
 import { Sidebar } from '../Sidebar';
-import { RightPanel } from '../RightPanel';
 import { useUIStore } from '../../stores/useUIStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
 
 // @ts-expect-error React act environment configuration
@@ -96,61 +95,107 @@ describe('Phase 1: Application Shell & Layout Architecture', () => {
     expect(useUIStore.getState().activeDestination).toBe('workspace');
   });
 
-  it('toggles Left Sidebar and Right Panel across all 4 layout state combinations and persists state', () => {
+  it('opens global Context & Canon dropdown from the top bar across destinations and keeps it open during Inspect Context', () => {
+    act(() => {
+      useContextStore.getState().attachFile('Lore.md', 'Lore.md', 'Ancient citadel lore.');
+      root.render(<Header />);
+    });
+
+    const header = container.querySelector('[data-testid="global-header"]');
+    const contextBtn = container.querySelector('[data-testid="header-context-btn"]') as HTMLButtonElement;
+    expect(header).not.toBeNull();
+    expect(contextBtn).not.toBeNull();
+    expect(contextBtn.textContent).toContain('Context');
+    expect(contextBtn.textContent).toContain('1');
+
+    // Context button sits on the right side near theme & settings buttons
+    const rightGroup = contextBtn.parentElement?.parentElement;
+    expect(rightGroup?.querySelector('[data-testid="header-theme-selector"]')).not.toBeNull();
+    expect(rightGroup?.querySelector('[data-testid="nav-settings-btn"]')).not.toBeNull();
+
+    // Open from Workspace destination
+    act(() => {
+      contextBtn.click();
+    });
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(true);
+    const dropdown = container.querySelector('[data-testid="context-dropdown-panel"]');
+    expect(dropdown).not.toBeNull();
+    expect(dropdown?.querySelector('[data-testid="context-dropdown-tab-context"]')?.textContent).toContain('Context');
+    expect(dropdown?.querySelector('[data-testid="context-dropdown-tab-canon"]')?.textContent).toContain('Canon');
+    expect(dropdown?.textContent).toContain('Lore.md');
+
+    // Open Inspect Context dialog and ensure Escape closes dialog first without closing dropdown
+    const inspectBtn = Array.from(dropdown?.querySelectorAll('button') ?? []).find((b) =>
+      b.textContent?.includes('Inspect Context'),
+    );
+    expect(inspectBtn).toBeDefined();
+    act(() => {
+      inspectBtn?.click();
+    });
+    const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+    expect(dialog).not.toBeNull();
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(true);
+
+    // Switch to Canon tab
+    const canonTab = dropdown?.querySelector('[data-testid="context-dropdown-tab-canon"]') as HTMLButtonElement;
+    act(() => {
+      canonTab.click();
+    });
+    expect(dropdown?.querySelector('[data-testid="story-canon-panel"]')).not.toBeNull();
+
+    // Close via Escape when modal is closed
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(false);
+
+    // Accessible from AI Chat and Settings destinations too
+    act(() => {
+      useUIStore.getState().setActiveDestination('chat');
+      contextBtn.click();
+    });
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(true);
+
+    const closeBtn = container.querySelector('[data-testid="close-context-dropdown-btn"]') as HTMLButtonElement;
+    act(() => {
+      closeBtn.click();
+    });
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(false);
+  });
+
+  it('toggles Left Sidebar from DocumentTabBar without rendering legacy RightPanel context triggers', () => {
     act(() => {
       root.render(
         <div>
           <DocumentTabBar />
           <Sidebar />
-          <RightPanel />
         </div>,
       );
     });
 
     const leftSidebar = container.querySelector('[data-testid="left-sidebar"]');
-    const rightPanel = container.querySelector('[data-testid="right-panel"]');
     const leftToggleBtn = container.querySelector(
       '[data-testid="toggle-left-sidebar-btn"]',
     ) as HTMLButtonElement;
-    const rightToggleBtn = container.querySelector(
-      '[data-testid="toggle-right-panel-btn"]',
-    ) as HTMLButtonElement;
 
-    // State 2 (Default): Left Open (w-60), Right Closed (w-0)
+    expect(container.querySelector('[data-testid="toggle-right-panel-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="toggle-ai-context-btn"]')).toBeNull();
     expect(useUIStore.getState().isLeftSidebarOpen).toBe(true);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(false);
     expect(leftSidebar?.className).toContain('w-60');
-    expect(rightPanel?.className).toContain('w-0');
 
-    // State 1: Both Open (Left w-60, Right w-70)
-    act(() => {
-      rightToggleBtn.click();
-    });
-    expect(useUIStore.getState().isLeftSidebarOpen).toBe(true);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(true);
-    expect(leftSidebar?.className).toContain('w-60');
-    expect(rightPanel?.className).toContain('w-70');
-
-    // State 3: Left Closed (w-0), Right Open (w-70)
     act(() => {
       leftToggleBtn.click();
     });
     expect(useUIStore.getState().isLeftSidebarOpen).toBe(false);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(true);
     expect(leftSidebar?.className).toContain('w-0');
-    expect(rightPanel?.className).toContain('w-70');
 
-    // State 4: Both Closed (Left w-0, Right w-0)
-    act(() => {
-      rightToggleBtn.click();
-    });
-    expect(useUIStore.getState().isLeftSidebarOpen).toBe(false);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(false);
-    expect(leftSidebar?.className).toContain('w-0');
-    expect(rightPanel?.className).toContain('w-0');
-
-    // Verify localStorage persistence
     const stored = JSON.parse(window.localStorage.getItem('writing-studio-ui-layout') || '{}');
-    expect(stored).toEqual({ isLeftSidebarOpen: false, isRightPanelOpen: false });
+    expect(stored.isLeftSidebarOpen).toBe(false);
   });
 });

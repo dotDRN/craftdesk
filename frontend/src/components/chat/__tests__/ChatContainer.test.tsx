@@ -7,7 +7,7 @@ import { ChatSidebar } from '../ChatSidebar';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { workspaceIndexSync } from '../../../core/filesystem/WorkspaceIndexSync';
 import { aiClient } from '../../../api/aiClient';
 import type { StreamCallbacks } from '../../../api/aiClient';
@@ -457,8 +457,152 @@ describe('ChatContainer Component', () => {
       expect.anything(),
       expect.anything(),
     );
+    expect(container.querySelector('[data-testid="rag-context-receipt"]')).toBeNull();
 
     workspaceIndexSync.setCurrentProjectId(null);
+    useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
+  });
+
+  it('sends active_document_excerpt and other open tabs even without project_id, opens context preview, and shows context errors', async () => {
+    workspaceIndexSync.setCurrentProjectId(null);
+    useWorkspaceStore.setState({
+      activeTabPath: 'DocA.md',
+      openTabs: [
+        {
+          path: 'DocA.md',
+          name: 'DocA.md',
+          isDirty: false,
+          cleanSnapshot: 'Active tab content in DocA.',
+        },
+        {
+          path: 'DocB.docx',
+          name: 'DocB.docx',
+          isDirty: false,
+          canonicalContent: {
+            type: 'document',
+            children: [
+              {
+                type: 'paragraph',
+                children: [{ type: 'text', text: 'Second tab prose in DocB.' }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    useContextStore.getState().attachFile('external://Guide.docx', 'Guide.docx', 'Guide rules.');
+    useContextStore.getState().setError('Unsupported file test error');
+
+    const streamSpy = vi
+      .spyOn(aiClient, 'streamChat')
+      .mockImplementation(async (_payload, callbacks) => {
+        callbacks.onDone?.('Read both tabs.', { conversation_id: 'server-conv-55' });
+      });
+
+    act(() => {
+      root.render(<ChatContainer />);
+    });
+
+    // Context error banner is visible
+    expect(container.querySelector('[data-testid="chat-context-error"]')?.textContent).toContain(
+      'Unsupported file test error',
+    );
+
+    // Clicking context-indicator opens ContextPreviewDialog
+    const indicator = container.querySelector('[data-testid="context-indicator"]') as HTMLButtonElement;
+    act(() => {
+      indicator.click();
+    });
+    const preview = document.querySelector('[data-testid="compiled-context-preview"]');
+    expect(preview?.textContent).toContain('=== FILE: Guide.docx ===');
+    expect(preview?.textContent).toContain('Guide rules.');
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Compare DocA and DocB');
+    });
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(streamSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        active_doc_path: 'DocA.md',
+        active_document_excerpt: 'Active tab content in DocA.',
+        context: expect.stringContaining('=== OPEN WORKSPACE TAB: DocB.docx ==='),
+        include_context_usage: true,
+      }),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(useChatStore.getState().activeConversationId).toBe('server-conv-55');
+    useWorkspaceStore.setState({ activeTabPath: null, openTabs: [] });
+  });
+
+  it('renders compact context usage ring icon beside message bar and opens breakdown popover on click', async () => {
+    let capturedCallbacks: StreamCallbacks | null = null;
+    vi.spyOn(aiClient, 'streamChat').mockImplementation(async (_payload, callbacks) => {
+      capturedCallbacks = callbacks;
+      callbacks.onContextUsage?.({
+        prompt_tokens: 9200,
+        context_tokens: 8600,
+        history_tokens: 600,
+        context_window: 12288,
+        usage_percent: 74.9,
+        coverage_percent: 62.0,
+        truncated: true,
+        file_coverage: [
+          {
+            name: 'BigNovel.docx',
+            included_chars: 12400,
+            total_chars: 20000,
+            coverage_percent: 62.0,
+            truncated: true,
+          },
+        ],
+      });
+      callbacks.onDone?.('Verified answer.');
+    });
+
+    act(() => {
+      useContextStore.getState().attachFile('external://BigNovel.docx', 'BigNovel.docx', 'Story text.');
+      root.render(<ChatContainer />);
+    });
+
+    // Full-width bar above composer is removed; compact trigger icon + % is beside message bar
+    expect(container.querySelector('[data-testid="chat-context-usage-bar"]')).toBeNull();
+    const trigger = container.querySelector('[data-testid="chat-context-usage-trigger"]') as HTMLButtonElement;
+    const usagePercent = container.querySelector('[data-testid="chat-context-usage-percent"]');
+    expect(trigger).not.toBeNull();
+    expect(usagePercent?.textContent).toContain('%');
+
+    // Click icon to inspect detailed context breakdown
+    act(() => {
+      trigger.click();
+    });
+    const popover = container.querySelector('[data-testid="chat-context-usage-popover"]');
+    expect(popover).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-context-readability"]')?.textContent).toContain(
+      '100% readable',
+    );
+    expect(container.querySelector('[data-testid="chat-manage-context-btn"]')).not.toBeNull();
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      changeTextarea(textarea, 'Summarize BigNovel.docx');
+    });
+    const sendBtn = container.querySelector('[data-testid="send-message-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(capturedCallbacks).not.toBeNull();
+    expect(usagePercent?.textContent).toContain('75%');
+    expect(popover?.textContent).toContain('9,200 / 12,288 tok');
+    expect(container.querySelector('[data-testid="chat-context-readability"]')?.textContent).toContain(
+      '62% direct fit',
+    );
   });
 });
 

@@ -1,8 +1,8 @@
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from ai.prompt_builder import PromptBuilder
-from ai.ollama import OllamaProvider
-from ai.openai import OpenAICompatibleProvider
+from ai.providers.ollama_provider import OllamaProvider
+from ai.providers.openai_provider import OpenAICompatibleProvider
 from services.ai_service import AIService
 from database.database import AIProvider
 

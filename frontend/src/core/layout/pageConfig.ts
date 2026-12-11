@@ -1,3 +1,5 @@
+import type { PageLayoutSettings } from '../../stores/useSettingsStore';
+
 export type PageSizeName = 'A4' | 'Letter';
 export type LayoutMode = 'continuous' | 'paginated';
 
@@ -37,6 +39,22 @@ export const PAGE_CONFIGS: Record<PageSizeName, PageFormatConfig> = {
     pageGap: 24,
   },
 };
+
+export function getEffectivePageConfig(
+  pageSize: PageSizeName,
+  layout?: Partial<PageLayoutSettings> | null,
+): PageFormatConfig {
+  const base = PAGE_CONFIGS[pageSize] || PAGE_CONFIGS.A4;
+  if (!layout) return base;
+  return {
+    ...base,
+    marginTop: layout.marginTopPx ?? base.marginTop,
+    marginBottom: layout.marginBottomPx ?? base.marginBottom,
+    marginLeft: layout.marginLeftPx ?? base.marginLeft,
+    marginRight: layout.marginRightPx ?? base.marginRight,
+    pageGap: layout.pageGapPx ?? base.pageGap,
+  };
+}
 
 /**
  * Returns the writable content height on a single physical page.

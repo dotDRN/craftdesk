@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { BrowserFileSystemAdapter } from '../BrowserFileSystemAdapter';
 import { FileConflictError } from '../FileConflictError';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { draftManager } from '../../recovery/DraftManager';
 
 const createMockFileHandle = (name: string, initialContent: string, initialTimestamp: number) => {

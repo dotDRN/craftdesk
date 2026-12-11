@@ -147,7 +147,7 @@ async def test_project_lifecycle_and_fts5_retrieval_api():
         # 6. FTS5 Search Query for 'crimson sails Mara'
         search_res = await client.post(
             f"/api/projects/{project_id}/retrieve",
-            json={"query": "crimson sails Mara", "top_k": 5},
+            json={"query": "crimson sails Mara", "top_k": 5, "use_semantic": False},
         )
         assert search_res.status_code == 200
         search_data = search_res.json()
@@ -159,7 +159,7 @@ async def test_project_lifecycle_and_fts5_retrieval_api():
         # 7. FTS5 Search Query for 'obsidian cylinder'
         search_res2 = await client.post(
             f"/api/projects/{project_id}/retrieve",
-            json={"query": "obsidian cylinder", "top_k": 5},
+            json={"query": "obsidian cylinder", "top_k": 5, "use_semantic": False},
         )
         assert search_res2.status_code == 200
         search_data2 = search_res2.json()
@@ -175,6 +175,6 @@ async def test_project_lifecycle_and_fts5_retrieval_api():
         # Searching for obsidian cylinder now returns 0 matches
         search_after_del = await client.post(
             f"/api/projects/{project_id}/retrieve",
-            json={"query": "obsidian cylinder", "top_k": 5},
+            json={"query": "obsidian cylinder", "top_k": 5, "use_semantic": False},
         )
         assert search_after_del.json()["total_matches"] == 0

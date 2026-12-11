@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import {
     exists as tauriExists,
     mkdir as tauriMkdir,
@@ -26,6 +27,7 @@ import {
     type WriteFileOptions,
     type WriteFileResult,
 } from './IFileSystemAdapter';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 
 export interface NativeFileStat {
     mtime: number;
@@ -43,6 +45,7 @@ export interface NativeDirEntry {
 
 export interface NativeFsDriver {
     pickDirectory(title?: string): Promise<string | null>;
+    pickFiles?(title?: string, filters?: SaveDialogFilter[]): Promise<string[]>;
     pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null>;
     readTextFile(path: string): Promise<string>;
     readBinaryFile(path: string): Promise<Uint8Array>;
@@ -56,7 +59,12 @@ export interface NativeFsDriver {
     remove(path: string, recursive?: boolean): Promise<void>;
 }
 
-const IGNORED_DIRECTORY_NAMES = new Set(['.git', '.studio', 'node_modules', '.DS_Store']);
+const IGNORED_DIRECTORY_NAMES = new Set(['.git', '.studio', 'node_modules', '.DS_Store', '.trash']);
+
+function isIgnoredNativeEntry(name: string): boolean {
+    if (IGNORED_DIRECTORY_NAMES.has(name)) return true;
+    return useSettingsStore.getState().files.ignoredFolders.includes(name);
+}
 
 function parseTimestamp(rawMtime: unknown): number {
     if (typeof rawMtime === 'number' && Number.isFinite(rawMtime)) {
@@ -93,6 +101,23 @@ export function createDefaultNativeFsDriver(): NativeFsDriver {
                 title,
             });
             return typeof result === 'string' ? normalizeSlashes(result) : null;
+        },
+
+        async pickFiles(title = 'Select Files', filters?: SaveDialogFilter[]): Promise<string[]> {
+            const custom = getCustomDriver();
+            if (custom?.pickFiles) return custom.pickFiles(title, filters);
+            const result = await tauriOpen({
+                directory: false,
+                multiple: true,
+                title,
+                filters,
+            });
+            if (Array.isArray(result)) {
+                return result
+                    .filter((item): item is string => typeof item === 'string')
+                    .map(normalizeSlashes);
+            }
+            return typeof result === 'string' ? [normalizeSlashes(result)] : [];
         },
 
         async pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null> {
@@ -229,6 +254,13 @@ export class NativeFileSystemAdapter implements IFileSystemAdapter {
 
     async pickDirectory(title?: string): Promise<string | null> {
         return this.driver.pickDirectory(title);
+    }
+
+    async pickFiles(title?: string, filters?: SaveDialogFilter[]): Promise<string[]> {
+        if (typeof this.driver.pickFiles === 'function') {
+            return this.driver.pickFiles(title, filters);
+        }
+        return [];
     }
 
     async pickSaveFile(defaultPath?: string, filters?: SaveDialogFilter[]): Promise<string | null> {
@@ -370,7 +402,7 @@ export class NativeFileSystemAdapter implements IFileSystemAdapter {
             const nodes: FileEntryNode[] = [];
 
             for (const entry of rawEntries) {
-                if (!entry.name || IGNORED_DIRECTORY_NAMES.has(entry.name)) {
+                if (!entry.name || isIgnoredNativeEntry(entry.name)) {
                     continue;
                 }
                 const entryAbsPath = joinPath(currentAbsPath, entry.name);
@@ -456,6 +488,54 @@ export class NativeFileSystemAdapter implements IFileSystemAdapter {
     async deleteEntry(targetPath: string, recursive = false): Promise<void> {
         await this.driver.remove(normalizeSlashes(targetPath), recursive);
     }
+
+    async ensureDirectory(targetPath: string): Promise<string> {
+        const clean = normalizeSlashes(targetPath);
+        if (!(await this.driver.exists(clean))) {
+            await this.driver.mkdir(clean, true);
+        }
+        return clean;
+    }
+
+    async readDirEntries(targetPath: string): Promise<NativeDirEntry[]> {
+        return this.driver.readDir(normalizeSlashes(targetPath));
+    }
+
+    async copyFileEntry(srcPath: string, destPath: string): Promise<void> {
+        const cleanSrc = normalizeSlashes(srcPath);
+        const cleanDest = normalizeSlashes(destPath);
+        if (await this.driver.exists(cleanDest)) {
+            throw new Error('A file with this name already exists.');
+        }
+        const bytes = await this.driver.readBinaryFile(cleanSrc);
+        await this.driver.writeBinaryFile(cleanDest, bytes);
+    }
+
+    async copyDirectoryEntry(srcDir: string, destDir: string): Promise<void> {
+        const cleanSrc = normalizeSlashes(srcDir);
+        const cleanDest = normalizeSlashes(destDir);
+        if (await this.driver.exists(cleanDest)) {
+            throw new Error('A folder with this name already exists.');
+        }
+        await this.driver.mkdir(cleanDest, true);
+        const entries = await this.driver.readDir(cleanSrc);
+        for (const entry of entries) {
+            if (!entry.name || isIgnoredNativeEntry(entry.name)) continue;
+            const childSrc = joinPath(cleanSrc, entry.name);
+            const childDest = joinPath(cleanDest, entry.name);
+            if (entry.isDirectory) {
+                await this.copyDirectoryEntry(childSrc, childDest);
+            } else {
+                const bytes = await this.driver.readBinaryFile(childSrc);
+                await this.driver.writeBinaryFile(childDest, bytes);
+            }
+        }
+    }
+}
+
+export async function revealInOSExplorer(absPath: string): Promise<void> {
+    if (!absPath) return;
+    await invoke('reveal_in_explorer', { path: absPath });
 }
 
 export const nativeFileSystemAdapter = new NativeFileSystemAdapter();

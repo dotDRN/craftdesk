@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
@@ -7,8 +7,8 @@ import { useUIStore } from '../../stores/useUIStore';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { useChatStore } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
-import { useProviderStore } from '../../store/useProviderStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useProviderStore } from '../../stores/useProviderStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 
 // @ts-expect-error React act environment configuration
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,6 +36,18 @@ describe('Phase 6: Cross-phase integration & regression', () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  beforeAll(async () => {
+    await Promise.all([
+      import('../EditorWorkspace'),
+      import('../chat/ChatContainer'),
+      import('../chat/ChatSidebar'),
+      import('../WorkspaceMenuBar'),
+      import('../WorkspaceOverlays'),
+      import('../proposal/ProposalPanel'),
+      import('../settings/SettingsView'),
+    ]);
+  });
+
   beforeEach(async () => {
     vi.restoreAllMocks();
     window.localStorage.clear();
@@ -52,8 +64,15 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     useContextStore.getState().clearContext();
     useProviderStore.setState({ providers: [], loading: false, error: null });
     useWorkspaceStore.setState({
-      rootFolder: null,
-      rootHandle: null,
+      activeProjectId: 'proj-phase6',
+      rootFolder: {
+        path: '',
+        name: 'Phase6Novel',
+        handle: {} as any,
+        parentHandle: null,
+        children: [],
+      },
+      rootHandle: {} as any,
       openTabs: [makeTab('Chapter 1.md', 'Alpha beta gamma'), makeTab('Chapter 2.md', 'Delta')],
       activeTabPath: 'Chapter 1.md',
       loading: false,
@@ -68,6 +87,13 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     await act(async () => {
       root.render(<App />);
     });
+    await vi.waitFor(
+      () => {
+        expect(container.querySelector('[data-testid="paper-sheet"]')).not.toBeNull();
+        expect(container.querySelector('[data-testid="chat-input"]')).not.toBeNull();
+      },
+      { timeout: 8000 },
+    );
   });
 
   afterEach(() => {
@@ -217,13 +243,13 @@ describe('Phase 6: Cross-phase integration & regression', () => {
     });
 
     for (const left of [true, false]) {
-      for (const right of [true, false]) {
+      for (const popoverOpen of [true, false]) {
         await act(async () => {
           useUIStore.getState().setLeftSidebarOpen(left);
-          useUIStore.getState().setRightPanelOpen(right);
+          useUIStore.getState().setContextPopoverOpen(popoverOpen);
         });
         const dialog = container.querySelector('.fixed.inset-0.z-50');
-        expect(dialog, `dialog missing for left=${left} right=${right}`).not.toBeNull();
+        expect(dialog, `dialog missing for left=${left} popover=${popoverOpen}`).not.toBeNull();
         // Dialog must outrank the header (z-40) so it is never hidden underneath it
         expect(dialog?.className).toContain('z-50');
       }

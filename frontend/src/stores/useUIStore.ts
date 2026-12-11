@@ -1,17 +1,32 @@
 import { create } from 'zustand';
 import { useChatStore } from './useChatStore';
+import { useSettingsStore } from './useSettingsStore';
 import type { LayoutMode, PageSizeName } from '../core/layout/pageConfig';
+import type { WorkspaceFile } from './useWorkspaceStore';
 
-export type AppDestination = 'workspace' | 'chat' | 'settings';
+export type AppDestination = 'home' | 'workspace' | 'chat' | 'settings';
+export type SidebarTabMode = 'files' | 'outline' | 'search';
+export type SettingsTabMode =
+  | 'general'
+  | 'appearance'
+  | 'editor'
+  | 'layout'
+  | 'files'
+  | 'ai'
+  | 'providers'
+  | 'permissions'
+  | 'engine'
+  | 'storage'
+  | 'backup';
 
 const STORAGE_KEY = 'writing-studio-ui-layout';
 const ZOOM_STORAGE_KEY = 'writing-studio-zoom';
 const LAYOUT_MODE_STORAGE_KEY = 'writing-studio-layout-mode';
 const PAGE_SIZE_STORAGE_KEY = 'writing-studio-page-size';
+const SIDEBAR_WIDTH_STORAGE_KEY = 'writing-studio-sidebar-width';
 
 interface StoredUILayout {
   isLeftSidebarOpen: boolean;
-  isRightPanelOpen: boolean;
 }
 
 function loadStoredLayout(): StoredUILayout {
@@ -23,8 +38,6 @@ function loadStoredLayout(): StoredUILayout {
         return {
           isLeftSidebarOpen:
             typeof parsed.isLeftSidebarOpen === 'boolean' ? parsed.isLeftSidebarOpen : true,
-          isRightPanelOpen:
-            typeof parsed.isRightPanelOpen === 'boolean' ? parsed.isRightPanelOpen : false,
         };
       }
     }
@@ -33,7 +46,6 @@ function loadStoredLayout(): StoredUILayout {
   }
   return {
     isLeftSidebarOpen: true,
-    isRightPanelOpen: false,
   };
 }
 
@@ -49,7 +61,7 @@ function loadStoredZoom(): number {
   } catch {
     // Ignore
   }
-  return 100;
+  return useSettingsStore.getState().editor.defaultZoom;
 }
 
 function saveStoredLayout(layout: StoredUILayout): void {
@@ -59,7 +71,6 @@ function saveStoredLayout(layout: StoredUILayout): void {
         STORAGE_KEY,
         JSON.stringify({
           isLeftSidebarOpen: layout.isLeftSidebarOpen,
-          isRightPanelOpen: layout.isRightPanelOpen,
         }),
       );
     }
@@ -87,7 +98,7 @@ function loadStoredLayoutMode(): LayoutMode {
   } catch {
     // Ignore
   }
-  return 'paginated';
+  return useSettingsStore.getState().layout.defaultLayoutMode;
 }
 
 function saveStoredLayoutMode(mode: LayoutMode): void {
@@ -109,13 +120,38 @@ function loadStoredPageSize(): PageSizeName {
   } catch {
     // Ignore
   }
-  return 'A4';
+  return useSettingsStore.getState().layout.defaultPageSize;
 }
 
 function saveStoredPageSize(size: PageSizeName): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, size);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function loadStoredSidebarWidth(): number {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      if (raw) {
+        const num = Number(raw);
+        if (Number.isFinite(num)) return Math.max(180, Math.min(420, num));
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return 240;
+}
+
+function saveStoredSidebarWidth(width: number): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
     }
   } catch {
     // Ignore
@@ -132,10 +168,19 @@ export interface LiveStats {
   charCount: number;
 }
 
+export interface PendingSidebarAction {
+  type: 'newFile' | 'newFolder' | 'rename';
+  targetPath?: string;
+  nonce: number;
+}
+
 export interface UIState {
   activeDestination: AppDestination;
   isLeftSidebarOpen: boolean;
-  isRightPanelOpen: boolean;
+  leftSidebarWidth: number;
+  sidebarTab: SidebarTabMode;
+  settingsTab: SettingsTabMode;
+  isContextPopoverOpen: boolean;
   zoomLevel: number;
   layoutMode: LayoutMode;
   pageSize: PageSizeName;
@@ -143,16 +188,25 @@ export interface UIState {
   isFocusMode: boolean;
   cursorPosition: CursorPosition;
   liveStats: LiveStats;
+  isCommandPaletteOpen: boolean;
+  commandPaletteMode: 'commands' | 'files';
+  isTrashModalOpen: boolean;
+  isStatsModalOpen: boolean;
+  exportTargetFile: WorkspaceFile | null;
+  moveTargetNode: { kind: 'file' | 'folder'; path: string; name: string } | null;
+  pendingSidebarAction: PendingSidebarAction | null;
 
-  // Saved sidebar states before entering focus mode
+  // Saved sidebar state before entering focus mode
   _prevLeftSidebarOpen: boolean;
-  _prevRightPanelOpen: boolean;
 
   setActiveDestination: (destination: AppDestination) => void;
   toggleLeftSidebar: () => void;
   setLeftSidebarOpen: (isOpen: boolean) => void;
-  toggleRightPanel: () => void;
-  setRightPanelOpen: (isOpen: boolean) => void;
+  setLeftSidebarWidth: (width: number) => void;
+  setSidebarTab: (tab: SidebarTabMode) => void;
+  setSettingsTab: (tab: SettingsTabMode) => void;
+  toggleContextPopover: () => void;
+  setContextPopoverOpen: (isOpen: boolean) => void;
   setZoomLevel: (zoom: number) => void;
   setLayoutMode: (mode: LayoutMode) => void;
   setPageSize: (size: PageSizeName) => void;
@@ -161,6 +215,14 @@ export interface UIState {
   setFocusMode: (isFocus: boolean) => void;
   setCursorPosition: (pos: CursorPosition) => void;
   setLiveStats: (stats: LiveStats) => void;
+  openCommandPalette: (mode?: 'commands' | 'files') => void;
+  closeCommandPalette: () => void;
+  setTrashModalOpen: (isOpen: boolean) => void;
+  setStatsModalOpen: (isOpen: boolean) => void;
+  openExportModalForFile: (file: WorkspaceFile | null) => void;
+  setMoveTargetNode: (node: { kind: 'file' | 'folder'; path: string; name: string } | null) => void;
+  triggerSidebarAction: (type: PendingSidebarAction['type'], targetPath?: string) => void;
+  clearSidebarAction: () => void;
   resetUILayout: () => void;
 }
 
@@ -168,11 +230,15 @@ const initialLayout = loadStoredLayout();
 const initialZoom = loadStoredZoom();
 const initialLayoutMode = loadStoredLayoutMode();
 const initialPageSize = loadStoredPageSize();
+const initialSidebarWidth = loadStoredSidebarWidth();
 
 export const useUIStore = create<UIState>((set, get) => ({
-  activeDestination: 'workspace',
+  activeDestination: 'home',
   isLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
-  isRightPanelOpen: initialLayout.isRightPanelOpen,
+  leftSidebarWidth: initialSidebarWidth,
+  sidebarTab: 'files',
+  settingsTab: 'appearance',
+  isContextPopoverOpen: false,
   zoomLevel: initialZoom,
   layoutMode: initialLayoutMode,
   pageSize: initialPageSize,
@@ -180,8 +246,14 @@ export const useUIStore = create<UIState>((set, get) => ({
   isFocusMode: false,
   cursorPosition: { line: 1, column: 1 },
   liveStats: { wordCount: 0, charCount: 0 },
+  isCommandPaletteOpen: false,
+  commandPaletteMode: 'commands',
+  isTrashModalOpen: false,
+  isStatsModalOpen: false,
+  exportTargetFile: null,
+  moveTargetNode: null,
+  pendingSidebarAction: null,
   _prevLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
-  _prevRightPanelOpen: initialLayout.isRightPanelOpen,
 
   setActiveDestination: (destination) => {
     set({ activeDestination: destination });
@@ -192,7 +264,6 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ isLeftSidebarOpen: next });
     saveStoredLayout({
       isLeftSidebarOpen: next,
-      isRightPanelOpen: get().isRightPanelOpen,
     });
   },
 
@@ -200,32 +271,36 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ isLeftSidebarOpen: isOpen });
     saveStoredLayout({
       isLeftSidebarOpen: isOpen,
-      isRightPanelOpen: get().isRightPanelOpen,
     });
   },
 
-  toggleRightPanel: () => {
-    const next = !get().isRightPanelOpen;
-    set({ isRightPanelOpen: next });
-    useChatStore.getState().setChatPanelOpen(next);
-    saveStoredLayout({
-      isLeftSidebarOpen: get().isLeftSidebarOpen,
-      isRightPanelOpen: next,
-    });
+  setLeftSidebarWidth: (width) => {
+    const clamped = Math.max(180, Math.min(420, Math.round(width)));
+    set({ leftSidebarWidth: clamped });
+    saveStoredSidebarWidth(clamped);
   },
 
-  setRightPanelOpen: (isOpen) => {
-    set({ isRightPanelOpen: isOpen });
-    useChatStore.getState().setChatPanelOpen(isOpen);
-    saveStoredLayout({
-      isLeftSidebarOpen: get().isLeftSidebarOpen,
-      isRightPanelOpen: isOpen,
-    });
+  setSidebarTab: (sidebarTab) => {
+    set({ sidebarTab });
+  },
+
+  setSettingsTab: (settingsTab) => {
+    set({ settingsTab });
+  },
+
+  toggleContextPopover: () => {
+    set((state) => ({ isContextPopoverOpen: !state.isContextPopoverOpen }));
+  },
+
+  setContextPopoverOpen: (isOpen) => {
+    set({ isContextPopoverOpen: isOpen });
   },
 
   setZoomLevel: (zoomLevel) => {
-    set({ zoomLevel });
-    saveStoredZoom(zoomLevel);
+    const { minZoom, maxZoom } = useSettingsStore.getState().editor;
+    const clamped = Math.max(minZoom, Math.min(maxZoom, Math.round(zoomLevel)));
+    set({ zoomLevel: clamped });
+    saveStoredZoom(clamped);
   },
 
   setLayoutMode: (layoutMode) => {
@@ -245,20 +320,18 @@ export const useUIStore = create<UIState>((set, get) => ({
   toggleFocusMode: () => {
     const current = get().isFocusMode;
     if (!current) {
-      // Entering focus mode: save current panel states and collapse both
+      // Entering focus mode: save current sidebar state and collapse panels
       set({
         isFocusMode: true,
         _prevLeftSidebarOpen: get().isLeftSidebarOpen,
-        _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
-        isRightPanelOpen: false,
+        isContextPopoverOpen: false,
       });
     } else {
-      // Exiting focus mode: restore previous panel states
+      // Exiting focus mode: restore previous sidebar state
       set({
         isFocusMode: false,
         isLeftSidebarOpen: get()._prevLeftSidebarOpen,
-        isRightPanelOpen: get()._prevRightPanelOpen,
       });
     }
   },
@@ -268,15 +341,13 @@ export const useUIStore = create<UIState>((set, get) => ({
       set({
         isFocusMode: true,
         _prevLeftSidebarOpen: get().isLeftSidebarOpen,
-        _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
-        isRightPanelOpen: false,
+        isContextPopoverOpen: false,
       });
     } else if (!isFocus && get().isFocusMode) {
       set({
         isFocusMode: false,
         isLeftSidebarOpen: get()._prevLeftSidebarOpen,
-        isRightPanelOpen: get()._prevRightPanelOpen,
       });
     }
   },
@@ -289,11 +360,51 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ liveStats });
   },
 
+  openCommandPalette: (mode = 'commands') => {
+    set({ isCommandPaletteOpen: true, commandPaletteMode: mode });
+  },
+
+  closeCommandPalette: () => {
+    set({ isCommandPaletteOpen: false });
+  },
+
+  setTrashModalOpen: (isTrashModalOpen) => {
+    set({ isTrashModalOpen });
+  },
+
+  setStatsModalOpen: (isStatsModalOpen) => {
+    set({ isStatsModalOpen });
+  },
+
+  openExportModalForFile: (exportTargetFile) => {
+    set({ exportTargetFile });
+  },
+
+  setMoveTargetNode: (moveTargetNode) => {
+    set({ moveTargetNode });
+  },
+
+  triggerSidebarAction: (type, targetPath) => {
+    set({
+      isLeftSidebarOpen: true,
+      sidebarTab: 'files',
+      pendingSidebarAction: { type, targetPath, nonce: Date.now() },
+    });
+  },
+
+  clearSidebarAction: () => {
+    set({ pendingSidebarAction: null });
+  },
+
   resetUILayout: () => {
-    const defaults = { isLeftSidebarOpen: true, isRightPanelOpen: false };
+    const defaults = { isLeftSidebarOpen: true };
     set({
       activeDestination: 'workspace',
       ...defaults,
+      leftSidebarWidth: 240,
+      sidebarTab: 'files',
+      settingsTab: 'appearance',
+      isContextPopoverOpen: false,
       zoomLevel: 100,
       layoutMode: 'paginated',
       pageSize: 'A4',
@@ -301,11 +412,17 @@ export const useUIStore = create<UIState>((set, get) => ({
       isFocusMode: false,
       cursorPosition: { line: 1, column: 1 },
       liveStats: { wordCount: 0, charCount: 0 },
+      isCommandPaletteOpen: false,
+      isTrashModalOpen: false,
+      isStatsModalOpen: false,
+      exportTargetFile: null,
+      moveTargetNode: null,
+      pendingSidebarAction: null,
       _prevLeftSidebarOpen: true,
-      _prevRightPanelOpen: false,
     });
     useChatStore.getState().setChatPanelOpen(false);
     saveStoredLayout(defaults);
+    saveStoredSidebarWidth(248);
     saveStoredZoom(100);
     saveStoredLayoutMode('paginated');
     saveStoredPageSize('A4');

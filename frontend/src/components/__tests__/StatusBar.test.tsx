@@ -3,8 +3,8 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { StatusBar } from '../StatusBar';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
-import { useProviderStore } from '../../store/useProviderStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import { useProviderStore } from '../../stores/useProviderStore';
 import { useUIStore } from '../../stores/useUIStore';
 
 // @ts-expect-error React act environment configuration
@@ -216,7 +216,7 @@ describe('Phase 5: Status Bar & Writing Productivity', () => {
 
     expect(useUIStore.getState().isFocusMode).toBe(true);
     expect(useUIStore.getState().isLeftSidebarOpen).toBe(false);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(false);
+    expect(useUIStore.getState().isContextPopoverOpen).toBe(false);
     expect(focusBtn.textContent).toContain('Focus On');
 
     // Exit Focus Mode -> restores sidebars
@@ -226,6 +226,5 @@ describe('Phase 5: Status Bar & Writing Productivity', () => {
 
     expect(useUIStore.getState().isFocusMode).toBe(false);
     expect(useUIStore.getState().isLeftSidebarOpen).toBe(true);
-    expect(useUIStore.getState().isRightPanelOpen).toBe(false);
   });
 });

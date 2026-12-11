@@ -1,7 +1,7 @@
 import time
 import uuid
 from typing import TYPE_CHECKING, Optional
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database.database import Base
 
@@ -24,8 +24,13 @@ class ProjectMemory(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     authority: Mapped[str] = mapped_column(String, default="user_confirmed")
     # Authority: 'user_confirmed', 'ai_proposed'
+    priority: Mapped[str] = mapped_column(String, default="retrievable")
+    # Priority: 'always_on', 'retrievable'
     status: Mapped[str] = mapped_column(String, default="active")
     # Status: 'active', 'superseded', 'rejected'
+    content_hash: Mapped[str] = mapped_column(String, default="")
+    embedding_blob: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    embedding_model: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     source_type: Mapped[str] = mapped_column(String, default="manual")
     # Source: 'message', 'document', 'manual'
     source_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)

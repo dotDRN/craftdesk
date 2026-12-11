@@ -25,6 +25,9 @@ export interface ProjectInfo {
     system_instructions: string;
     created_at: number;
     updated_at: number;
+    document_count?: number;
+    memory_count?: number;
+    conversation_count?: number;
 }
 
 export interface RetrievedChunkPayload {
@@ -49,6 +52,7 @@ export interface RetrievedMemoryPayload {
     subject: string;
     content: string;
     authority: string;
+    priority?: 'always_on' | 'retrievable' | string;
     status: string;
     source_type: string;
 }
@@ -65,6 +69,155 @@ export interface FileManifestEntry {
     relative_path: string;
     last_modified_ms: number;
     content_hash?: string;
+}
+
+export interface StorageOverviewDatabase {
+    db_bytes: number;
+    wal_bytes: number;
+    shm_bytes: number;
+    total_bytes: number;
+    is_in_memory: boolean;
+}
+
+export interface StorageOverviewProjectItem {
+    id: string;
+    name: string;
+    root_folder_name: string;
+    workspace_path?: string | null;
+    created_at: number;
+    updated_at: number;
+    document_count: number;
+    chunk_count: number;
+    conversation_count: number;
+    message_count: number;
+    memory_count: number;
+    pin_count: number;
+    estimated_bytes: number;
+}
+
+export interface StorageOverviewResponse {
+    database: StorageOverviewDatabase;
+    global_counts: {
+        projects: number;
+        conversations: number;
+        messages: number;
+        memories: number;
+        pins: number;
+        documents: number;
+        chunks: number;
+        usage_logs: number;
+        providers: number;
+    };
+    projects: StorageOverviewProjectItem[];
+}
+
+export interface ContextHealthWarning {
+    code: string;
+    severity: 'high' | 'medium' | 'low';
+    title: string;
+    detail: string;
+    action: string;
+}
+
+export interface ProjectStorageResponse {
+    project: {
+        id: string;
+        name: string;
+        root_folder_name: string;
+        workspace_path?: string | null;
+        has_system_instructions: boolean;
+        system_instructions_chars: number;
+        created_at: number;
+        updated_at: number;
+    };
+    summary: {
+        total_estimated_bytes: number;
+        context_window: number;
+        conversations_count: number;
+        messages_count: number;
+        rolling_summaries_count: number;
+        old_conversations_count: number;
+        memories_active_count: number;
+        memories_always_on_count: number;
+        memories_archived_count: number;
+        pins_count: number;
+        pins_orphaned_count: number;
+        pins_estimated_tokens: number;
+        pins_context_percent: number;
+        documents_count: number;
+        chunks_count: number;
+        embedded_chunks_count: number;
+        embeddings_bytes: number;
+        context_health: {
+            status: 'healthy' | 'attention' | 'bloated';
+            warnings: ContextHealthWarning[];
+        };
+    };
+    conversations: Array<{
+        id: string;
+        title: string;
+        message_count: number;
+        has_rolling_summary: boolean;
+        rolling_summary_chars: number;
+        summarized_up_to_seq: number;
+        created_at: number;
+        updated_at: number;
+        estimated_bytes: number;
+    }>;
+    memories: Array<{
+        id: string;
+        category: string;
+        subject: string;
+        content: string;
+        authority: string;
+        priority: 'always_on' | 'retrievable' | string;
+        status: string;
+        source_type: string;
+        supersedes_id?: string | null;
+        has_embedding: boolean;
+        conflict_with_ids: string[];
+        created_at: number;
+        updated_at: number;
+        estimated_bytes: number;
+    }>;
+    pins: Array<{
+        id: string;
+        relative_path: string;
+        is_external: boolean;
+        is_orphaned: boolean;
+        estimated_tokens: number;
+        estimated_bytes: number;
+        created_at: number;
+    }>;
+    documents: Array<{
+        id: string;
+        relative_path: string;
+        filename: string;
+        format_ext: string;
+        word_count: number;
+        chunk_count: number;
+        embedded_chunk_count: number;
+        has_summary: boolean;
+        summary_text: string;
+        indexed_at: number;
+        estimated_bytes: number;
+        embeddings_bytes: number;
+    }>;
+}
+
+export interface CompactDatabaseResponse {
+    bytes_before: number;
+    bytes_after: number;
+    reclaimed_bytes: number;
+    skipped_in_memory: boolean;
+}
+
+export interface ClearProjectStorageResponse {
+    success: boolean;
+    project_id: string;
+    cleared_targets: string[];
+    counts: Record<string, number>;
+    compaction?: CompactDatabaseResponse | null;
 }
 
 type float = number;
@@ -88,6 +241,7 @@ export async function computeSHA256(text: string): Promise<string> {
 
 export class WorkspaceIndexSync {
     private currentProjectId: string | null = null;
+    private projectGeneration = 0;
     private listeners = new Set<() => void>();
 
     subscribe(listener: () => void): () => void {
@@ -107,24 +261,41 @@ export class WorkspaceIndexSync {
         }
     }
 
+    getProjectGeneration(): number {
+        return this.projectGeneration;
+    }
+
+    bumpProjectGeneration(): number {
+        this.projectGeneration += 1;
+        return this.projectGeneration;
+    }
+
     getCurrentProjectId(): string | null {
-        if (this.currentProjectId) return this.currentProjectId;
-        if (typeof window !== 'undefined') {
-            return window.localStorage.getItem('writing-studio:active-project-id');
-        }
-        return null;
+        return this.currentProjectId;
     }
 
     setCurrentProjectId(id: string | null): void {
-        this.currentProjectId = id;
-        if (typeof window !== 'undefined') {
-            if (id) {
-                window.localStorage.setItem('writing-studio:active-project-id', id);
-            } else {
-                window.localStorage.removeItem('writing-studio:active-project-id');
-            }
+        if (this.currentProjectId !== id) {
+            this.projectGeneration += 1;
         }
+        this.currentProjectId = id;
         this.notifyChange();
+    }
+
+    async listProjects(): Promise<{ projects: ProjectInfo[] }> {
+        return (await apiClient.get('/projects')) as { projects: ProjectInfo[] };
+    }
+
+    async deleteProject(projectId: string): Promise<boolean> {
+        try {
+            await apiClient.delete(`/projects/${encodeURIComponent(projectId)}`);
+            if (this.currentProjectId === projectId) {
+                this.setCurrentProjectId(null);
+            }
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     async resolveProject(
@@ -166,8 +337,9 @@ export class WorkspaceIndexSync {
         relativePath: string,
         filename: string,
         content: string,
-        lastModifiedMs?: number
-    ): Promise<{ success: boolean; document_id: string; chunk_count: number; word_count: number }> {
+        lastModifiedMs?: number,
+        triggerAbstract = false
+    ): Promise<{ success: boolean; document_id: string; chunk_count: number; word_count: number; changed?: boolean }> {
         const dotIndex = filename.lastIndexOf('.');
         const formatExt = dotIndex !== -1 ? filename.substring(dotIndex).toLowerCase() : '.md';
         const cleanContent = sanitizeSnapshotToPlainText(content);
@@ -178,7 +350,8 @@ export class WorkspaceIndexSync {
             format_ext: formatExt,
             content: cleanContent,
             last_modified_ms: lastModifiedMs ?? Date.now(),
-        })) as { success: boolean; document_id: string; chunk_count: number; word_count: number };
+            trigger_abstract: triggerAbstract,
+        })) as { success: boolean; document_id: string; chunk_count: number; word_count: number; changed?: boolean };
     }
 
     async deleteDocument(projectId: string, relativePath: string): Promise<boolean> {
@@ -225,13 +398,15 @@ export class WorkspaceIndexSync {
         category: string,
         subject: string,
         content: string,
-        authority = 'user_confirmed'
+        authority = 'user_confirmed',
+        priority?: 'always_on' | 'retrievable'
     ): Promise<RetrievedMemoryPayload> {
         const res = (await apiClient.post(`/projects/${projectId}/memories`, {
             category,
             subject,
             content,
             authority,
+            ...(priority ? { priority } : {}),
         })) as RetrievedMemoryPayload;
         this.notifyChange();
         return res;
@@ -297,6 +472,86 @@ export class WorkspaceIndexSync {
         }
     }
 
+    async getStorageOverview(): Promise<StorageOverviewResponse> {
+        return (await apiClient.get('/storage/overview')) as StorageOverviewResponse;
+    }
+
+    async compactDatabase(): Promise<CompactDatabaseResponse> {
+        return (await apiClient.post('/storage/compact', {})) as CompactDatabaseResponse;
+    }
+
+    async pruneUsageLogs(olderThanDays?: number): Promise<{ success: boolean; deleted_count: number }> {
+        const query =
+            olderThanDays !== undefined ? `?older_than_days=${encodeURIComponent(olderThanDays)}` : '';
+        return (await apiClient.delete(`/storage/usage-logs${query}`)) as {
+            success: boolean;
+            deleted_count: number;
+        };
+    }
+
+    async getProjectStorage(projectId: string): Promise<ProjectStorageResponse> {
+        return (await apiClient.get(
+            `/projects/${encodeURIComponent(projectId)}/storage`
+        )) as ProjectStorageResponse;
+    }
+
+    async clearProjectStorage(
+        projectId: string,
+        targets: string[],
+        options?: { olderThanDays?: number; compactAfter?: boolean }
+    ): Promise<ClearProjectStorageResponse> {
+        return (await apiClient.post(
+            `/projects/${encodeURIComponent(projectId)}/storage/clear`,
+            {
+                targets,
+                older_than_days: options?.olderThanDays ?? 30,
+                compact_after: options?.compactAfter ?? false,
+            }
+        )) as ClearProjectStorageResponse;
+    }
+
+    async updateMemory(
+        projectId: string,
+        memoryId: string,
+        patch: {
+            content?: string;
+            priority?: 'always_on' | 'retrievable';
+            status?: 'active' | 'superseded' | 'rejected';
+            authority?: string;
+        }
+    ): Promise<RetrievedMemoryPayload> {
+        const res = (await apiClient.patch(
+            `/projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(memoryId)}`,
+            patch
+        )) as RetrievedMemoryPayload;
+        this.notifyChange();
+        return res;
+    }
+
+    async deleteConversation(conversationId: string, projectId?: string): Promise<boolean> {
+        try {
+            const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+            await apiClient.delete(`/conversations/${encodeURIComponent(conversationId)}${q}`);
+            this.notifyChange();
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async resetConversationSummary(conversationId: string, projectId?: string): Promise<boolean> {
+        try {
+            const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+            await apiClient.delete(
+                `/conversations/${encodeURIComponent(conversationId)}/summary${q}`
+            );
+            this.notifyChange();
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     async syncWorkspaceTree(
         projectId: string,
         rootFolder: { children?: any[] } | null,
@@ -319,11 +574,13 @@ export class WorkspaceIndexSync {
         walk(rootFolder.children);
         if (indexableFiles.length === 0) return;
 
+        const startGen = this.projectGeneration;
         try {
             const readCache = new Map<string, { content: string; lastModified: number }>();
             const manifestEntries: FileManifestEntry[] = [];
 
             for (const file of indexableFiles) {
+                if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
                 try {
                     const readRes = await readFileFn(file);
                     if (readRes && typeof readRes.content === 'string') {
@@ -349,12 +606,16 @@ export class WorkspaceIndexSync {
                 });
             }
 
+            if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
             const checkRes = await this.checkManifest(projectId, manifestEntries, true);
+            if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
+
             const staleSet = new Set(checkRes.stale_or_missing_paths || []);
             const filesToSync = indexableFiles.filter((f) => staleSet.has(f.path));
 
             let syncedAny = false;
             for (const file of filesToSync) {
+                if (this.projectGeneration !== startGen || this.currentProjectId !== projectId) return;
                 try {
                     const cached = readCache.get(file.path) ?? (await readFileFn(file));
                     if (cached && cached.content && cached.content.trim().length > 0) {
@@ -372,7 +633,7 @@ export class WorkspaceIndexSync {
                 }
             }
 
-            if (syncedAny) {
+            if (syncedAny && this.projectGeneration === startGen && this.currentProjectId === projectId) {
                 this.embedProject(projectId).catch(() => {});
             }
         } catch {
