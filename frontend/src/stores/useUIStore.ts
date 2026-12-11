@@ -16,6 +16,7 @@ export type SettingsTabMode =
   | 'providers'
   | 'permissions'
   | 'engine'
+  | 'storage'
   | 'backup';
 
 const STORAGE_KEY = 'writing-studio-ui-layout';

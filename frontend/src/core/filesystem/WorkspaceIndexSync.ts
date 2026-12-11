@@ -71,6 +71,155 @@ export interface FileManifestEntry {
     content_hash?: string;
 }
 
+export interface StorageOverviewDatabase {
+    db_bytes: number;
+    wal_bytes: number;
+    shm_bytes: number;
+    total_bytes: number;
+    is_in_memory: boolean;
+}
+
+export interface StorageOverviewProjectItem {
+    id: string;
+    name: string;
+    root_folder_name: string;
+    workspace_path?: string | null;
+    created_at: number;
+    updated_at: number;
+    document_count: number;
+    chunk_count: number;
+    conversation_count: number;
+    message_count: number;
+    memory_count: number;
+    pin_count: number;
+    estimated_bytes: number;
+}
+
+export interface StorageOverviewResponse {
+    database: StorageOverviewDatabase;
+    global_counts: {
+        projects: number;
+        conversations: number;
+        messages: number;
+        memories: number;
+        pins: number;
+        documents: number;
+        chunks: number;
+        usage_logs: number;
+        providers: number;
+    };
+    projects: StorageOverviewProjectItem[];
+}
+
+export interface ContextHealthWarning {
+    code: string;
+    severity: 'high' | 'medium' | 'low';
+    title: string;
+    detail: string;
+    action: string;
+}
+
+export interface ProjectStorageResponse {
+    project: {
+        id: string;
+        name: string;
+        root_folder_name: string;
+        workspace_path?: string | null;
+        has_system_instructions: boolean;
+        system_instructions_chars: number;
+        created_at: number;
+        updated_at: number;
+    };
+    summary: {
+        total_estimated_bytes: number;
+        context_window: number;
+        conversations_count: number;
+        messages_count: number;
+        rolling_summaries_count: number;
+        old_conversations_count: number;
+        memories_active_count: number;
+        memories_always_on_count: number;
+        memories_archived_count: number;
+        pins_count: number;
+        pins_orphaned_count: number;
+        pins_estimated_tokens: number;
+        pins_context_percent: number;
+        documents_count: number;
+        chunks_count: number;
+        embedded_chunks_count: number;
+        embeddings_bytes: number;
+        context_health: {
+            status: 'healthy' | 'attention' | 'bloated';
+            warnings: ContextHealthWarning[];
+        };
+    };
+    conversations: Array<{
+        id: string;
+        title: string;
+        message_count: number;
+        has_rolling_summary: boolean;
+        rolling_summary_chars: number;
+        summarized_up_to_seq: number;
+        created_at: number;
+        updated_at: number;
+        estimated_bytes: number;
+    }>;
+    memories: Array<{
+        id: string;
+        category: string;
+        subject: string;
+        content: string;
+        authority: string;
+        priority: 'always_on' | 'retrievable' | string;
+        status: string;
+        source_type: string;
+        supersedes_id?: string | null;
+        has_embedding: boolean;
+        conflict_with_ids: string[];
+        created_at: number;
+        updated_at: number;
+        estimated_bytes: number;
+    }>;
+    pins: Array<{
+        id: string;
+        relative_path: string;
+        is_external: boolean;
+        is_orphaned: boolean;
+        estimated_tokens: number;
+        estimated_bytes: number;
+        created_at: number;
+    }>;
+    documents: Array<{
+        id: string;
+        relative_path: string;
+        filename: string;
+        format_ext: string;
+        word_count: number;
+        chunk_count: number;
+        embedded_chunk_count: number;
+        has_summary: boolean;
+        summary_text: string;
+        indexed_at: number;
+        estimated_bytes: number;
+        embeddings_bytes: number;
+    }>;
+}
+
+export interface CompactDatabaseResponse {
+    bytes_before: number;
+    bytes_after: number;
+    reclaimed_bytes: number;
+    skipped_in_memory: boolean;
+}
+
+export interface ClearProjectStorageResponse {
+    success: boolean;
+    project_id: string;
+    cleared_targets: string[];
+    counts: Record<string, number>;
+    compaction?: CompactDatabaseResponse | null;
+}
+
 type float = number;
 
 export async function computeSHA256(text: string): Promise<string> {
@@ -317,6 +466,86 @@ export class WorkspaceIndexSync {
             await apiClient.delete(
                 `/projects/${projectId}/pins?relative_path=${encodeURIComponent(relativePath)}`
             );
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async getStorageOverview(): Promise<StorageOverviewResponse> {
+        return (await apiClient.get('/storage/overview')) as StorageOverviewResponse;
+    }
+
+    async compactDatabase(): Promise<CompactDatabaseResponse> {
+        return (await apiClient.post('/storage/compact', {})) as CompactDatabaseResponse;
+    }
+
+    async pruneUsageLogs(olderThanDays?: number): Promise<{ success: boolean; deleted_count: number }> {
+        const query =
+            olderThanDays !== undefined ? `?older_than_days=${encodeURIComponent(olderThanDays)}` : '';
+        return (await apiClient.delete(`/storage/usage-logs${query}`)) as {
+            success: boolean;
+            deleted_count: number;
+        };
+    }
+
+    async getProjectStorage(projectId: string): Promise<ProjectStorageResponse> {
+        return (await apiClient.get(
+            `/projects/${encodeURIComponent(projectId)}/storage`
+        )) as ProjectStorageResponse;
+    }
+
+    async clearProjectStorage(
+        projectId: string,
+        targets: string[],
+        options?: { olderThanDays?: number; compactAfter?: boolean }
+    ): Promise<ClearProjectStorageResponse> {
+        return (await apiClient.post(
+            `/projects/${encodeURIComponent(projectId)}/storage/clear`,
+            {
+                targets,
+                older_than_days: options?.olderThanDays ?? 30,
+                compact_after: options?.compactAfter ?? false,
+            }
+        )) as ClearProjectStorageResponse;
+    }
+
+    async updateMemory(
+        projectId: string,
+        memoryId: string,
+        patch: {
+            content?: string;
+            priority?: 'always_on' | 'retrievable';
+            status?: 'active' | 'superseded' | 'rejected';
+            authority?: string;
+        }
+    ): Promise<RetrievedMemoryPayload> {
+        const res = (await apiClient.patch(
+            `/projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(memoryId)}`,
+            patch
+        )) as RetrievedMemoryPayload;
+        this.notifyChange();
+        return res;
+    }
+
+    async deleteConversation(conversationId: string, projectId?: string): Promise<boolean> {
+        try {
+            const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+            await apiClient.delete(`/conversations/${encodeURIComponent(conversationId)}${q}`);
+            this.notifyChange();
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async resetConversationSummary(conversationId: string, projectId?: string): Promise<boolean> {
+        try {
+            const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+            await apiClient.delete(
+                `/conversations/${encodeURIComponent(conversationId)}/summary${q}`
+            );
+            this.notifyChange();
             return true;
         } catch {
             return false;

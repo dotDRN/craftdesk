@@ -77,6 +77,7 @@ describe('Settings Sidebar, Live Scaling, Trash Expiry Confirmation, and Engine 
     expect(container.querySelector('[data-testid="settings-tab-providers"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="settings-tab-permissions"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="settings-tab-engine"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="settings-tab-storage"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="settings-tab-backup"]')).not.toBeNull();
 
     // Filter sidebar by "retention"

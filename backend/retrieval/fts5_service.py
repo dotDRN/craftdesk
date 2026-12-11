@@ -1,4 +1,6 @@
+import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 from sqlalchemy import text
@@ -197,40 +199,64 @@ class FTS5SearchService:
             )
 
         # Also check if query explicitly references any workspace document by filename or stem
+        # First query lightweight document metadata instead of scanning all document_chunks.
         query_lower = query.lower()
-        doc_sql = text(
+        meta_sql = text(
             """
-            SELECT
-                c.id,
-                c.project_id,
-                c.document_id,
-                c.chunk_index,
-                c.heading_breadcrumb,
-                c.content,
-                c.start_char_offset,
-                c.end_char_offset,
-                c.token_count,
-                d.relative_path,
-                d.filename
-            FROM document_chunks c
-            JOIN workspace_documents d ON c.document_id = d.id
-            WHERE c.project_id = :project_id
-            ORDER BY d.relative_path ASC, c.chunk_index ASC;
+            SELECT id, relative_path, filename
+            FROM workspace_documents
+            WHERE project_id = :project_id
+            ORDER BY relative_path ASC;
             """
         )
-        doc_rows = (await session.execute(doc_sql, {"project_id": project_id})).fetchall()
-        filename_matched: List[RetrievedChunk] = []
-        for r in doc_rows:
-            if r[0] in seen_chunk_ids:
-                continue
-            rel_path = r[9] or ""
-            fname = r[10] or ""
+        doc_meta_rows = (await session.execute(meta_sql, {"project_id": project_id})).fetchall()
+        matched_doc_ids: List[str] = []
+        for doc_id, rel_path, fname in doc_meta_rows:
+            rel_path = rel_path or ""
+            fname = fname or ""
             stem = fname.rsplit(".", 1)[0].lower() if "." in fname else fname.lower()
             if (
                 (fname and fname.lower() in query_lower)
                 or (rel_path and rel_path.lower() in query_lower)
                 or (len(stem) >= 3 and stem in query_lower)
             ):
+                matched_doc_ids.append(doc_id)
+
+        filename_matched: List[RetrievedChunk] = []
+        if matched_doc_ids:
+            placeholders = ", ".join(f":doc_{i}" for i in range(len(matched_doc_ids)))
+            chunk_params = {
+                "project_id": project_id,
+                **{f"doc_{i}": did for i, did in enumerate(matched_doc_ids)},
+            }
+            doc_sql = text(
+                f"""
+                SELECT
+                    c.id,
+                    c.project_id,
+                    c.document_id,
+                    c.chunk_index,
+                    c.heading_breadcrumb,
+                    c.content,
+                    c.start_char_offset,
+                    c.end_char_offset,
+                    c.token_count,
+                    d.relative_path,
+                    d.filename
+                FROM document_chunks c
+                JOIN workspace_documents d ON c.document_id = d.id
+                WHERE c.project_id = :project_id
+                  AND c.document_id IN ({placeholders})
+                  AND c.chunk_index < 6
+                ORDER BY d.relative_path ASC, c.chunk_index ASC;
+                """
+            )
+            doc_rows = (await session.execute(doc_sql, chunk_params)).fetchall()
+            for r in doc_rows:
+                if r[0] in seen_chunk_ids:
+                    continue
+                rel_path = r[9] or ""
+                fname = r[10] or ""
                 breadcrumb = r[4] or "Document"
                 citation = f"[{rel_path} | {breadcrumb}]"
                 seen_chunk_ids.add(r[0])
@@ -405,8 +431,9 @@ class FTS5SearchService:
         query: str,
         exclude_conversation_id: Optional[str] = None,
         limit: int = 4,
+        max_age_days: Optional[int] = None,
     ) -> List[RetrievedChatMessage]:
-        """Searches past project messages via SQLite FTS5 messages_fts, including paired turn replies."""
+        """Searches past project messages via SQLite FTS5 messages_fts with recency decay & paired turns."""
         if not project_id or not project_id.strip():
             return []
         project_id = project_id.strip()
@@ -419,6 +446,18 @@ class FTS5SearchService:
             if exclude_conversation_id
             else ""
         )
+        age_clause = ""
+        now_ms = int(time.time() * 1000)
+        params: dict = {
+            "match_query": safe_query,
+            "project_id": project_id,
+            "limit": max(limit * 3, 12),
+        }
+        if max_age_days is not None and max_age_days > 0:
+            cutoff_ms = now_ms - (int(max_age_days) * 86_400_000)
+            age_clause = "AND m.created_at >= :cutoff_ms"
+            params["cutoff_ms"] = cutoff_ms
+
         sql = text(
             f"""
             SELECT
@@ -435,16 +474,13 @@ class FTS5SearchService:
             JOIN messages m ON f.rowid = m.rowid
             WHERE messages_fts MATCH :match_query
               AND m.project_id = :project_id
+              AND m.task_type != 'remember'
               {exclude_clause}
+              {age_clause}
             ORDER BY rank
             LIMIT :limit;
             """
         )
-        params = {
-            "match_query": safe_query,
-            "project_id": project_id,
-            "limit": limit,
-        }
         if exclude_conversation_id:
             params["exclude_conv_id"] = exclude_conversation_id
 
@@ -454,10 +490,26 @@ class FTS5SearchService:
         except Exception:
             return []
 
+        # Re-rank candidate hits by combining lexical relevance (negative BM25 in SQLite)
+        # with exponential recency decay (half-life ~14 days) so recent turns beat stale brainstorms.
+        ranked_rows = []
+        for r in rows:
+            created_ms = int(r[6] or 0)
+            bm25_raw = float(r[7] or 0.0)
+            age_days = max(0.0, (now_ms - created_ms) / 86_400_000.0) if created_ms > 0 else 0.0
+            recency_boost = math.exp(-age_days / 21.0)
+            # Lower combined score is better (SQLite bm25 is negative for stronger matches)
+            combined_rank = bm25_raw - (1.5 * recency_boost)
+            ranked_rows.append((combined_rank, r))
+
+        ranked_rows.sort(key=lambda item: item[0])
+
         out: List[RetrievedChatMessage] = []
         seen_ids: set[str] = set()
 
-        for r in rows:
+        for _combined, r in ranked_rows:
+            if len(out) >= limit:
+                break
             msg_id = r[0]
             conv_id = r[1]
             role = r[2]
@@ -482,6 +534,9 @@ class FTS5SearchService:
                         bm25_score=score,
                     )
                 )
+
+            if len(out) >= limit:
+                break
 
             # Fetch the paired turn (assistant reply if user prompt matched, or user prompt if assistant matched)
             partner_seq = seq_num + 1 if role == "user" else seq_num - 1
@@ -523,7 +578,7 @@ class FTS5SearchService:
                 except Exception:
                     pass
 
-        return out
+        return out[:limit]
 
     def _merge_adjacent_chunks(self, chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
         """Merges adjacent chunks from the same document into continuous passages."""

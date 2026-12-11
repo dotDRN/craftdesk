@@ -267,7 +267,7 @@ const buildNativeTree = async (rootPath: string): Promise<WorkspaceFolder> => {
     return convertEntryNodeToWorkspaceFolder(entryTree, null);
 };
 
-const readIndexableFileText = async (
+export const readIndexableFileText = async (
     file: WorkspaceFile
 ): Promise<{ content: string; lastModified: number } | null> => {
     if (!hasReadableFileTarget(file)) return null;

@@ -58,11 +58,14 @@ writing-ai/
 │   └── public/               # Static assets
 ├── docs/                     # Architectural documentation, ADRs, PRD, and design specs
 ├── prompts/                  # Canonical system prompts and task instructions (.md)
-├── scripts/                  # Development automation scripts (PowerShell & Bash)
+├── scripts/                  # Unified cross-platform launcher (launch.mjs) & dev/build scripts
 ├── datasets/                 # Datasets, writing samples, and evaluation benchmarks
 ├── docker/                   # Container definitions and docker-compose configurations
 ├── experiments/              # AI experimentation notebooks and prompt prototypes
 ├── tests/                    # Top-level end-to-end and integration tests
+├── run-desktop.bat           # Windows one-click single-terminal launcher
+├── run-desktop.ps1           # Windows PowerShell single-terminal launcher
+├── run-desktop.sh            # macOS / Linux single-terminal launcher
 ├── .env.example              # Sample environment configuration template
 └── README.md                 # Project documentation
 ```
@@ -73,19 +76,51 @@ writing-ai/
 
 Before running the application, ensure the following are installed:
 
-1. **Python**: Version `3.14` or newer (or version compatible with project dependencies). Recommended: [`uv`](https://docs.astral.sh/uv/) or standard `venv`.
-2. **Node.js**: Version `18.x` or `20.x+` with `npm`.
-3. **Rust & Cargo**: Required for running and building the native desktop app via Tauri (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` or install via [rustup.rs](https://rustup.rs) on Windows).
-4. **Ollama**: Download and install [Ollama](https://ollama.com). Ensure the daemon is active locally (`http://localhost:11434`).
-5. **Browser (Optional Fallback)**: A Chromium-based browser (Chrome, Edge, Brave) if you choose to run in Web Browser mode rather than the native desktop shell.
+1. **Node.js**: Version `18.x` or `20.x+` with `npm` (also powers the unified single-terminal launcher).
+2. **Python**: Version `3.11+` (project targets `3.14` via `uv`). [`uv`](https://docs.astral.sh/uv/) is recommended for fast installs, or standard `python` `venv` works automatically.
+3. **Rust & Cargo (Optional — Native Desktop Window)**: Required only to build/run the native Tauri desktop shell ([rustup.rs](https://rustup.rs)). If Rust is not installed, the launcher automatically falls back to **Web Browser** mode.
+4. **Ollama (Optional — Local AI)**: Download and install [Ollama](https://ollama.com) for local LLM inference (`http://localhost:11434`). The editor still runs offline without Ollama, or you can configure a cloud provider in Settings.
+5. **Browser (Web Mode)**: A Chromium-based browser (Chrome, Edge, Brave) when running in Web Browser mode.
 
 ---
 
 ## How to Run the App
 
-### 1. Launch Ollama & Pull Models
+### 1. One-Command Quickstart (Recommended)
 
-Make sure Ollama is active and pull the recommended generation model and semantic embedding model:
+After cloning the repository, you can launch the entire app in **one terminal window** with zero manual environment setup:
+
+- **Windows (Double-Click or CMD):** Double-click `run-desktop.bat` in File Explorer, or run `run-desktop.bat`
+- **Windows (PowerShell):**
+  ```powershell
+  .\run-desktop.ps1
+  ```
+- **macOS / Linux:**
+  ```bash
+  chmod +x run-desktop.sh
+  ./run-desktop.sh
+  ```
+
+**What the unified launcher handles automatically:**
+- **First-run setup**: Creates `backend/.env` from `.env.example`, sets up `backend/.venv` (via `uv sync` or `python -m venv`), and runs `npm install` in `frontend/` if missing.
+- **Single terminal, merged logs**: Runs FastAPI (`[backend]`) and Tauri/Vite (`[desktop]` / `[web]`) together with color-prefixed output and no extra console popups.
+- **Smart port & toolchain checks**: Automatically picks a free backend port if `8000` is busy, reports Ollama status without blocking startup, and falls back to Web Browser mode if Rust/Cargo isn't installed.
+- **Clean shutdown**: Closing the desktop window or pressing `Ctrl+C` cleanly stops both frontend and backend processes.
+
+#### Launcher Flags
+| Flag | Description |
+| :--- | :--- |
+| `--web` | Force Web Browser mode instead of the native Tauri desktop window |
+| `--setup-only` | Install/verify `.env`, `backend/.venv`, and `frontend/node_modules`, then exit |
+| `--no-reload` | Run Uvicorn without `--reload` |
+| `--port <N>` | Preferred backend port (default `8000`; auto-increments if occupied) |
+| `--no-open` | Skip auto-opening the browser in `--web` mode |
+
+---
+
+### 2. Optional: Pull Local AI Models (Ollama)
+
+If using local AI via Ollama, pull the recommended generation and embedding models:
 
 ```bash
 # Writing & chat model (e.g., qwen2.5 or qwen3)
@@ -97,16 +132,12 @@ ollama pull nomic-embed-text
 
 ---
 
-### 2. Option A: Native Desktop App (Recommended)
+### 3. Web Browser Mode & Manual Launch
 
-Local AI Writing Studio runs as a native desktop application powered by **Tauri v2** with direct OS file dialogs and local filesystem access (no browser URL bar or sandbox prompts).
-
-#### One-Click Launch (Windows):
-Double-click `run-desktop.bat` in File Explorer, or run in PowerShell:
-```powershell
-.\run-desktop.ps1
-```
-*This launches the Python FastAPI backend in the background and opens the native **Writing Studio** desktop window.*
+#### Web Browser Mode Shortcuts:
+- **Windows (PowerShell):** `.\scripts\dev.ps1` (or `.\run-desktop.ps1 --web`)
+- **Linux / macOS (Bash):** `./scripts/dev.sh` (or `./run-desktop.sh --web`)
+- **Cross-platform:** `node scripts/launch.mjs web`
 
 #### Manual Two-Terminal Launch:
 If you prefer running services in separate terminal windows:
@@ -116,17 +147,25 @@ If you prefer running services in separate terminal windows:
 cd backend
 uv run uvicorn app.main:app --reload --port 8000
 # or with standard venv:
-# .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --app-dir backend --reload
+# .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-**Terminal 2 — Native Tauri Window:**
+**Terminal 2 — Native Tauri Window (or Web UI):**
 ```powershell
 cd frontend
-npm run tauri dev
+npm run tauri dev   # Desktop window
+# or: npm run dev   # Web UI at http://localhost:5173
 ```
 
-#### Packaging a Standalone Desktop Binary / Installer (`.exe` / `.msi`):
-To compile an optimized production desktop release for your device:
+---
+
+### 4. Standalone Production Build (`.exe` / `.msi`)
+
+To compile a self-contained Windows production installer with the bundled Python sidecar:
+```powershell
+.\scripts\build-production.ps1
+```
+Or build the Tauri release bundle directly from `frontend/`:
 ```bash
 cd frontend
 npm run tauri build
@@ -134,27 +173,6 @@ npm run tauri build
 The compiled output will be generated in:
 * **Standalone Executable:** `frontend/src-tauri/target/release/writing_studio.exe`
 * **Windows Installer:** `frontend/src-tauri/target/release/bundle/msi/`
-
----
-
-### 3. Option B: Web Browser Mode (Alternative)
-
-If you prefer to run the application in a web browser tab:
-
-#### Development Scripts:
-- **Windows (PowerShell):** `.\scripts\dev.ps1`
-- **Linux / macOS (Bash):** `./scripts/dev.sh`
-
-#### Manual Steps:
-1. Start backend:
-   ```bash
-   cd backend && uv run uvicorn app.main:app --reload --port 8000
-   ```
-2. Start frontend:
-   ```bash
-   cd frontend && npm run dev
-   ```
-3. Open `http://localhost:5173` in a Chromium-based browser. Interactive API documentation is available at `http://localhost:8000/docs`.
 
 ---
 

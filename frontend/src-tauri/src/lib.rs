@@ -19,6 +19,53 @@ fn get_backend_url(state: tauri::State<'_, BackendState>) -> String {
 }
 
 #[tauri::command]
+fn get_app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
+  let data_dir = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| format!("Failed to resolve AppData directory: {}", e))?;
+  let _ = std::fs::create_dir_all(&data_dir);
+  Ok(data_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_app_data_dir(app: tauri::AppHandle) -> Result<(), String> {
+  let data_dir = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| format!("Failed to resolve AppData directory: {}", e))?;
+  std::fs::create_dir_all(&data_dir)
+    .map_err(|e| format!("Failed to create AppData directory: {}", e))?;
+
+  #[cfg(target_os = "windows")]
+  {
+    let win_path = data_dir.to_string_lossy().replace('/', "\\");
+    Command::new("explorer")
+      .arg(win_path)
+      .spawn()
+      .map_err(|e| format!("Failed to open AppData directory: {}", e))?;
+  }
+
+  #[cfg(target_os = "macos")]
+  {
+    Command::new("open")
+      .arg(&data_dir)
+      .spawn()
+      .map_err(|e| format!("Failed to open AppData directory: {}", e))?;
+  }
+
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    Command::new("xdg-open")
+      .arg(&data_dir)
+      .spawn()
+      .map_err(|e| format!("Failed to open AppData directory: {}", e))?;
+  }
+
+  Ok(())
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
   if path.trim().is_empty() {
     return Err("Path cannot be empty".to_string());
@@ -139,7 +186,10 @@ pub fn run() {
   let port = if should_auto_spawn {
     find_available_port(8000, 8025)
   } else {
-    8000
+    std::env::var("WRITING_STUDIO_PORT")
+      .ok()
+      .and_then(|v| v.trim().parse::<u16>().ok())
+      .unwrap_or(8000)
   };
   let backend_url = format!("http://127.0.0.1:{}", port);
 
@@ -151,7 +201,12 @@ pub fn run() {
       port,
       child: Mutex::new(None),
     })
-    .invoke_handler(tauri::generate_handler![get_backend_url, reveal_in_explorer])
+    .invoke_handler(tauri::generate_handler![
+      get_backend_url,
+      reveal_in_explorer,
+      get_app_data_dir,
+      open_app_data_dir
+    ])
     .setup(move |app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

@@ -8,6 +8,7 @@ import { useToastStore } from '../../../stores/useToastStore';
 import {
   SettingNumberInput,
   SettingRow,
+  SettingToggle,
   SettingsGroupCard,
   SettingsSectionHeader,
 } from '../SettingsControls';
@@ -163,6 +164,39 @@ export const EngineSettingsSection: React.FC = () => {
                 step={1}
                 unit="chunks"
                 onChange={(val) => setField('retrieval_default_top_k', Math.round(val))}
+              />
+            </SettingRow>
+
+            <SettingRow
+              label="Cross-Thread Brainstorm Recall"
+              description="Automatically retrieve snippets from past conversations in the same project. Turn off to avoid old brainstorms influencing new scenes."
+              htmlFor="engine-cross-thread-enabled"
+            >
+              <SettingToggle
+                id="engine-cross-thread-enabled"
+                testId="toggle-engine-cross-thread"
+                ariaLabel="Cross-Thread Brainstorm Recall"
+                checked={draft.cross_thread_memory_enabled ?? true}
+                onChange={(checked) => setField('cross_thread_memory_enabled', checked)}
+              />
+            </SettingRow>
+
+            <SettingRow
+              label="Cross-Thread Recall Age Limit"
+              description="Only pull past conversations updated within this many days (0 = unlimited, 30 recommended to prevent stale context)."
+              htmlFor="engine-cross-thread-days"
+            >
+              <SettingNumberInput
+                id="engine-cross-thread-days"
+                testId="input-engine-cross-thread-days"
+                ariaLabel="Cross-Thread Recall Age Limit"
+                value={draft.cross_thread_max_age_days ?? 30}
+                min={0}
+                max={365}
+                step={5}
+                unit="days"
+                disabled={!(draft.cross_thread_memory_enabled ?? true)}
+                onChange={(val) => setField('cross_thread_max_age_days', Math.round(val))}
               />
             </SettingRow>
           </SettingsGroupCard>

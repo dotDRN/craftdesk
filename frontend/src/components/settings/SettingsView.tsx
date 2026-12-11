@@ -9,6 +9,7 @@ import {
   FolderCog,
   Brain,
   ServerCog,
+  Database,
   ArchiveRestore,
   Search,
   X,
@@ -23,6 +24,7 @@ import { LayoutSettingsSection } from './sections/LayoutSettingsSection';
 import { FilesAndTrashSettingsSection } from './sections/FilesAndTrashSettingsSection';
 import { AIContextSettingsSection } from './sections/AIContextSettingsSection';
 import { EngineSettingsSection } from './sections/EngineSettingsSection';
+import { DataStorageSettingsSection } from './sections/DataStorageSettingsSection';
 import { BackupResetSettingsSection } from './sections/BackupResetSettingsSection';
 
 interface NavCategoryItem {
@@ -95,7 +97,14 @@ const SETTINGS_NAV_ITEMS: NavCategoryItem[] = [
     label: 'Engine & Retrieval',
     group: 'Intelligence',
     icon: <ServerCog size={15} />,
-    keywords: 'backend runtime chunk target max tokens context window web search safety margin timeout temperature',
+    keywords: 'backend runtime chunk target max tokens context window web search safety margin timeout temperature cross thread memory',
+  },
+  {
+    id: 'storage',
+    label: 'Data & Storage',
+    group: 'System',
+    icon: <Database size={15} />,
+    keywords: 'storage data cache wipe vacuum sqlite appdata memories pins conversations index embeddings drafts context health',
   },
   {
     id: 'backup',
@@ -233,6 +242,7 @@ export const SettingsView: React.FC = () => {
             </div>
           )}
           {activeTab === 'engine' && <EngineSettingsSection />}
+          {activeTab === 'storage' && <DataStorageSettingsSection />}
           {activeTab === 'backup' && <BackupResetSettingsSection />}
         </div>
       </section>

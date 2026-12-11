@@ -95,13 +95,15 @@ export interface BackendRuntimeSettings {
   token_safety_margin: number;
   stream_idle_timeout_sec: number;
   default_temperature: number;
+  cross_thread_memory_enabled: boolean;
+  cross_thread_max_age_days: number;
 }
 
 export interface BackendSettingBound {
-  min: number;
-  max: number;
-  step: number;
-  type: 'int' | 'float';
+  min?: number;
+  max?: number;
+  step?: number;
+  type: 'int' | 'float' | 'bool';
 }
 
 export interface AppSettingsSnapshot {

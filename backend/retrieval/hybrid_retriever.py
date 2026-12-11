@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from services.runtime_settings_service import get_cached_runtime_settings
+
 from retrieval.fts5_service import (
     FTS5SearchService,
     RetrievedChatMessage,
@@ -158,14 +160,19 @@ class HybridRetrievalService:
                     memories.append(c_mem)
                     seen_mem_ids.add(c_mem.id)
 
-        # 2b. Search past conversation messages via messages_fts
-        past_messages = await self.fts_service.search_messages(
-            session=session,
-            project_id=project_id,
-            query=query,
-            exclude_conversation_id=exclude_conversation_id,
-            limit=4,
-        )
+        # 2b. Search past conversation messages via messages_fts (gated by runtime settings)
+        runtime_cfg = get_cached_runtime_settings()
+        if runtime_cfg.cross_thread_memory_enabled:
+            past_messages = await self.fts_service.search_messages(
+                session=session,
+                project_id=project_id,
+                query=query,
+                exclude_conversation_id=exclude_conversation_id,
+                limit=4,
+                max_age_days=runtime_cfg.cross_thread_max_age_days,
+            )
+        else:
+            past_messages = []
 
         # 3. Attempt semantic vector search if query_vector or embed_fn is available
         resolved_vector: Optional[Sequence[float]] = query_vector

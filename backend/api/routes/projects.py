@@ -61,6 +61,13 @@ class MemoryUpsertRequest(BaseModel):
     priority: Optional[str] = Field(None, description="always_on or retrievable")
 
 
+class MemoryUpdateRequest(BaseModel):
+    content: Optional[str] = Field(None, min_length=1)
+    priority: Optional[str] = Field(None, description="always_on or retrievable")
+    status: Optional[str] = Field(None, description="active, superseded, or rejected")
+    authority: Optional[str] = Field(None, description="user_confirmed, ai_proposed, or ephemeral_brainstorm")
+
+
 class EmbedProjectRequest(BaseModel):
     model: str = Field("nomic-embed-text", description="Local embedding model name")
     base_url: Optional[str] = Field("http://localhost:11434", description="Ollama base URL")
@@ -237,6 +244,7 @@ async def upsert_memory(
 @router.get("/{project_id}/memories", status_code=status.HTTP_200_OK)
 async def list_memories(
     project_id: str,
+    include_inactive: bool = Query(False, description="Include superseded or rejected memories"),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     project = await project_service.get_project(db, project_id)
@@ -245,7 +253,9 @@ async def list_memories(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project '{project_id}' not found",
         )
-    memories = await project_service.list_memories(session=db, project_id=project_id)
+    memories = await project_service.list_memories(
+        session=db, project_id=project_id, include_inactive=include_inactive
+    )
     return {
         "memories": [
             {
@@ -262,6 +272,44 @@ async def list_memories(
             }
             for m in memories
         ]
+    }
+
+
+@router.patch("/{project_id}/memories/{memory_id}", status_code=status.HTTP_200_OK)
+async def update_memory(
+    project_id: str,
+    memory_id: str,
+    payload: MemoryUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    mem = await project_service.update_memory(
+        session=db,
+        project_id=project_id,
+        memory_id=memory_id,
+        content=payload.content,
+        priority=payload.priority,
+        status=payload.status,
+        authority=payload.authority,
+    )
+    if not mem:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found in project '{project_id}'",
+        )
+    if mem.status == "active" and mem.embedding_blob is None:
+        embedding_worker.enqueue_project(project_id)
+    return {
+        "id": mem.id,
+        "project_id": mem.project_id,
+        "category": mem.category,
+        "subject": mem.subject,
+        "content": mem.content,
+        "authority": mem.authority,
+        "priority": getattr(mem, "priority", "retrievable"),
+        "status": mem.status,
+        "source_type": mem.source_type,
+        "supersedes_id": mem.supersedes_id,
+        "updated_at": mem.updated_at,
     }
 
 

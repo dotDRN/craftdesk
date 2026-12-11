@@ -20,6 +20,82 @@ def _derive_title(content: str) -> str:
     return f"{cleaned[:42].strip()}..." if len(cleaned) > 42 else cleaned
 
 
+_SUMMARY_SECTIONS = (
+    "### Key Decisions",
+    "### Canon & Facts",
+    "### Open Questions",
+    "### Timeline Summary",
+)
+
+
+def _trim_structured_summary(text: str, max_chars: int = 3600) -> str:
+    """Trims a rolling summary to max_chars without slicing mid-line or dropping top canon headings."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    parsed: Dict[str, List[str]] = {sec: [] for sec in _SUMMARY_SECTIONS}
+    extra_lines: List[str] = []
+    current_sec: Optional[str] = None
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matched_header = next(
+            (sec for sec in _SUMMARY_SECTIONS if stripped.lower() == sec.lower()),
+            None,
+        )
+        if matched_header:
+            current_sec = matched_header
+        elif current_sec is not None:
+            parsed[current_sec].append(line)
+        else:
+            extra_lines.append(line)
+
+    def _render() -> str:
+        blocks: List[str] = []
+        for sec in _SUMMARY_SECTIONS:
+            lines = parsed[sec]
+            if lines:
+                blocks.append(sec + "\n" + "\n".join(lines))
+        if not blocks and extra_lines:
+            return "\n".join(extra_lines)
+        return "\n\n".join(blocks).strip()
+
+    rendered = _render()
+    if not rendered:
+        # Unstructured text fallback: drop oldest lines cleanly at newline boundaries
+        lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+        while len("\n".join(lines)) > max_chars and len(lines) > 1:
+            lines.pop(0)
+        out = "\n".join(lines).strip()
+        return out[:max_chars] if len(out) > max_chars else out
+
+    # Trim oldest bullets from lower-priority sections first: Timeline Summary -> Open Questions -> Canon -> Key Decisions
+    trim_order = (
+        "### Timeline Summary",
+        "### Open Questions",
+        "### Canon & Facts",
+        "### Key Decisions",
+    )
+    while len(rendered) > max_chars:
+        dropped = False
+        for sec in trim_order:
+            if parsed[sec]:
+                parsed[sec].pop(0)
+                dropped = True
+                break
+        if not dropped:
+            break
+        rendered = _render()
+
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars].rsplit("\n", 1)[0].strip() or rendered[:max_chars]
+    return rendered
+
+
 class ConversationService:
     """Manages persistent project-linked conversations, messages, and rolling summaries."""
 
@@ -250,6 +326,10 @@ class ConversationService:
             compaction_prompt = (
                 "Update the structured rolling memory of this writing/research conversation.\n"
                 "Preserve exact character names, plot constraints, decisions, rejected ideas, and open questions.\n"
+                "CRITICAL RULES:\n"
+                "- If Newly Archived Turns contradict or update Existing Summary, replace the outdated entry with the newer decision.\n"
+                "- Never invent or extrapolate facts not explicitly stated in the turns or existing summary.\n"
+                "- Keep each section concise (at most 6 short bullets per heading).\n"
                 "Respond ONLY using these exact markdown headings (omit empty bullets if none):\n"
                 "### Key Decisions\n### Canon & Facts\n### Open Questions\n### Timeline Summary\n\n"
                 f"Existing Summary:\n{existing_summary or '(none)'}\n\n"
@@ -304,7 +384,7 @@ class ConversationService:
             new_summary = f"{existing_summary}\n\n{block}".strip() if existing_summary else block
 
         if len(new_summary) > 3600:
-            new_summary = new_summary[-3600:]
+            new_summary = _trim_structured_summary(new_summary, max_chars=3600)
 
         conversation.rolling_summary = new_summary
         if summarized_count_override is not None:
@@ -349,6 +429,21 @@ class ConversationService:
         if not conv:
             return False
         await session.execute(delete(Message).where(Message.conversation_id == conv.id))
+        conv.rolling_summary = ""
+        conv.summarized_up_to_seq = 0
+        conv.updated_at = int(time.time() * 1000)
+        await session.commit()
+        return True
+
+    async def reset_rolling_summary(
+        self,
+        session: AsyncSession,
+        conversation_id: str,
+        project_id: Optional[str] = None,
+    ) -> bool:
+        conv = await self.get_conversation(session, conversation_id, project_id=project_id)
+        if not conv:
+            return False
         conv.rolling_summary = ""
         conv.summarized_up_to_seq = 0
         conv.updated_at = int(time.time() * 1000)

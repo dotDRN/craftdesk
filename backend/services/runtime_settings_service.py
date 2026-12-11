@@ -26,6 +26,8 @@ class RuntimeSettingsModel(BaseModel):
     token_safety_margin: float = Field(default=1.15, ge=1.0, le=1.5)
     stream_idle_timeout_sec: float = Field(default=30.0, ge=5.0, le=120.0)
     default_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    cross_thread_memory_enabled: bool = Field(default=True)
+    cross_thread_max_age_days: int = Field(default=30, ge=0, le=365)
 
     @model_validator(mode="after")
     def _validate_chunk_bounds(self) -> "RuntimeSettingsModel":
@@ -49,6 +51,8 @@ class RuntimeSettingsUpdate(BaseModel):
     token_safety_margin: Optional[float] = Field(default=None, ge=1.0, le=1.5)
     stream_idle_timeout_sec: Optional[float] = Field(default=None, ge=5.0, le=120.0)
     default_temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    cross_thread_memory_enabled: Optional[bool] = Field(default=None)
+    cross_thread_max_age_days: Optional[int] = Field(default=None, ge=0, le=365)
 
 
 RUNTIME_SETTINGS_BOUNDS: Dict[str, Dict[str, Any]] = {
@@ -65,6 +69,8 @@ RUNTIME_SETTINGS_BOUNDS: Dict[str, Dict[str, Any]] = {
     "token_safety_margin": {"min": 1.0, "max": 1.5, "step": 0.05, "type": "float"},
     "stream_idle_timeout_sec": {"min": 5.0, "max": 120.0, "step": 1.0, "type": "float"},
     "default_temperature": {"min": 0.0, "max": 2.0, "step": 0.05, "type": "float"},
+    "cross_thread_memory_enabled": {"type": "bool"},
+    "cross_thread_max_age_days": {"min": 0, "max": 365, "step": 1, "type": "int"},
 }
 
 _cached_settings: RuntimeSettingsModel = RuntimeSettingsModel()

@@ -1,4 +1,5 @@
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
@@ -857,6 +858,11 @@ class ContextAssembler:
                     pass
 
             # Pack Tier 2: Project Memories (Always-On in Static Prefix; Retrievable in Volatile Tail)
+            # Enforce bounded sub-budgets so bloated canon never crowds out manuscript context.
+            always_on_cap = max(400, int(budget * 0.15))
+            retrievable_cap = max(300, int(budget * 0.12))
+            always_on_used = 0
+            retrievable_used = 0
             always_on_lines: List[str] = []
             memory_lines: List[str] = []
             for mem in search_res.memories:
@@ -864,19 +870,34 @@ class ContextAssembler:
                 mem_tokens = estimate_token_count(mem_block)
                 if used_tokens + mem_tokens > budget:
                     break
-                used_tokens += mem_tokens
-                rule_item = CanonRuleItem(
-                    category=mem.category,
-                    subject=mem.subject,
-                    authority=mem.authority,
-                    content=mem.content,
-                )
-                if getattr(mem, "priority", "retrievable") == "always_on":
+                is_always_on = getattr(mem, "priority", "retrievable") == "always_on"
+                if is_always_on:
+                    if always_on_used + mem_tokens > always_on_cap:
+                        continue
+                    always_on_used += mem_tokens
                     always_on_lines.append(mem_block)
-                    structured_packet.always_on_canon.append(rule_item)
+                    structured_packet.always_on_canon.append(
+                        CanonRuleItem(
+                            category=mem.category,
+                            subject=mem.subject,
+                            authority=mem.authority,
+                            content=mem.content,
+                        )
+                    )
                 else:
+                    if retrievable_used + mem_tokens > retrievable_cap:
+                        continue
+                    retrievable_used += mem_tokens
                     memory_lines.append(mem_block)
-                    structured_packet.canon_rules.append(rule_item)
+                    structured_packet.canon_rules.append(
+                        CanonRuleItem(
+                            category=mem.category,
+                            subject=mem.subject,
+                            authority=mem.authority,
+                            content=mem.content,
+                        )
+                    )
+                used_tokens += mem_tokens
                 sources.append(
                     ContextSourceCitation(
                         source_type="memory",
@@ -982,10 +1003,15 @@ class ContextAssembler:
 
             # Pack Tier 3B: Relevant Past Conversation Messages (from messages_fts)
             past_msg_lines: List[str] = []
+            now_ms = int(time.time() * 1000)
             for pm in getattr(search_res, "messages", []) or []:
                 if pm.role == "assistant" and is_stale_file_refusal(pm.content):
                     continue
-                pm_line = f"- [{pm.role.capitalize()} in prior thread]: {pm.content.strip()[:1500]}"
+                age_label = ""
+                if getattr(pm, "created_at", 0):
+                    age_days = max(0, int((now_ms - int(pm.created_at)) // 86_400_000))
+                    age_label = ", today" if age_days == 0 else f", {age_days}d ago"
+                pm_line = f"- [{pm.role.capitalize()} in prior thread{age_label}]: {pm.content.strip()[:800]}"
                 pm_tokens = estimate_token_count(pm_line)
                 if used_tokens + pm_tokens > budget:
                     break
@@ -1003,7 +1029,10 @@ class ContextAssembler:
                 )
 
             if past_msg_lines:
-                past_section = "=== RELEVANT PAST DISCUSSIONS ===\n" + "\n".join(past_msg_lines)
+                past_section = (
+                    "=== RELEVANT PAST DISCUSSIONS (HISTORICAL BRAINSTORMS — LOWER AUTHORITY THAN CURRENT MANUSCRIPT & CANON) ===\n"
+                    + "\n".join(past_msg_lines)
+                )
                 sections.append(past_section)
                 system_sections.append(past_section)
                 volatile_sections.append(past_section)

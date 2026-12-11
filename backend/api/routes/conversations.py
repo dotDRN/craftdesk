@@ -197,6 +197,25 @@ async def clear_conversation_messages(
     return {"success": True, "id": conversation_id}
 
 
+@router.delete("/{conversation_id}/summary", status_code=status.HTTP_200_OK)
+async def reset_conversation_summary(
+    conversation_id: str,
+    project_id: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    reset_ok = await conversation_service.reset_rolling_summary(
+        session=db,
+        conversation_id=conversation_id,
+        project_id=project_id,
+    )
+    if not reset_ok:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversation '{conversation_id}' not found",
+        )
+    return {"success": True, "id": conversation_id}
+
+
 @router.delete("/{conversation_id}", status_code=status.HTTP_200_OK)
 async def delete_conversation(
     conversation_id: str,

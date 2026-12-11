@@ -12,7 +12,12 @@ from models.project import Project
 from retrieval.chunker import StructuralChunker, compute_sha256, estimate_token_count
 from retrieval.fts5_service import fts5_search_service, SearchResult
 from retrieval.hybrid_retriever import HybridSearchResult, hybrid_retrieval_service
-from retrieval.vector_service import EmbedCallback, vector_search_service
+from retrieval.vector_service import (
+    EmbedCallback,
+    cosine_similarity,
+    unpack_f32_vector,
+    vector_search_service,
+)
 from services.runtime_settings_service import get_cached_runtime_settings
 
 
@@ -248,6 +253,7 @@ class ProjectService:
         )
         await session.delete(proj)
         await session.commit()
+        vector_search_service.invalidate_project_cache(project_id)
         return True
 
     async def touch_project(self, session: AsyncSession, project_id: str) -> None:
@@ -308,7 +314,15 @@ class ProjectService:
                         WorkspaceDocument.relative_path.in_(deleted_paths),
                     )
                 )
+                await session.execute(
+                    delete(ProjectContextPin).where(
+                        ProjectContextPin.project_id == project_id,
+                        ProjectContextPin.is_external.is_(False),
+                        ProjectContextPin.relative_path.in_(deleted_paths),
+                    )
+                )
                 await session.commit()
+                vector_search_service.invalidate_project_cache(project_id)
 
         return {
             "stale_or_missing_paths": stale_or_missing_paths,
@@ -434,6 +448,7 @@ class ProjectService:
             session.add(c_row)
 
         await session.commit()
+        vector_search_service.invalidate_project_cache(project_id)
         return {
             "success": True,
             "document_id": doc.id,
@@ -499,7 +514,15 @@ class ProjectService:
             return False
 
         await session.delete(doc)
+        await session.execute(
+            delete(ProjectContextPin).where(
+                ProjectContextPin.project_id == project_id,
+                ProjectContextPin.is_external.is_(False),
+                ProjectContextPin.relative_path == relative_path,
+            )
+        )
         await session.commit()
+        vector_search_service.invalidate_project_cache(project_id)
         return True
 
     async def embed_project_chunks(
@@ -530,17 +553,19 @@ class ProjectService:
         source_quote: Optional[str] = None,
     ) -> ProjectMemory:
         now_ms = int(time.time() * 1000)
+        norm_category = (category or "lore").strip().lower() or "lore"
+        clean_subject = " ".join((subject or "").split()).strip()
         resolved_priority = (
             priority
             if priority in ("always_on", "retrievable")
-            else ("always_on" if category in ALWAYS_ON_MEMORY_CATEGORIES else "retrievable")
+            else ("always_on" if norm_category in ALWAYS_ON_MEMORY_CATEGORIES else "retrievable")
         )
-        mem_hash = compute_sha256(f"{category}|{subject}|{content.strip()}")
+        mem_hash = compute_sha256(f"{norm_category}|{clean_subject.lower()}|{content.strip()}")
         res = await session.execute(
             select(ProjectMemory).where(
                 ProjectMemory.project_id == project_id,
-                ProjectMemory.category == category,
-                ProjectMemory.subject == subject,
+                func.lower(ProjectMemory.category) == norm_category,
+                func.lower(ProjectMemory.subject) == clean_subject.lower(),
                 ProjectMemory.status == "active",
             )
         )
@@ -548,6 +573,8 @@ class ProjectService:
         supersedes_id: Optional[str] = None
         if existing:
             if existing.content.strip() == content.strip():
+                existing.category = norm_category
+                existing.subject = clean_subject
                 existing.authority = authority
                 existing.priority = resolved_priority
                 existing.source_type = source_type
@@ -556,9 +583,12 @@ class ProjectService:
                 existing.updated_at = now_ms
                 await session.commit()
                 await session.refresh(existing)
+                vector_search_service.invalidate_project_cache(project_id)
                 return existing
-            # Mark previous canon rule as superseded and preserve lineage
+            # Mark previous canon rule as superseded, clear stale embedding, and preserve lineage
             existing.status = "superseded"
+            existing.embedding_blob = None
+            existing.embedding_model = None
             existing.updated_at = now_ms
             supersedes_id = existing.id
             await session.flush()
@@ -566,8 +596,8 @@ class ProjectService:
         mem = ProjectMemory(
             id=str(uuid.uuid4()),
             project_id=project_id,
-            category=category,
-            subject=subject,
+            category=norm_category,
+            subject=clean_subject,
             content=content,
             authority=authority,
             priority=resolved_priority,
@@ -583,6 +613,51 @@ class ProjectService:
         session.add(mem)
         await session.commit()
         await session.refresh(mem)
+        vector_search_service.invalidate_project_cache(project_id)
+        return mem
+
+    async def update_memory(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        memory_id: str,
+        *,
+        content: Optional[str] = None,
+        priority: Optional[str] = None,
+        status: Optional[str] = None,
+        authority: Optional[str] = None,
+    ) -> Optional[ProjectMemory]:
+        res = await session.execute(
+            select(ProjectMemory).where(
+                ProjectMemory.project_id == project_id,
+                ProjectMemory.id == memory_id,
+            )
+        )
+        mem = res.scalars().first()
+        if not mem:
+            return None
+
+        if content is not None and content.strip() and content.strip() != mem.content.strip():
+            mem.content = content.strip()
+            mem.content_hash = compute_sha256(
+                f"{mem.category.lower()}|{mem.subject.lower()}|{mem.content}"
+            )
+            mem.embedding_blob = None
+            mem.embedding_model = None
+        if priority in ("always_on", "retrievable"):
+            mem.priority = priority
+        if status in ("active", "superseded", "rejected"):
+            mem.status = status
+            if status != "active":
+                mem.embedding_blob = None
+                mem.embedding_model = None
+        if authority in ("user_confirmed", "ai_proposed", "ephemeral_brainstorm"):
+            mem.authority = authority
+
+        mem.updated_at = int(time.time() * 1000)
+        await session.commit()
+        await session.refresh(mem)
+        vector_search_service.invalidate_project_cache(project_id)
         return mem
 
     async def delete_memory(
@@ -599,20 +674,65 @@ class ProjectService:
             return False
         await session.delete(mem)
         await session.commit()
+        vector_search_service.invalidate_project_cache(project_id)
         return True
 
     async def list_memories(
-        self, session: AsyncSession, project_id: str
+        self,
+        session: AsyncSession,
+        project_id: str,
+        include_inactive: bool = False,
     ) -> List[ProjectMemory]:
-        res = await session.execute(
-            select(ProjectMemory)
-            .where(
-                ProjectMemory.project_id == project_id,
-                ProjectMemory.status == "active",
-            )
-            .order_by(ProjectMemory.updated_at.desc())
-        )
+        stmt = select(ProjectMemory).where(ProjectMemory.project_id == project_id)
+        if not include_inactive:
+            stmt = stmt.where(ProjectMemory.status == "active")
+        stmt = stmt.order_by(ProjectMemory.updated_at.desc())
+        res = await session.execute(stmt)
         return list(res.scalars().all())
+
+    @staticmethod
+    def detect_memory_conflicts(memories: List[ProjectMemory]) -> Dict[str, List[str]]:
+        """Detects potentially conflicting active memories in the same category."""
+        active = [m for m in memories if m.status == "active"]
+        conflicts: Dict[str, List[str]] = {}
+        if len(active) < 2:
+            return conflicts
+
+        def _subject_tokens(subj: str) -> set[str]:
+            return {
+                tok
+                for tok in re.findall(r"[a-z0-9]+", (subj or "").lower())
+                if len(tok) >= 3
+            }
+
+        unpacked_vecs: Dict[str, Any] = {}
+        for m in active:
+            if m.embedding_blob:
+                unpacked_vecs[m.id] = unpack_f32_vector(m.embedding_blob)
+
+        for i in range(len(active)):
+            m1 = active[i]
+            cat1 = (m1.category or "").strip().lower()
+            t1 = _subject_tokens(m1.subject)
+            for j in range(i + 1, len(active)):
+                m2 = active[j]
+                if (m2.category or "").strip().lower() != cat1:
+                    continue
+                if m1.content.strip() == m2.content.strip():
+                    continue
+                t2 = _subject_tokens(m2.subject)
+                subject_overlap = bool(t1 and t2 and (t1 & t2))
+                exact_ci_subject = m1.subject.strip().lower() == m2.subject.strip().lower()
+                high_vec_sim = False
+                if m1.id in unpacked_vecs and m2.id in unpacked_vecs:
+                    high_vec_sim = (
+                        cosine_similarity(unpacked_vecs[m1.id], unpacked_vecs[m2.id]) >= 0.82
+                    )
+                if exact_ci_subject or subject_overlap or high_vec_sim:
+                    conflicts.setdefault(m1.id, []).append(m2.id)
+                    conflicts.setdefault(m2.id, []).append(m1.id)
+
+        return conflicts
 
     async def upsert_pin(
         self,
