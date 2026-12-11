@@ -4,7 +4,7 @@ import {
   quotaKey,
   useProviderStore,
   type EnabledModelItem,
-} from '../store/useProviderStore';
+} from '../stores/useProviderStore';
 import {
   Trash2,
   CheckCircle,

@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { WorkspaceMenuBar } from '../WorkspaceMenuBar';
 import { WorkspaceOverlays } from '../WorkspaceOverlays';
 import { WorkspaceSearchPanel } from '../sidebar/WorkspaceSearchPanel';
-import { useWorkspaceStore, type WorkspaceFile } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { nativeFileSystemAdapter, type NativeFsDriver } from '../../core/filesystem/NativeFileSystemAdapter';
 

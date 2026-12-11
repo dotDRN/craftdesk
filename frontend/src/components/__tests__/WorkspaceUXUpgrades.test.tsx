@@ -5,7 +5,7 @@ import { Sidebar } from '../Sidebar';
 import { StatusBar } from '../StatusBar';
 import { ExportModal } from '../dialogs/ExportModal';
 import { LexicalEditorComponent } from '../LexicalEditorComponent';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { analyzeExportFidelity } from '../../features/formats/ExportFidelityAnalyzer';
 import type { CanonicalDocument } from '../../features/formats/CanonicalDocument';

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo } from 'react';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { useUIStore } from '../stores/useUIStore';
 import {
   buildWorkspacePaletteCommands,

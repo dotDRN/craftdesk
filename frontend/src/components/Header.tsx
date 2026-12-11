@@ -13,8 +13,8 @@ import {
   Home,
 } from 'lucide-react';
 import { useUIStore, type AppDestination } from '../stores/useUIStore';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { useProviderStore } from '../store/useProviderStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
+import { useProviderStore } from '../stores/useProviderStore';
 import { useThemeStore, THEMES, type ThemeMode } from '../stores/useThemeStore';
 import { useAppBootStore } from '../stores/useAppBootStore';
 import { ContextDropdown } from './context/ContextDropdown';
@@ -105,7 +105,7 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onViewChange }) => 
           <div className="w-7 h-7 rounded-md bg-[var(--accent-primary)] text-white flex items-center justify-center shadow-2xs">
             <PenTool size={15} />
           </div>
-          <span className="tracking-tight font-medium hidden sm:inline">Local AI Writing Studio</span>
+          <span className="tracking-tight font-medium hidden sm:inline">CraftDesk</span>
         </div>
 
         {hasOpenProject && resolvedDestination !== 'home' && (

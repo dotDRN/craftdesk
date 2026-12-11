@@ -937,36 +937,44 @@ class ContextAssembler:
                 chunk_tokens = estimate_token_count(block)
                 if used_tokens + chunk_tokens > budget:
                     remaining_tokens = budget - used_tokens
-                    if remaining_tokens > 80:
-                        rem_chars = remaining_tokens * 4
-                        truncated_block = (
-                            f"--- {chunk.context_citation} ---\n"
-                            + clean_chunk_text[:rem_chars]
-                            + "\n[... truncated]"
-                        )
+                    header_text = f"--- {chunk.context_citation} ---\n"
+                    suffix_text = "\n[... truncated]"
+                    overhead_tokens = estimate_token_count(header_text + suffix_text)
+                    avail_body_tokens = remaining_tokens - overhead_tokens
+                    if remaining_tokens > 80 and avail_body_tokens > 20:
+                        rem_chars = max(40, int(avail_body_tokens * 2.6))
+                        truncated_body = clean_chunk_text[:rem_chars].rstrip() + suffix_text
+                        truncated_block = header_text + truncated_body
                         t_tokens = estimate_token_count(truncated_block)
-                        chunk_blocks.append(truncated_block)
-                        used_tokens += t_tokens
-                        structured_packet.retrieved_passages.append(
-                            RetrievedPassageItem(
-                                citation=chunk.context_citation,
-                                relative_path=chunk.relative_path,
-                                heading_breadcrumb=chunk.heading_breadcrumb,
-                                content=clean_chunk_text[:rem_chars] + "\n[... truncated]",
-                                score=chunk.bm25_score,
+                        if t_tokens > remaining_tokens:
+                            excess_chars = int((t_tokens - remaining_tokens) * 3.0) + 16
+                            rem_chars = max(24, rem_chars - excess_chars)
+                            truncated_body = clean_chunk_text[:rem_chars].rstrip() + suffix_text
+                            truncated_block = header_text + truncated_body
+                            t_tokens = estimate_token_count(truncated_block)
+                        if t_tokens <= remaining_tokens:
+                            chunk_blocks.append(truncated_block)
+                            used_tokens += t_tokens
+                            structured_packet.retrieved_passages.append(
+                                RetrievedPassageItem(
+                                    citation=chunk.context_citation,
+                                    relative_path=chunk.relative_path,
+                                    heading_breadcrumb=chunk.heading_breadcrumb,
+                                    content=truncated_body,
+                                    score=chunk.bm25_score,
+                                )
                             )
-                        )
-                        sources.append(
-                            ContextSourceCitation(
-                                source_type="chunk",
-                                label=chunk.context_citation,
-                                relative_path=chunk.relative_path,
-                                heading_breadcrumb=chunk.heading_breadcrumb,
-                                score=chunk.bm25_score,
-                                token_count=t_tokens,
-                                preview=clean_chunk_text[:140],
+                            sources.append(
+                                ContextSourceCitation(
+                                    source_type="chunk",
+                                    label=chunk.context_citation,
+                                    relative_path=chunk.relative_path,
+                                    heading_breadcrumb=chunk.heading_breadcrumb,
+                                    score=chunk.bm25_score,
+                                    token_count=t_tokens,
+                                    preview=clean_chunk_text[:140],
+                                )
                             )
-                        )
                     break
 
                 chunk_blocks.append(block)

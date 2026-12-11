@@ -18,7 +18,7 @@ def resolve_desktop_database_url(data_dir: str | Path) -> str:
 
 
 class Settings(BaseSettings):
-    app_name: str = "Local AI Writing Studio"
+    app_name: str = "CraftDesk"
     host: str = "127.0.0.1"
     port: int = 8000
     data_dir: str | None = None

@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { formatResetCountdown, useProviderStore } from '../store/useProviderStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
+import { formatResetCountdown, useProviderStore } from '../stores/useProviderStore';
 import { useUIStore } from '../stores/useUIStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { extractNodeText, type CanonicalNode } from '../features/formats/CanonicalDocument';

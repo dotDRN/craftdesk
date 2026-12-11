@@ -6,7 +6,7 @@ import { Header } from '../Header';
 import { DocumentTabBar } from '../DocumentTabBar';
 import { Sidebar } from '../Sidebar';
 import { useUIStore } from '../../stores/useUIStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
 
 // @ts-expect-error React act environment configuration

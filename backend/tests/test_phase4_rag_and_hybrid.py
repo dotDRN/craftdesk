@@ -11,16 +11,12 @@ from config.credential_vault import decrypt_api_key, encrypt_api_key
 from database.database import async_session, init_db
 from models.document import DocumentChunk
 from retrieval.fts5_service import RetrievedChunk
-from retrieval.hybrid_retriever import HybridRetrievalService, reciprocal_rank_fusion
+from retrieval.hybrid_retriever import reciprocal_rank_fusion
 from retrieval.vector_service import (
-    VectorSearchService,
     cosine_similarity,
-    format_document_for_embedding,
-    format_query_for_embedding,
     pack_f32_vector,
     unpack_f32_vector,
 )
-from services.context_assembler import ContextAssembler
 from services.project_service import project_service
 
 

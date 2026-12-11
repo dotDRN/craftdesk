@@ -16,9 +16,9 @@ import {
   Copy,
 } from 'lucide-react';
 import { useProposalStore } from '../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useChatStore } from '../../stores/useChatStore';
-import { useProviderStore } from '../../store/useProviderStore';
+import { useProviderStore } from '../../stores/useProviderStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';
 import { APPLY_PROPOSAL_COMMAND } from '../editor/plugins/proposalCommands';

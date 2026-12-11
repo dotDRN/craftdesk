@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { BottomAIBar } from '../BottomAIBar';
-import { RightPanel } from '../../RightPanel';
+import { ContextDropdown } from '../../context/ContextDropdown';
 import { useProposalStore } from '../../../stores/useProposalStore';
 import { useUIStore } from '../../../stores/useUIStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { useInteractionBarStore } from '../../../stores/useInteractionBarStore';
@@ -46,7 +46,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     useProposalStore.getState().reset();
     useProposalStore.getState().setLiveSelection(null);
     useInteractionBarStore.getState().resetSession(null);
-    useUIStore.getState().setRightPanelOpen(true);
+    useUIStore.getState().setContextPopoverOpen(true);
     workspaceIndexSync.setCurrentProjectId('proj-test-123');
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -174,7 +174,7 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     expect(propState.activeSnapshot?.documentPath).toBe('Chapters/Chapter1.md');
   });
 
-  it('switches to Story Canon tab in RightPanel and saves a new canon rule', async () => {
+  it('switches to Story Canon tab in ContextDropdown and saves a new canon rule', async () => {
     vi.spyOn(workspaceIndexSync, 'listMemories').mockResolvedValue({
       memories: [
         {
@@ -199,11 +199,11 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
     });
 
     act(() => {
-      root.render(<RightPanel />);
+      root.render(<ContextDropdown />);
     });
 
     const canonTabBtn = container.querySelector(
-      '[data-testid="right-panel-tab-canon"]',
+      '[data-testid="context-dropdown-tab-canon"]',
     ) as HTMLButtonElement;
     await act(async () => {
       canonTabBtn.click();
@@ -350,10 +350,10 @@ describe('Universal AI Interaction Bar & 5-Tier Memory UI', () => {
       });
 
     act(() => {
-      root.render(<RightPanel />);
+      root.render(<ContextDropdown />);
     });
 
-    const canonTabBtn = container.querySelector('[data-testid="right-panel-tab-canon"]') as HTMLButtonElement;
+    const canonTabBtn = container.querySelector('[data-testid="context-dropdown-tab-canon"]') as HTMLButtonElement;
     await act(async () => {
       canonTabBtn.click();
     });

@@ -7,7 +7,7 @@ import {
   type NewFileExtension,
   type TreeSortMode,
 } from '../../../stores/useSettingsStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 import { useToastStore } from '../../../stores/useToastStore';
 import { getExpiredTrashItems } from '../../../core/filesystem/TrashManager';

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Download, PanelLeft, Upload, X } from 'lucide-react';
-import { useWorkspaceStore, type WorkspaceFile } from '../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile } from '../stores/useWorkspaceStore';
 import { useUIStore } from '../stores/useUIStore';
 import { useContextStore, isContextSupportedFile } from '../stores/useContextStore';
 import { useToastStore } from '../stores/useToastStore';

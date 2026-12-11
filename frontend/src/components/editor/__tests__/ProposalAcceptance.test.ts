@@ -26,7 +26,7 @@ import { lexicalToCanonical } from '../../../features/editor/CanonicalLexicalCon
 import { DocxFormatAdapter } from '../../../features/formats/adapters/DocxFormatAdapter';
 import { ProposalPanel } from '../../proposal/ProposalPanel';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import type { SelectionSnapshot } from '../../../types/selection';
 
 // @ts-expect-error React act environment configuration

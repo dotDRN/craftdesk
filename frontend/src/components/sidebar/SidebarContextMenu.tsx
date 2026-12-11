@@ -20,7 +20,7 @@ import {
   ChevronsUp,
   FileType,
 } from 'lucide-react';
-import type { WorkspaceFile, WorkspaceFolder } from '../../store/useWorkspaceStore';
+import type { WorkspaceFile, WorkspaceFolder } from '../../stores/useWorkspaceStore';
 import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { isContextSupportedFile } from '../../stores/useContextStore';
 

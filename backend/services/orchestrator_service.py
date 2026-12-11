@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai.capabilities.registry import CapabilityPlan, capability_registry
 from ai.operations import get_operation
-from ai.options import AIRequestOptions
+from ai.providers.options import AIRequestOptions
 from ai.providers.exceptions import (
     AIProviderCreditsExhaustedError,
     AIProviderRateLimitError,
@@ -18,7 +18,7 @@ from ai.tools.content_sanitizer import sanitize_tool_arguments
 from ai.tools.registry import tool_registry
 from api.schemas.ai import InteractContinueRequest, InteractRequest
 from retrieval.chunker import estimate_token_count
-from services.agent_session_service import AgentRunSession, agent_session_service
+from services.agent_session_service import agent_session_service
 from services.ai_routing import (
     build_model_switched_event,
     get_embedding_fn_compat,

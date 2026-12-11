@@ -5,7 +5,7 @@ import {
   trashManager,
 } from '../TrashManager';
 import { nativeFileSystemAdapter, type NativeFsDriver } from '../NativeFileSystemAdapter';
-import { useWorkspaceStore, type WorkspaceFile, type WorkspaceFolder } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile, type WorkspaceFolder } from '../../../stores/useWorkspaceStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { draftManager } from '../../recovery/DraftManager';
 

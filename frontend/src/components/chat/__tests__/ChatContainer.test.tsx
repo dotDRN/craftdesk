@@ -7,7 +7,7 @@ import { ChatSidebar } from '../ChatSidebar';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { workspaceIndexSync } from '../../../core/filesystem/WorkspaceIndexSync';
 import { aiClient } from '../../../api/aiClient';
 import type { StreamCallbacks } from '../../../api/aiClient';

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Command, FileText, Search } from 'lucide-react';
-import { useWorkspaceStore, type WorkspaceFile } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 
 export interface PaletteCommand {

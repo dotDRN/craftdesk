@@ -8,7 +8,7 @@ import {
   useWorkspaceStore,
   type WorkspaceFile,
   type WorkspaceFolder,
-} from '../../store/useWorkspaceStore';
+} from '../../stores/useWorkspaceStore';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
 import { useContextStore, isContextSupportedFile } from '../../stores/useContextStore';
 import { captureDocumentBlocks } from '../editor/DocumentBlockIndexer';

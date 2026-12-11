@@ -3,7 +3,7 @@ import { BrowserFileSystemAdapter, isBinaryFileName } from '../BrowserFileSystem
 import { FileConflictError } from '../FileConflictError';
 import { inputToText, inputToArrayBuffer, type DocumentFormatAdapter, type FormatInputData } from '../../../features/formats/FormatAdapter';
 import { formatRegistry } from '../../../features/formats/FormatRegistry';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { draftManager } from '../../recovery/DraftManager';
 import type { CanonicalDocument, TextNode } from '../../../features/formats/CanonicalDocument';
 

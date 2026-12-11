@@ -5,7 +5,7 @@ import {
   sanitizeSnapshotToPlainText,
 } from '../../features/formats/CanonicalDocument';
 import { useContextStore } from '../../stores/useContextStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 
 export interface WorkspaceContextSnapshot {

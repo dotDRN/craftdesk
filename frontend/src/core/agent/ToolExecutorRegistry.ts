@@ -2,7 +2,7 @@ import type { LexicalEditor } from 'lexical';
 import type { PermissionDomain } from '../../stores/useAIPermissionsStore';
 import { useAIPermissionsStore } from '../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useProposalStore } from '../../stores/useProposalStore';
 import type {
   AIEditorExecutionResult,

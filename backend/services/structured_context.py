@@ -340,7 +340,7 @@ class StructuredPromptBuilder:
         ]
         if style_profile.heading_levels:
             style_parts.append(
-                "heading_levels=" + ",".join(f"h{l}" for l in style_profile.heading_levels)
+                "heading_levels=" + ",".join(f"h{level}" for level in style_profile.heading_levels)
             )
         if style_profile.dominant_font_family:
             style_parts.append(f"font={style_profile.dominant_font_family}")

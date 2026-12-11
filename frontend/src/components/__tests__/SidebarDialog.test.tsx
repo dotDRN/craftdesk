@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { Sidebar } from '../Sidebar';
-import { useWorkspaceStore, type WorkspaceFolder } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFolder } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { useFileClipboardStore } from '../../stores/useFileClipboardStore';
 import { useToastStore } from '../../stores/useToastStore';

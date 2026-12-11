@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import App from '../../../App';
 import { EditorWorkspace } from '../../EditorWorkspace';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 import { useChatStore } from '../../../stores/useChatStore';
 import { useContextStore } from '../../../stores/useContextStore';
@@ -200,7 +200,7 @@ describe('Home Screen, Project Creation, Isolation & Bottom Dock', () => {
     });
     useUIStore.setState({
       activeDestination: 'home',
-      isRightPanelOpen: false,
+      isContextPopoverOpen: false,
       isLeftSidebarOpen: true,
     });
     useChatStore.getState().switchProject(null);

@@ -1,4 +1,4 @@
-# Production Build Script for Local AI Writing Studio (Windows)
+# Production Build Script for CraftDesk (Windows)
 # Produces a self-contained installer where the UI launches instantaneously
 # and the bundled local Python backend starts asynchronously in the background.
 
@@ -10,7 +10,7 @@ $tauriResourcesBackend = Join-Path $frontendDir "src-tauri\resources\backend"
 $pythonExe = Join-Path $backendDir ".venv\Scripts\python.exe"
 
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "Building Local AI Writing Studio (Production)" -ForegroundColor Cyan
+Write-Host "Building CraftDesk (Production)" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 
 if (!(Test-Path $pythonExe)) {
@@ -49,6 +49,7 @@ Push-Location $backendDir
     --distpath $pyDist `
     --workpath $pyWork `
     --paths $backendDir `
+    --add-data "prompts;prompts" `
     --collect-all "aiosqlite" `
     --collect-all "sqlalchemy" `
     --collect-all "uvicorn" `

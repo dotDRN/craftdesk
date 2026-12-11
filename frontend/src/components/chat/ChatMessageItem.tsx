@@ -3,7 +3,7 @@ import { Copy, Check, FileDown, Bot, User, BookmarkPlus } from 'lucide-react';
 import { marked } from 'marked';
 import type { ChatMessage } from '../../stores/useChatStore';
 import { useProposalStore } from '../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { captureEditorSnapshot } from '../../types/selection';
 

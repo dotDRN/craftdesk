@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react';
 import { Sparkles, Check, GitCompare, RotateCcw, X } from 'lucide-react';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { extractCanonicalPlainText } from '../../features/formats/CanonicalDocument';
 import { WordDiffView } from '../proposal/WordDiffView';
 

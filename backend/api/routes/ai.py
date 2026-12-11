@@ -9,7 +9,6 @@ from retrieval.chunker import estimate_token_count
 from services.ai_service import AIService
 from services.chat_modes import resolve_chat_mode
 from services.context_assembler import (
-    DEFAULT_MODEL_CONTEXT_WINDOW,
     context_assembler,
     format_user_message_with_attachments,
     sanitize_chat_history_for_attachments,
@@ -44,7 +43,7 @@ from ai.providers.exceptions import (
 )
 from ai.tools.registry import tool_registry
 from ai.capabilities.registry import REMEMBER_PREFIX_REGEX, parse_memory_statement
-from ai.options import AIRequestOptions
+from ai.providers.options import AIRequestOptions
 from ai.operations import get_operation
 from services.ai_routing import (
     build_model_switched_event,

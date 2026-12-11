@@ -2,7 +2,7 @@ import inspect
 import json
 import math
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ai.providers.options import AIRequestOptions
 from services.structured_context import (

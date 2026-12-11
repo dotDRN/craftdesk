@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import type { WorkspaceFile, WorkspaceFolder } from '../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
+import type { WorkspaceFile, WorkspaceFolder } from '../stores/useWorkspaceStore';
 import {
   Folder,
   FileText,

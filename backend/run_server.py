@@ -1,4 +1,4 @@
-"""Standalone production/desktop server entrypoint for Local AI Writing Studio."""
+"""Standalone production/desktop server entrypoint for CraftDesk."""
 
 import os
 import sys

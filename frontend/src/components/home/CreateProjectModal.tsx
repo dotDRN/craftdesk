@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { FolderPlus, FolderOpen, X, AlertCircle, Sparkles } from 'lucide-react';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';

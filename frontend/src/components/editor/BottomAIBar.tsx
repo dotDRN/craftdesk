@@ -36,14 +36,14 @@ import {
   type AwaitingToolResultsPayload,
 } from '../../api/aiClient';
 import { useProposalStore } from '../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useContextStore } from '../../stores/useContextStore';
 import { useChatStore } from '../../stores/useChatStore';
 import { useAIPermissionsStore } from '../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../stores/useAIAgentStore';
 import { useInteractionBarStore } from '../../stores/useInteractionBarStore';
 import { useUIStore } from '../../stores/useUIStore';
-import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
+import { formatResetCountdown, useProviderStore } from '../../stores/useProviderStore';
 import { ModelPickerPopover } from '../ai/ModelPickerPopover';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';

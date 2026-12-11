@@ -23,7 +23,7 @@ import {
   restoreCanonicalSnapshot,
 } from '../plugins/aiEditorCommands';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useAIPermissionsStore } from '../../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../../stores/useAIAgentStore';
 import { nativeFileSystemAdapter, type NativeFsDriver } from '../../../core/filesystem/NativeFileSystemAdapter';

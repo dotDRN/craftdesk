@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { LexicalEditorComponent } from '../../LexicalEditorComponent';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 import { PAGE_CONFIGS, getUsablePageHeight, getDeadZoneHeight } from '../../../core/layout/pageConfig';
 import { canonicalToLexical, lexicalToCanonical } from '../../../features/editor/CanonicalLexicalConverter';

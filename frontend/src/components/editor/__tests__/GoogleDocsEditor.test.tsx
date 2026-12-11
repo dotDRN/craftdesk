@@ -5,7 +5,7 @@ import type { Root } from 'react-dom/client';
 import { LexicalEditorComponent } from '../../LexicalEditorComponent';
 import { DocumentTabBar } from '../../DocumentTabBar';
 import { EditorWorkspace } from '../../EditorWorkspace';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 
 // @ts-expect-error React act environment configuration

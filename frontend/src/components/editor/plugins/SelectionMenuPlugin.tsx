@@ -14,7 +14,7 @@ import {
 } from '../../../types/selection';
 import type { SelectionSnapshot } from '../../../types/selection';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import type { OperationId } from '../../../core/operations/OperationRegistry';
 
 export const SelectionMenuPlugin: React.FC = () => {

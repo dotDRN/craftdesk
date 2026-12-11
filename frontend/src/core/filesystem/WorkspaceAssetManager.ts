@@ -1,9 +1,15 @@
-import { invoke } from '@tauri-apps/api/core';
 import { isDesktopRuntime, joinPath } from './IFileSystemAdapter';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { nativeFileSystemAdapter } from './NativeFileSystemAdapter';
+import { assertSafeRelativePath } from '../agent/PathGuard';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 
 const objectUrlCache = new Map<string, string>();
 const memoryAssetBytes = new Map<string, Uint8Array>();
+
+export function clearWorkspaceAssetCache(): void {
+  objectUrlCache.clear();
+  memoryAssetBytes.clear();
+}
 
 function sanitizeAssetName(filename: string): string {
   const dotIdx = filename.lastIndexOf('.');
@@ -57,12 +63,9 @@ export async function saveWorkspaceImageAsset(file: File): Promise<{ src: string
   try {
     if (isDesktopRuntime() && state.rootFolder?.absolutePath) {
       const assetsDir = joinPath(state.rootFolder.absolutePath, 'assets');
-      await invoke('create_dir', { path: assetsDir }).catch(() => {});
+      await nativeFileSystemAdapter.ensureDirectory(assetsDir);
       const targetPath = joinPath(assetsDir, safeFilename);
-      await invoke('write_binary_file', {
-        path: targetPath,
-        data: Array.from(bytes),
-      });
+      await nativeFileSystemAdapter.writeFile(targetPath, bytes, { force: true });
       return { src: relativePath, alt };
     }
 
@@ -129,17 +132,25 @@ export async function readWorkspaceAssetBytes(src: string): Promise<Uint8Array |
     return null;
   }
 
+  let safeSrc: string;
+  try {
+    safeSrc = assertSafeRelativePath(src);
+  } catch {
+    return null;
+  }
+
   const state = useWorkspaceStore.getState();
   try {
     if (isDesktopRuntime() && state.rootFolder?.absolutePath) {
-      const absPath = joinPath(state.rootFolder.absolutePath, src);
-      const rawBytes = await invoke<number[]>('read_binary_file', { path: absPath });
-      const u8 = new Uint8Array(rawBytes);
+      const absPath = joinPath(state.rootFolder.absolutePath, safeSrc);
+      const res = await nativeFileSystemAdapter.readFile(absPath, { binary: true });
+      if (!res.binaryContent) return null;
+      const u8 = new Uint8Array(res.binaryContent);
       memoryAssetBytes.set(src, u8);
       return u8;
     }
     if (state.rootHandle && typeof state.rootHandle.getDirectoryHandle === 'function') {
-      const segments = src.split('/').filter(Boolean);
+      const segments = safeSrc.split('/').filter(Boolean);
       let dir = state.rootHandle;
       for (let i = 0; i < segments.length - 1; i++) {
         dir = await dir.getDirectoryHandle(segments[i]);

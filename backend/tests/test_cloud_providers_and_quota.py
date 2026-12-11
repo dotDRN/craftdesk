@@ -18,9 +18,8 @@ from ai.providers.openai_provider import OpenAICompatibleProvider
 from ai.providers.options import AIRequestOptions
 from api.dependencies import get_db
 from app.main import app
-from database.database import AIProvider, Base
+from database.database import Base
 from repositories.provider_repository import ProviderRepository
-from retrieval.abstract_worker import abstract_worker
 from services.agent_session_service import agent_session_service
 from services.ai_service import AIService
 from services.quota_service import quota_service

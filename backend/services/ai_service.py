@@ -4,9 +4,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.credential_vault import decrypt_api_key
 from repositories.provider_repository import ProviderRepository
-from ai.provider import BaseAIProvider
-from ai.ollama import OllamaProvider
-from ai.openai import OpenAICompatibleProvider
+from ai.providers.base import BaseAIProvider
+from ai.providers.ollama_provider import OllamaProvider
+from ai.providers.openai_provider import OpenAICompatibleProvider
 from ai.providers.anthropic_provider import AnthropicProvider
 from ai.providers.gemini_provider import GeminiProvider
 from ai.providers.catalog import (
@@ -17,7 +17,7 @@ from ai.providers.catalog import (
 from ai.providers.exceptions import AllModelsExhaustedError
 from ai.prompt_builder import PromptBuilder
 from ai.operations import get_operation
-from ai.options import AIRequestOptions
+from ai.providers.options import AIRequestOptions
 from services.quota_service import parse_enabled_models, quota_service
 from services.runtime_settings_service import get_cached_runtime_settings
 

@@ -180,7 +180,7 @@ export class FootnoteRefNode extends DecoratorNode<React.JSX.Element> {
         if (!domNode.classList.contains('footnote-ref')) return null;
         return {
           conversion: () => {
-            const raw = (domNode.textContent || '1').replace(/[\[\]]/g, '').trim() || '1';
+            const raw = (domNode.textContent || '1').replace(/[[\]]/g, '').trim() || '1';
             return { node: $createFootnoteRefNode({ id: raw, content: '' }) };
           },
           priority: 1,

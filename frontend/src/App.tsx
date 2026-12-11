@@ -7,7 +7,7 @@ import { StatusBar } from './components/StatusBar';
 import { HomeScreen } from './components/home/HomeScreen';
 import { useUIStore } from './stores/useUIStore';
 import { useAppBootStore } from './stores/useAppBootStore';
-import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { useWorkspaceStore } from './stores/useWorkspaceStore';
 import { useSettingsStore } from './stores/useSettingsStore';
 import './index.css';
 

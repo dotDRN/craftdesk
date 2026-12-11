@@ -1,4 +1,4 @@
-import { registerTabSaveFlusher, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { registerTabSaveFlusher, useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { AlertTriangle } from 'lucide-react';
 import { LexicalEditorComponent } from './LexicalEditorComponent';
 import { DocumentTabBar } from './DocumentTabBar';

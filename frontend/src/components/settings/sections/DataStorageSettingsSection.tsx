@@ -29,7 +29,7 @@ import {
   syncFrontendAfterProjectCleanup,
   type ClientProjectStorageSnapshot,
 } from '../../../core/storage/clientStorageManager';
-import { readIndexableFileText, useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { readIndexableFileText, useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useToastStore } from '../../../stores/useToastStore';
 import { useUIStore } from '../../../stores/useUIStore';
 import { SettingsGroupCard, SettingsSectionHeader } from '../SettingsControls';

@@ -1,5 +1,5 @@
 import { estimateTokenCount, type AttachedContextFile } from '../../stores/useContextStore';
-import type { WorkspaceFile } from '../../store/useWorkspaceStore';
+import type { WorkspaceFile } from '../../stores/useWorkspaceStore';
 import {
   extractCanonicalProseText,
   sanitizeSnapshotToPlainText,

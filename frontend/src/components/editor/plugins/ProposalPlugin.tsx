@@ -10,7 +10,7 @@ import {
 } from './proposalCommands';
 export type { ApplyProposalPayload } from './proposalCommands';
 import { useProposalStore } from '../../../stores/useProposalStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 
 export const ProposalPlugin: React.FC = () => {
   const [editor] = useLexicalComposerContext();

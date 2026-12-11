@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified, zero-setup local launcher for Local AI Writing Studio.
+ * Unified, zero-setup local launcher for CraftDesk — Local-First Agentic Writing IDE.
  *
  * Runs both the Python FastAPI backend and the Tauri desktop shell (or Vite web app)
  * inside a single terminal with merged, color-prefixed logs, automatic first-run
@@ -49,7 +49,7 @@ const log = {
 
 function printHelp() {
   const helpText = `
-Local AI Writing Studio — Unified Launcher
+CraftDesk — Unified Launcher
 
 Usage:
   node scripts/launch.mjs [desktop|web] [options]
@@ -530,7 +530,7 @@ async function main() {
   const childEnv = buildChildEnv();
   let mode = options.mode;
 
-  log.studio('Preparing Local AI Writing Studio...');
+  log.studio('Preparing CraftDesk...');
 
   ensureEnvFile();
   const venvPython = ensureBackendReady(childEnv);
@@ -629,8 +629,8 @@ async function main() {
     }, 150);
   };
 
-  process.on('SIGINT', () => shutdown(0, 'Shutting down Local AI Writing Studio...'));
-  process.on('SIGTERM', () => shutdown(0, 'Shutting down Local AI Writing Studio...'));
+  process.on('SIGINT', () => shutdown(0, 'Shutting down CraftDesk...'));
+  process.on('SIGTERM', () => shutdown(0, 'Shutting down CraftDesk...'));
 
   frontendChild.on('error', (err) => {
     if (!shuttingDown) {

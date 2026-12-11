@@ -20,9 +20,9 @@ import {
 import { marked } from 'marked';
 import { useChatStore, type ChatMode } from '../../stores/useChatStore';
 import { useContextStore } from '../../stores/useContextStore';
-import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
+import { formatResetCountdown, useProviderStore } from '../../stores/useProviderStore';
 import { ModelPickerPopover } from '../ai/ModelPickerPopover';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { workspaceIndexSync } from '../../core/filesystem/WorkspaceIndexSync';
 import { buildWorkspaceContext } from '../../core/context/buildWorkspaceContext';

@@ -2,8 +2,8 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { getApiOrigin, setApiOrigin } from '../api/client';
 import { isDesktopRuntime } from '../core/filesystem/IFileSystemAdapter';
-import { useProviderStore } from '../store/useProviderStore';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { useProviderStore } from './useProviderStore';
+import { useWorkspaceStore } from './useWorkspaceStore';
 
 export type BackendBootStatus = 'idle' | 'starting' | 'ready' | 'offline';
 

@@ -13,8 +13,7 @@ from api.dependencies import get_db
 from app.main import app
 from database.database import Base, FTS5_INITIALIZATION_STATEMENTS
 from models.conversation import Conversation, Message
-from models.document import DocumentChunk, WorkspaceDocument
-from models.memory import ProjectContextPin, ProjectMemory
+from models.document import DocumentChunk
 from models.usage import AIUsageLog
 from retrieval.fts5_service import fts5_search_service
 from retrieval.hybrid_retriever import hybrid_retrieval_service

@@ -244,7 +244,7 @@ export class HtmlFormatAdapter implements DocumentFormatAdapter {
         }
 
         if (tag === 'sup' && el.classList.contains('footnote-ref')) {
-            const raw = (el.textContent || '1').replace(/[\[\]]/g, '').trim() || '1';
+            const raw = (el.textContent || '1').replace(/[[\]]/g, '').trim() || '1';
             const content = footnotes?.[raw]
                 ?.map((n) => (n.type === 'text' ? n.text : ''))
                 .join('') || '';

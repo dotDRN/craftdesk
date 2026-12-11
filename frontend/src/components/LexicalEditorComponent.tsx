@@ -60,7 +60,7 @@ import { GoogleDocsToolbar } from './editor/GoogleDocsToolbar';
 import { slugifyHeading } from './editor/LinkPopover';
 import { useUIStore } from '../stores/useUIStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { getEffectivePageConfig, getUsablePageHeight } from '../core/layout/pageConfig';
 
 const HR_TRANSFORMER: ElementTransformer = {
@@ -446,7 +446,7 @@ export const LexicalEditorComponent = ({ canonicalContent, onChange }: LexicalEd
                               className="absolute bottom-5 left-14 right-14 flex justify-between items-center text-[11px] text-[var(--text-muted)] select-none border-t border-[var(--border-subtle)]/30 pt-1"
                             >
                               <span className="text-[10px] text-[var(--text-muted)]">
-                                Writing Studio
+                                CraftDesk
                               </span>
                               <span
                                 data-testid={`page-number-${pageNum}`}

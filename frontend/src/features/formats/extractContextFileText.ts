@@ -12,7 +12,7 @@ import {
 } from '../../core/filesystem/fileSystemProvider';
 import { getBaseName } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
-import type { WorkspaceFile } from '../../store/useWorkspaceStore';
+import type { WorkspaceFile } from '../../stores/useWorkspaceStore';
 
 export const CONTEXT_SUPPORTED_EXTENSIONS = [
     'md',

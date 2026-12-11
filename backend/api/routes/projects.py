@@ -2,9 +2,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from api.dependencies import get_db
+from api.dependencies import get_ai_service, get_db
 from retrieval.abstract_worker import abstract_worker
 from retrieval.embedding_worker import embedding_worker
+from services.ai_service import AIService
 from services.project_service import project_service
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -450,6 +451,7 @@ async def retrieve_context(
     project_id: str,
     payload: RetrieveRequest,
     db: AsyncSession = Depends(get_db),
+    ai_service: AIService = Depends(get_ai_service),
 ) -> Dict[str, Any]:
     project = await project_service.get_project(db, project_id)
     if not project:
@@ -465,6 +467,10 @@ async def retrieve_context(
     ):
         active_range = (payload.active_selection_start, payload.active_selection_end)
 
+    embed_fn = None
+    if payload.use_semantic:
+        embed_fn = await ai_service.get_embedding_fn()
+
     search_res = await project_service.retrieve_context(
         session=db,
         project_id=project_id,
@@ -472,6 +478,7 @@ async def retrieve_context(
         top_k=payload.top_k,
         active_doc_path=payload.active_doc_path,
         active_range=active_range,
+        embed_fn=embed_fn,
     )
 
     return {

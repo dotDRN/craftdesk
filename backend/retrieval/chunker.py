@@ -2,7 +2,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
-from typing import List, Tuple, Optional
+from typing import List, Tuple
 
 
 @dataclass

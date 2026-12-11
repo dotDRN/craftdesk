@@ -10,7 +10,6 @@ from models.document import DocumentChunk, WorkspaceDocument
 from models.memory import ProjectContextPin, ProjectMemory
 from models.project import Project
 from retrieval.chunker import StructuralChunker, compute_sha256, estimate_token_count
-from retrieval.fts5_service import fts5_search_service, SearchResult
 from retrieval.hybrid_retriever import HybridSearchResult, hybrid_retrieval_service
 from retrieval.vector_service import (
     EmbedCallback,

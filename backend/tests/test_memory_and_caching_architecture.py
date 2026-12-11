@@ -9,15 +9,12 @@ from app.main import app
 from api.dependencies import get_db, get_ai_service
 from ai.prompt_builder import PromptBuilder
 from ai.providers.base import ProviderStreamEvent
-from ai.providers.options import AIRequestOptions
 from database.database import (
-    AIProvider,
     Base,
     FTS5_INITIALIZATION_STATEMENTS,
     _apply_column_migrations,
     _backfill_memories_fts,
 )
-from models.conversation import Conversation, Message
 from models.document import WorkspaceDocument
 from repositories.provider_repository import ProviderRepository
 from retrieval.abstract_worker import BackgroundAbstractWorker

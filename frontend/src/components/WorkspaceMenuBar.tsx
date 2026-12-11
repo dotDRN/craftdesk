@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Trash2 } from 'lucide-react';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { useUIStore } from '../stores/useUIStore';
 import { useThemeStore, THEMES, type ThemeMode } from '../stores/useThemeStore';
 import { useContextStore } from '../stores/useContextStore';

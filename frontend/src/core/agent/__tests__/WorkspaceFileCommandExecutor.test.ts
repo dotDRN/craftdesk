@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { toolExecutorRegistry } from '../ToolExecutorRegistry';
 import '../WorkspaceFileCommandExecutor';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useAIPermissionsStore } from '../../../stores/useAIPermissionsStore';
 import { useAIAgentStore } from '../../../stores/useAIAgentStore';
 import { useContextStore } from '../../../stores/useContextStore';

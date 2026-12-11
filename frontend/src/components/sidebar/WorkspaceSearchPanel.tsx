@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FileText, Search, X } from 'lucide-react';
-import { useWorkspaceStore, type WorkspaceFile } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile } from '../../stores/useWorkspaceStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { extractCanonicalPlainText } from '../../features/formats/CanonicalDocument';
 import { formatRegistry } from '../../features/formats/FormatRegistry';

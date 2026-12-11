@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useChatStore } from './useChatStore';
 import { useSettingsStore } from './useSettingsStore';
 import type { LayoutMode, PageSizeName } from '../core/layout/pageConfig';
-import type { WorkspaceFile } from '../store/useWorkspaceStore';
+import type { WorkspaceFile } from './useWorkspaceStore';
 
 export type AppDestination = 'home' | 'workspace' | 'chat' | 'settings';
 export type SidebarTabMode = 'files' | 'outline' | 'search';
@@ -27,7 +27,6 @@ const SIDEBAR_WIDTH_STORAGE_KEY = 'writing-studio-sidebar-width';
 
 interface StoredUILayout {
   isLeftSidebarOpen: boolean;
-  isRightPanelOpen: boolean;
 }
 
 function loadStoredLayout(): StoredUILayout {
@@ -39,8 +38,6 @@ function loadStoredLayout(): StoredUILayout {
         return {
           isLeftSidebarOpen:
             typeof parsed.isLeftSidebarOpen === 'boolean' ? parsed.isLeftSidebarOpen : true,
-          isRightPanelOpen:
-            typeof parsed.isRightPanelOpen === 'boolean' ? parsed.isRightPanelOpen : false,
         };
       }
     }
@@ -49,7 +46,6 @@ function loadStoredLayout(): StoredUILayout {
   }
   return {
     isLeftSidebarOpen: true,
-    isRightPanelOpen: false,
   };
 }
 
@@ -75,7 +71,6 @@ function saveStoredLayout(layout: StoredUILayout): void {
         STORAGE_KEY,
         JSON.stringify({
           isLeftSidebarOpen: layout.isLeftSidebarOpen,
-          isRightPanelOpen: layout.isRightPanelOpen,
         }),
       );
     }
@@ -185,7 +180,6 @@ export interface UIState {
   leftSidebarWidth: number;
   sidebarTab: SidebarTabMode;
   settingsTab: SettingsTabMode;
-  isRightPanelOpen: boolean;
   isContextPopoverOpen: boolean;
   zoomLevel: number;
   layoutMode: LayoutMode;
@@ -202,9 +196,8 @@ export interface UIState {
   moveTargetNode: { kind: 'file' | 'folder'; path: string; name: string } | null;
   pendingSidebarAction: PendingSidebarAction | null;
 
-  // Saved sidebar states before entering focus mode
+  // Saved sidebar state before entering focus mode
   _prevLeftSidebarOpen: boolean;
-  _prevRightPanelOpen: boolean;
 
   setActiveDestination: (destination: AppDestination) => void;
   toggleLeftSidebar: () => void;
@@ -212,8 +205,6 @@ export interface UIState {
   setLeftSidebarWidth: (width: number) => void;
   setSidebarTab: (tab: SidebarTabMode) => void;
   setSettingsTab: (tab: SettingsTabMode) => void;
-  toggleRightPanel: () => void;
-  setRightPanelOpen: (isOpen: boolean) => void;
   toggleContextPopover: () => void;
   setContextPopoverOpen: (isOpen: boolean) => void;
   setZoomLevel: (zoom: number) => void;
@@ -247,7 +238,6 @@ export const useUIStore = create<UIState>((set, get) => ({
   leftSidebarWidth: initialSidebarWidth,
   sidebarTab: 'files',
   settingsTab: 'appearance',
-  isRightPanelOpen: initialLayout.isRightPanelOpen,
   isContextPopoverOpen: false,
   zoomLevel: initialZoom,
   layoutMode: initialLayoutMode,
@@ -264,7 +254,6 @@ export const useUIStore = create<UIState>((set, get) => ({
   moveTargetNode: null,
   pendingSidebarAction: null,
   _prevLeftSidebarOpen: initialLayout.isLeftSidebarOpen,
-  _prevRightPanelOpen: initialLayout.isRightPanelOpen,
 
   setActiveDestination: (destination) => {
     set({ activeDestination: destination });
@@ -275,7 +264,6 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ isLeftSidebarOpen: next });
     saveStoredLayout({
       isLeftSidebarOpen: next,
-      isRightPanelOpen: get().isRightPanelOpen,
     });
   },
 
@@ -283,7 +271,6 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ isLeftSidebarOpen: isOpen });
     saveStoredLayout({
       isLeftSidebarOpen: isOpen,
-      isRightPanelOpen: get().isRightPanelOpen,
     });
   },
 
@@ -299,25 +286,6 @@ export const useUIStore = create<UIState>((set, get) => ({
 
   setSettingsTab: (settingsTab) => {
     set({ settingsTab });
-  },
-
-  toggleRightPanel: () => {
-    const next = !get().isRightPanelOpen;
-    set({ isRightPanelOpen: next });
-    useChatStore.getState().setChatPanelOpen(next);
-    saveStoredLayout({
-      isLeftSidebarOpen: get().isLeftSidebarOpen,
-      isRightPanelOpen: next,
-    });
-  },
-
-  setRightPanelOpen: (isOpen) => {
-    set({ isRightPanelOpen: isOpen });
-    useChatStore.getState().setChatPanelOpen(isOpen);
-    saveStoredLayout({
-      isLeftSidebarOpen: get().isLeftSidebarOpen,
-      isRightPanelOpen: isOpen,
-    });
   },
 
   toggleContextPopover: () => {
@@ -352,21 +320,18 @@ export const useUIStore = create<UIState>((set, get) => ({
   toggleFocusMode: () => {
     const current = get().isFocusMode;
     if (!current) {
-      // Entering focus mode: save current panel states and collapse both
+      // Entering focus mode: save current sidebar state and collapse panels
       set({
         isFocusMode: true,
         _prevLeftSidebarOpen: get().isLeftSidebarOpen,
-        _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
-        isRightPanelOpen: false,
         isContextPopoverOpen: false,
       });
     } else {
-      // Exiting focus mode: restore previous panel states
+      // Exiting focus mode: restore previous sidebar state
       set({
         isFocusMode: false,
         isLeftSidebarOpen: get()._prevLeftSidebarOpen,
-        isRightPanelOpen: get()._prevRightPanelOpen,
       });
     }
   },
@@ -376,16 +341,13 @@ export const useUIStore = create<UIState>((set, get) => ({
       set({
         isFocusMode: true,
         _prevLeftSidebarOpen: get().isLeftSidebarOpen,
-        _prevRightPanelOpen: get().isRightPanelOpen,
         isLeftSidebarOpen: false,
-        isRightPanelOpen: false,
         isContextPopoverOpen: false,
       });
     } else if (!isFocus && get().isFocusMode) {
       set({
         isFocusMode: false,
         isLeftSidebarOpen: get()._prevLeftSidebarOpen,
-        isRightPanelOpen: get()._prevRightPanelOpen,
       });
     }
   },
@@ -435,7 +397,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   resetUILayout: () => {
-    const defaults = { isLeftSidebarOpen: true, isRightPanelOpen: false };
+    const defaults = { isLeftSidebarOpen: true };
     set({
       activeDestination: 'workspace',
       ...defaults,
@@ -457,7 +419,6 @@ export const useUIStore = create<UIState>((set, get) => ({
       moveTargetNode: null,
       pendingSidebarAction: null,
       _prevLeftSidebarOpen: true,
-      _prevRightPanelOpen: false,
     });
     useChatStore.getState().setChatPanelOpen(false);
     saveStoredLayout(defaults);

@@ -6,7 +6,7 @@ import { Header } from '../Header';
 import { SettingsView } from '../settings/SettingsView';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { useUIStore } from '../../stores/useUIStore';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 
 // @ts-expect-error React act environment configuration
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;

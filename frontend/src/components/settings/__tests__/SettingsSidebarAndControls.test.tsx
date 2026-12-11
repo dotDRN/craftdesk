@@ -6,7 +6,7 @@ import { TrashModal } from '../../dialogs/TrashModal';
 import { useUIStore } from '../../../stores/useUIStore';
 import { useSettingsStore } from '../../../stores/useSettingsStore';
 import { useThemeStore } from '../../../stores/useThemeStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { apiClient } from '../../../api/client';
 import { trashManager, DAY_MS } from '../../../core/filesystem/TrashManager';
 

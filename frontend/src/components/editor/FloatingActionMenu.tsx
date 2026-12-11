@@ -8,7 +8,7 @@ import {
   Minimize2,
 } from 'lucide-react';
 import type { OperationId } from '../../core/operations/OperationRegistry';
-import { formatResetCountdown, useProviderStore } from '../../store/useProviderStore';
+import { formatResetCountdown, useProviderStore } from '../../stores/useProviderStore';
 
 export interface FloatingActionMenuProps {
   position: { top: number; left: number } | null;

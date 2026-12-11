@@ -14,7 +14,7 @@ import {
   useProviderStore,
   type EnabledModelOption,
   type QuotaStateStatus,
-} from '../../store/useProviderStore';
+} from '../../stores/useProviderStore';
 import { useUIStore } from '../../stores/useUIStore';
 
 export interface ModelPickerPopoverProps {

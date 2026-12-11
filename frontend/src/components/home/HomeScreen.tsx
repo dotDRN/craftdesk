@@ -15,7 +15,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { useWorkspaceStore, type RecentProjectEntry } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type RecentProjectEntry } from '../../stores/useWorkspaceStore';
 import { useAppBootStore } from '../../stores/useAppBootStore';
 import { CreateProjectModal } from './CreateProjectModal';
 
@@ -89,7 +89,7 @@ export const HomeScreen: React.FC = () => {
               <span>Isolated Project Workspaces</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text-primary)]">
-              Welcome to Writing Studio
+              Welcome to CraftDesk
             </h1>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
               Choose an existing project folder or create a new one. Each project keeps its own manuscripts, AI conversations, Story Canon, and memory strictly separated.

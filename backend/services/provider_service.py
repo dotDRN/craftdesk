@@ -4,8 +4,8 @@ from config.credential_vault import decrypt_api_key
 from repositories.provider_repository import ProviderRepository
 from schemas.provider import ProviderCreate, ProviderUpdate
 from database.database import AIProvider
-from ai.ollama import OllamaProvider
-from ai.openai import OpenAICompatibleProvider
+from ai.providers.ollama_provider import OllamaProvider
+from ai.providers.openai_provider import OpenAICompatibleProvider
 from ai.providers.anthropic_provider import AnthropicProvider
 from ai.providers.gemini_provider import GeminiProvider
 from ai.providers.catalog import (

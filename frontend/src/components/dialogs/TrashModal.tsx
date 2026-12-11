@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Trash2, RotateCcw, Folder, FileText, X, Clock, AlertTriangle } from 'lucide-react';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { useToastStore } from '../../stores/useToastStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import {

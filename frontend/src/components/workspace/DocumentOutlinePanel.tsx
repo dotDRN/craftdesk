@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Bookmark, Copy, Check, Hash, ListTree } from 'lucide-react';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { extractNodeText, type CanonicalNode, type ElementNode } from '../../features/formats/CanonicalDocument';
 import { slugifyHeading } from '../editor/LinkPopover';
 

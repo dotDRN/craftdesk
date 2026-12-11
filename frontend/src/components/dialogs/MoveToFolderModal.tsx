@@ -4,7 +4,7 @@ import {
   useWorkspaceStore,
   type WorkspaceFile,
   type WorkspaceFolder,
-} from '../../store/useWorkspaceStore';
+} from '../../stores/useWorkspaceStore';
 import { useToastStore } from '../../stores/useToastStore';
 import { getParentPath } from '../../core/filesystem/IFileSystemAdapter';
 

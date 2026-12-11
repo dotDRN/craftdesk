@@ -8,7 +8,7 @@ import {
 } from '../NativeFileSystemAdapter';
 import { FileConflictError } from '../FileConflictError';
 import { getFileSystemCapabilities } from '../../../features/workspace/FileSystemCapabilities';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { draftManager } from '../../recovery/DraftManager';
 
 class InMemoryNativeDriver implements NativeFsDriver {

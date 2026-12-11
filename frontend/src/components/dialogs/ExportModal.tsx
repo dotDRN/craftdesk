@@ -8,7 +8,7 @@ import { isDesktopRuntime } from '../../core/filesystem/IFileSystemAdapter';
 import { nativeFileSystemAdapter } from '../../core/filesystem/NativeFileSystemAdapter';
 import { getFileSystemAdapter, hasReadableFileTarget, resolveFileTarget } from '../../core/filesystem/fileSystemProvider';
 import { useSettingsStore } from '../../stores/useSettingsStore';
-import type { WorkspaceFile } from '../../store/useWorkspaceStore';
+import type { WorkspaceFile } from '../../stores/useWorkspaceStore';
 
 export interface ExportModalProps {
     isOpen: boolean;

@@ -1,4 +1,4 @@
-import { useWorkspaceStore, type WorkspaceFile, type WorkspaceFolder } from '../../store/useWorkspaceStore';
+import { useWorkspaceStore, type WorkspaceFile, type WorkspaceFolder } from '../../stores/useWorkspaceStore';
 import { useUIStore } from '../../stores/useUIStore';
 import { useThemeStore, THEMES, type ThemeMode } from '../../stores/useThemeStore';
 import { useContextStore, isContextSupportedFile } from '../../stores/useContextStore';

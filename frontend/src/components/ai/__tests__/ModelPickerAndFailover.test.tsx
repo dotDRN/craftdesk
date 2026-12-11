@@ -5,13 +5,13 @@ import {
   useProviderStore,
   type AIProvider,
   type ModelQuotaStatus,
-} from '../../../store/useProviderStore';
+} from '../../../stores/useProviderStore';
 import { ModelPickerPopover } from '../ModelPickerPopover';
 import { BottomAIBar } from '../../editor/BottomAIBar';
 import { ChatContainer } from '../../chat/ChatContainer';
 import { FloatingActionMenu } from '../../editor/FloatingActionMenu';
 import { useChatStore } from '../../../stores/useChatStore';
-import { useWorkspaceStore } from '../../../store/useWorkspaceStore';
+import { useWorkspaceStore } from '../../../stores/useWorkspaceStore';
 import { useUIStore } from '../../../stores/useUIStore';
 
 // @ts-expect-error React act environment configuration
